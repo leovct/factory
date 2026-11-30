@@ -659,6 +659,11 @@ def _record_problem(rec):
             return "expected an absolute file path"
         if "meta" in rec and not isinstance(rec["meta"], dict):
             return "expected meta to be an object"
+        numbers = rec.get("replaces")
+        if "replaces" in rec and not (isinstance(numbers, list) and numbers   # types before hashing
+                                      and all(type(n) is int and n > 0 for n in numbers)
+                                      and len(set(numbers)) == len(numbers)):
+            return "expected replaces to be distinct positive message ids"
     elif kind == "out":
         o, why = rec.get("o"), rec.get("why")
         if not (isinstance(rec.get("to"), str) and rec["to"]):
@@ -748,6 +753,7 @@ class Box:
         self._lineage = None                # the checkpoint lineage this box's view was proven in, by Log.out
         self._damage = None                 # set when an apply failed: the box is unusable until rebuilt
         self.deliveries = 0                 # delivered outcomes of messages that are not notes (a full box only)
+        self.replaced: dict[tuple[int, str], int] = {}   # (id, recipient) -> the newest message replacing that copy
 
     @classmethod
     def for_message(cls, path, ident, recipients, offset):
@@ -794,7 +800,13 @@ class Box:
             if opened is None or opened["id"] != ident:
                 return f"commit record for {ident} does not follow its message"
             self.uncommitted -= 1
-            self.msgs[ident] = dict(opened)
+            msg = self.msgs[ident] = dict(opened)
+            for old in msg.get("replaces", ()):
+                target = self.msgs.get(old)   # not an earlier committed message: ignored, never damage
+                if target is not None and old < ident and target.get("kind") == "say":
+                    for r in target["to"]:
+                        if r in msg["to"]:
+                            self.replaced[(old, r)] = ident
             return None
         if ident not in self.msgs:
             return f"outcome for unknown message {ident}"
@@ -829,6 +841,11 @@ class Box:
         self._usable()
         return [(msg, r) for ident, msg in sorted(self.msgs.items()) for r in msg["to"]
                 if (to is None or r == to) and self.outcome(ident, r)["o"] not in FINAL]
+
+    def replaced_by(self, ident, to):
+        """The newest committed message that replaces this copy, or None (#243)."""
+        self._usable()
+        return self.replaced.get((ident, to))
 
     def sending_terms(self):
         self._usable()
@@ -1229,14 +1246,19 @@ class Log:
     def _line(rec):
         return (json.dumps(rec, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
 
-    def add(self, sender, to, text, kind="say", file=None, meta=None):
-        """Store one message: (id, end offset, warning or None). Raises ValueError, LogDamage, NotStored, OSError."""
+    def add(self, sender, to, text, kind="say", file=None, meta=None, replaces=None, guard=None):
+        """Store one message: (id, end offset, warning or None). Raises ValueError, LogDamage, NotStored, OSError.
+        replaces: the message ids this one replaces, stored once each. guard: (box, check); under the lock, before
+        anything is written, box is refreshed and check(box) returns a problem (ValueError, nothing stored) or None."""
         recipients = list(to) if isinstance(to, (list, tuple)) else to
         rec = {"t": "msg", "id": 1, "at": utc_now(), "from": sender, "to": recipients, "kind": kind, "text": text}
         if file is not None:
             rec["file"] = file
         if meta is not None:
             rec["meta"] = meta
+        if replaces is not None:
+            ints = isinstance(replaces, (list, tuple)) and all(type(n) is int for n in replaces)
+            rec["replaces"] = list(dict.fromkeys(replaces)) if ints else replaces   # else refused just below
         problem = _record_problem(rec)
         if problem:
             raise ValueError(problem)
@@ -1245,6 +1267,12 @@ class Log:
         except (TypeError, ValueError) as error:
             raise ValueError(f"message is not JSON-serializable: {error}") from error
         with self.locked(exclusive=True):
+            if guard is not None:
+                box, check = guard
+                self._refresh(box)
+                problem = check(box)
+                if problem:
+                    raise ValueError(problem)
             ident = self._prefix() + 1
             self._first_log()
             rec["id"] = ident
@@ -1307,6 +1335,8 @@ class Log:
         current = box.outcome(ident, to)
         if current["o"] in FINAL or current["o"] not in MOVES[o]:
             return False
+        if o == "sending" and box.replaced_by(ident, to) is not None:
+            return False   # a replaced copy is never claimed (#243)
         if o == "queued" and current["o"] == "queued" and current.get("why") == rec["why"]:
             return False
         try:
@@ -1344,8 +1374,8 @@ class Log:
         with self.locked(exclusive=True):
             self._refresh(box)
             current = tuple(self._queued_message(box, msg, recipient) for msg in messages)
-            if any(msg is None for msg in current):
-                return ()
+            if any(msg is None or box.replaced_by(msg["id"], recipient) is not None for msg in current):
+                return ()   # changed, claimed or replaced (#243) since the selection: select again next tick
             if still_eligible is not None and not all(still_eligible(msg) for msg in current):
                 return ()
             for ident in ids:
@@ -1363,19 +1393,26 @@ class Log:
             rec = self._check_out(box, message["id"], recipient, "dropped", {"why": reason})
             return self._out_locked(box, rec)
 
-    def drop_queued(self, box, names, why="stopped by down"):
-        """down's batch: drop every pair still queued to one of names, in one locked section; the count written."""
+    def drop_queued(self, box, names, why="stopped by down", ids=None, guard=None):
+        """Drop every pair still queued to one of names, in one locked section (down's batch; with ids, only copies
+        of those messages, as drop does). guard: as in add. -> the (id, recipient) pairs dropped."""
         names = set(names)
         if not (isinstance(why, str) and why.strip()):
             raise ValueError("dropped needs a reason")
         with self.locked(exclusive=True):
             self._refresh(box)
-            written = 0
+            if guard is not None:
+                problem = guard[1](box)
+                if problem:
+                    raise ValueError(problem)
+            dropped = []
             for msg, to in box.pending():
-                if to in names and box.outcome(msg["id"], to)["o"] == "queued":
+                if (to in names and (ids is None or msg["id"] in ids)
+                        and box.outcome(msg["id"], to)["o"] == "queued"):
                     rec = self._check_out(box, msg["id"], to, "dropped", {"why": why})
-                    written += self._out_locked(box, rec)
-            return written
+                    if self._out_locked(box, rec):
+                        dropped.append((msg["id"], to))
+            return dropped
 
     # ---------------------------------------------------------------- message files (§8.7)
 
@@ -1499,7 +1536,17 @@ def inbox_rows(log, name, count=10):
     records, box = log.read_box()
     originals = {r["id"]: r for r in records if r["t"] == "msg"}   # the box drops text once final; these keep it
     chosen = [ident for ident in sorted(box.msgs) if name in box.msgs[ident]["to"]][-count:]
-    return [(originals[ident], box.outcome(ident, name)) for ident in chosen]
+    rows = []
+    for ident in chosen:
+        outcome = box.outcome(ident, name)
+        newer = box.replaced_by(ident, name)
+        if newer is not None:
+            outcome["replaced_by"] = newer
+        replaced = replaced_for(originals[ident], name, box)
+        if replaced:
+            outcome["replaces"] = replaced
+        rows.append((originals[ident], outcome))
+    return rows
 
 
 MESSAGE_FILE = re.compile(r"[A-Za-z0-9-]+\.[A-Za-z0-9]+")
@@ -1507,6 +1554,19 @@ MESSAGE_FILE = re.compile(r"[A-Za-z0-9-]+\.[A-Za-z0-9]+")
 
 def outcome_word(outcome):
     return f"queued ({outcome['why']})" if outcome["o"] == "queued" else outcome["o"]
+
+
+def inbox_outcome(outcome):
+    """inbox's outcome line, with what replaced the copy or what it replaces (#243)."""
+    if outcome["o"] == "queued" and outcome.get("replaced_by"):
+        word = f"replaced by message {outcome['replaced_by']}, not delivered"
+    elif outcome["o"] == "dropped":
+        word = f"dropped ({outcome['why']})"
+    else:
+        word = outcome_word(outcome)
+    if outcome.get("replaces"):
+        word += "; replaces " + ", ".join(map(str, outcome["replaces"]))
+    return word
 
 
 def lexical_path(path):
@@ -1812,23 +1872,49 @@ def pane_message(msg, recipient, lead=()):
 
 
 def eligible_messages(name, box, ready):
-    """Ordered queued copies, plus superseded startup briefs and their drop reasons."""
-    pending = [msg for msg, _ in box.pending(name) if box.outcome(msg["id"], name)["o"] == "queued"]
+    """Ordered queued copies, plus the copies to drop with their reasons: replaced copies (#243) and superseded
+    startup briefs."""
+    pending, drops = [], []
+    for msg, _ in box.pending(name):
+        if box.outcome(msg["id"], name)["o"] != "queued":
+            continue
+        newer = box.replaced_by(msg["id"], name)
+        if newer is None:
+            pending.append(msg)
+        else:
+            drops.append((msg, f"replaced by message {newer}"))
     if not ready:
         briefs = [msg for msg in pending if msg["kind"] == "brief"]
         if briefs:
-            return briefs[-1:], [(msg, "superseded") for msg in briefs[:-1]]
-    return pending, []
+            return briefs[-1:], drops + [(msg, "superseded") for msg in briefs[:-1]]
+    return pending, drops
+
+
+def replaced_for(msg, to, box):
+    """The earlier messages msg replaces that went to `to`, ascending (#243)."""
+    return sorted(n for n in msg.get("replaces", ()) if n < msg["id"] and n in box.msgs
+                  and box.msgs[n].get("kind") == "say" and to in box.msgs[n]["to"])
+
+
+def replace_lead(msg, to, box):
+    """The line under msg's header for `to`: the replaced copies that reached it or may have (#243)."""
+    numbers = [n for n in replaced_for(msg, to, box) if box.outcome(n, to)["o"] in ("delivered", "unconfirmed")]
+    if not numbers:
+        return []
+    if len(numbers) == 1:
+        return [f"This replaces message {numbers[0]}."]
+    listed = ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}"
+    return [f"This replaces messages {listed}."]
 
 
 BATCH_BYTES = 8192
 
 
-def batch_prefix(messages, recipient):
+def batch_prefix(messages, recipient, lead=lambda msg: ()):
     """Length of the largest whole prefix that fits, and the notice for its queued remainder."""
     size, count, notice = 0, 0, ""
     for n, message in enumerate(messages, 1):
-        size += len(pane_message(message, recipient).encode("utf-8")) + (1 if n > 1 else 0)
+        size += len(pane_message(message, recipient, lead(message)).encode("utf-8")) + (1 if n > 1 else 0)
         if n > 1 and size > BATCH_BYTES:
             break
         if n == len(messages):
@@ -2498,13 +2584,16 @@ class Keeper:
                 self._record(msg, name, outcome, why=why)
 
     def _claim(self, messages, name, term, cond=None, *, still_eligible=None):
-        count, notice = batch_prefix(messages, name)
+        def lead(msg):
+            return replace_lead(msg, name, self.box)
+
+        count, notice = batch_prefix(messages, name, lead)
         if self.stop:
             return
         claimed = self.log.claim_many(self.box, name, messages[:count], term, still_eligible=still_eligible)
         if not claimed or self.stop:
             return
-        wire = "\n".join(pane_message(msg, name) for msg in claimed)
+        wire = "\n".join(pane_message(msg, name, lead(msg)) for msg in claimed)
         if notice:
             wire += "\n" + notice
         ids = tuple(msg["id"] for msg in claimed)
@@ -2758,6 +2847,23 @@ def ensure_keeper(cfg, state, hc, view, force=False):
                   "factory.version": VERSION, "name": "keeper"}
         terminal = hc.run(argv, cwd=team["root"], env=env, labels=labels)["address"]
         return _wait_for_beat(log.state, hc, terminal)
+
+
+def require_current_keeper(cfg, state, hc, view):
+    """qa1_b_replace_cancel.md §3.6: a replacement (or a hold) is stored only once the keeper that serves the team
+    runs this script's version. ensure_keeper returns any healthy keeper, and an older one serves for up to 30 s
+    after an update; it knows nothing of replaces. A stopped team passes: its next keeper starts from this script.
+    Raises Problem (nothing stored) otherwise."""
+    retry = "it replaces itself within about 30 s; run this command again then"
+    try:
+        term = ensure_keeper(cfg, state, hc, view)
+        beat = read_beat(state) if term is not None else None
+    except (Problem, HcDown, HcError, OSError, LogDamage) as error:
+        raise Problem(f"the keeper could not be checked ({error})", retry) from error
+    if term is not None and (beat is None or beat[2] != term or beat[1] != VERSION):
+        if beat is None or beat[2] != term:
+            raise Problem("the keeper is starting, or its version is not known yet", retry)
+        raise Problem(f"the keeper still runs Factory {beat[1]}", retry)
 
 
 # ================================================================ layout (launch_layout.md §5)
@@ -3076,6 +3182,148 @@ def outcome_lines(outcomes, operator, sender):
     return lines, int(bool(missing))
 
 
+def _target_problem(box, n, caller, operator, verb):
+    """Why caller may not have message n replaced or dropped (qa1_b_replace_cancel.md §§3.4, 4), or None."""
+    old = box.msgs.get(n)
+    if old is None:
+        return f"message {n} does not exist"
+    if old.get("kind") != "say":
+        what = "a brief" if old.get("kind") == "brief" else "a Factory note"
+        return f"message {n} is {what}; only a message sent with say can be {verb}"
+    if caller not in (old["from"], operator):
+        action = {"replaced": "replace", "dropped": "drop"}[verb]
+        return f"message {n} was sent by @{old['from']}; only @{old['from']} or @{operator} can {action} it"
+    return None
+
+
+def replace_problem(box, numbers, sender, operator, recipients):
+    """Why sender may not replace these messages for these recipients (§3.4), or None."""
+    for n in numbers:
+        problem = _target_problem(box, n, sender, operator, "replaced")
+        if problem:
+            return problem
+        if not set(box.msgs[n]["to"]) & set(recipients):
+            return f"message {n} did not go to {', '.join('@' + r for r in recipients)}"
+    return None
+
+
+def drop_problem(box, numbers, caller, operator, target=None):
+    """Why caller may not drop these messages (for target, when given) (§4), or None."""
+    for n in numbers:
+        problem = _target_problem(box, n, caller, operator, "dropped")
+        if problem:
+            return problem
+        if target is not None and target not in box.msgs[n]["to"]:
+            return f"message {n} did not go to @{target}"
+    return None
+
+
+def drop_lines(box, numbers, dropped, target=None):
+    """drop's report, one line per named copy, from the refreshed box; and whether every one is now dropped."""
+    lines, done = [], True
+    for n in numbers:
+        for r in [target] if target else box.msgs[n]["to"]:
+            o = box.outcome(n, r)
+            if (n, r) in dropped:
+                state = "dropped"
+            elif o["o"] == "dropped":
+                state = f"already dropped ({o.get('why')})"
+            elif o["o"] == "delivered":
+                state = "already delivered"
+            elif o["o"] == "sending":
+                state = "being delivered: not stopped"
+            elif o["o"] == "unconfirmed":
+                state = "delivery unconfirmed"
+            else:
+                state = f"not dropped ({outcome_word(o)})"
+            done = done and o["o"] == "dropped"
+            lines.append(f"message {n} for @{r}: {state}")
+    return lines, done
+
+
+def cmd_drop(args):
+    """Drop the copies of chosen messages that are still waiting; nothing else changes (#244, §4)."""
+    def refuse(reason):
+        print(f"nothing dropped: {reason}", file=sys.stderr)
+        sys.exit(2)
+
+    if not os.environ.get("HC_TERMINAL_ID"):
+        refuse("run up first")
+    hc = Hc()
+    try:
+        cfg, state, me = resolve_team(args, hc)
+    except Problem as error:
+        refuse(f"{error.what}; {error.fix}")
+    except (HcDown, HcError) as error:
+        refuse(str(error))
+    except SystemExit:
+        refuse("run up first")
+    labels = me["labels"] if me else {}
+    caller = labels.get("factory.member")
+    if (not labels.get("factory.team") or not labels.get("factory.dir")
+            or labels.get("factory.kind") not in ("member", "operator") or not isinstance(caller, str) or not caller):
+        refuse("run drop from the operator's pane or the sender's")
+    operator, numbers = cfg.operator["name"], list(dict.fromkeys(args.ids))
+    target = None if args.for_name is None else args.for_name.lstrip("@")
+    if target == "":
+        refuse("give a recipient name with --for")
+    log = open_log(state)
+    try:
+        box = log.read_box()[1]
+    except (LogDamage, OSError) as error:
+        refuse(str(error))
+
+    def check(fresh):
+        return drop_problem(fresh, numbers, caller, operator, target)
+
+    problem = check(box)
+    if problem:
+        refuse(problem)
+    names = [target] if target else sorted({r for n in numbers for r in box.msgs[n]["to"]})
+    try:
+        dropped = log.drop_queued(box, names, why=f"dropped by @{caller}", ids=set(numbers), guard=(box, check))
+    except (LogDamage, ValueError) as error:            # ValueError: judged again on the log under the lock
+        refuse(str(error))
+    except (NotStored, OSError) as error:
+        print(f"the drop may be incomplete: {error}. Check each copy before dropping again:", file=sys.stderr)
+        with contextlib.suppress(LogDamage, OSError):
+            box = log.read_box()[1]                  # else the box as drop_queued left it, its writes applied
+        mine = f"dropped by @{caller}"
+        lines, _ = drop_lines(box, numbers, {(n, r) for n in numbers for r in names
+                                             if box.outcome(n, r).get("why") == mine}, target)
+        print("\n".join(lines))
+        for r in names:                              # enough rows to reach the oldest named copy
+            oldest = min(n for n in numbers if r in box.msgs[n]["to"])
+            count = sum(1 for i, m in box.msgs.items() if i >= oldest and r in m["to"])
+            print(f"@{r}: {factory_command('inbox', '--for', r, count)}")
+        sys.exit(1)
+    lines, done = drop_lines(box, numbers, set(dropped), target)
+    print("\n".join(lines))
+    sys.exit(0 if done else 1)
+
+
+def replaced_lines(box, ident, numbers, recipients):
+    """say's report of each replaced message, per recipient, from the log as it is now (§3.4)."""
+    lines = []
+    for n in numbers:
+        for r in box.msgs[n]["to"]:
+            o = box.outcome(n, r)
+            if r not in recipients:
+                state = f"unchanged ({outcome_word(o)}); @{r} does not get message {ident}"
+            elif o["o"] == "queued" or (o["o"] == "dropped" and o.get("why") == f"replaced by message {ident}"):
+                state = "was still waiting; it will not be delivered"
+            elif o["o"] == "sending":
+                state = f"is being delivered and was not stopped; if it arrives, message {ident} says it replaces it"
+            elif o["o"] == "delivered":
+                state = f"already delivered; message {ident} tells @{r} it replaces it"
+            elif o["o"] == "unconfirmed":
+                state = f"delivery unconfirmed, it may have arrived; message {ident} tells @{r} it replaces it"
+            else:
+                state = f"was already dropped ({o.get('why')})"
+            lines.append(f"message {n} for @{r}: {state}")
+    return lines
+
+
 def _say_payload(args, state, sender, is_member):
     if args.file is None:
         if args.message is None:
@@ -3157,9 +3405,22 @@ def cmd_say(args):
     except ValueError as error:
         refuse(str(error))
     log = open_log(state)
+    numbers, guard = list(dict.fromkeys(args.replaces or ())), None
+    if numbers:
+        if min(numbers) < 1:
+            refuse(f"message {min(numbers)} does not exist")
+        try:
+            require_current_keeper(cfg, state, hc, view)
+        except Problem as error:
+            refuse(f"{error.what}; {error.fix}")
+        try:
+            guard = (log.read_box()[1], lambda box: replace_problem(box, numbers, sender, operator, names))
+        except (LogDamage, OSError) as error:
+            refuse(str(error))
     try:
-        ident, offset, warning = log.add(sender, names, text, kind="say", file=recorded)
-    except LogDamage as error:
+        ident, offset, warning = log.add(sender, names, text, kind="say", file=recorded,
+                                         replaces=numbers or None, guard=guard)
+    except (LogDamage, ValueError) as error:   # ValueError: a replaced number judged on the log under the lock
         refuse(str(error))
     except NotStored as error:
         if error.partial:
@@ -3195,6 +3456,11 @@ def cmd_say(args):
         sys.exit(1)
     lines, code = outcome_lines(outcomes, operator, sender)
     print("\n".join(lines))
+    if numbers:
+        try:
+            print("\n".join(replaced_lines(log.read_box()[1], ident, numbers, names)))
+        except (LogDamage, OSError) as error:
+            print(f"message {ident} is stored; what it replaced could not be read: {error}")
     sys.exit(code)
 
 
@@ -3224,7 +3490,7 @@ def cmd_inbox(args):
         print(f"no messages for @{name}")
     for msg, outcome in rows:
         print(message_header(msg, name))
-        print(f"Outcome: {outcome_word(outcome)}")
+        print(f"Outcome: {inbox_outcome(outcome)}")
         for line in msg["text"].splitlines():
             print(f"    {line}")
 
@@ -3742,10 +4008,10 @@ def write_private(dir_fd, name, text):
 
 
 def claude_settings(level, message_dir):
-    """Claude Code's launch settings for a v2 member (§7): say and inbox run outside a sandbox the owner turned
+    """Claude Code's launch settings for a v2 member (§7): say, inbox and drop run outside a sandbox the owner turned
     on, and at full the hc socket is reachable inside it. The last key skips the first bypassPermissions warning."""
     script = ["python3", str(SCRIPT)]
-    commands = [shlex.join([*script, "say"]) + " *", shlex.join([*script, "inbox"]) + " *"]
+    commands = [shlex.join([*script, command]) + " *" for command in ("say", "inbox", "drop")]
     sandbox = {"excludedCommands": commands, "filesystem": {"allowWrite": [str(message_dir)]}}
     if level == "full":
         sock = os.environ.get("HC_TERMINAL_SOCKET")
@@ -4625,9 +4891,8 @@ def _down(cfg, hc, team, state, names):
     if stopped:
         try:
             box = log.read_box()[1]
-            queued = {n: sum(1 for msg, to in box.pending(n) if box.outcome(msg["id"], to)["o"] == "queued")
-                      for n in stopped}
-            log.drop_queued(box, list(stopped), why="stopped by down")
+            dropped = log.drop_queued(box, list(stopped), why="stopped by down")
+            queued = {n: sum(1 for _, to in dropped if to == n) for n in stopped}
         except (LogDamage, OSError, NotStored) as error:
             print(f"queued messages to the stopped members were not dropped ({error}); their records are kept."
                   f" Run {factory_command('down', *stopped)} again.")
@@ -4952,6 +5217,13 @@ def main(argv=None):
     sy.add_argument("to", nargs="+", help="recipient names separated by spaces or commas, or all for members only; "
                     "the last argument is the message unless --file")
     sy.add_argument("--file", help="send this file's contents")
+    sy.add_argument("--replaces", type=int, action="append", metavar="N",
+                    help="this message replaces message N (repeatable): a copy still waiting is never delivered")
+
+    dr = sub.add_parser("drop", help="drop the copies of messages that are still waiting (sender or operator)")
+    dr.add_argument("ids", nargs="+", type=int, metavar="N", help="message IDs")
+    dr.add_argument("--for", dest="for_name", help="only this recipient's copy")
+    common(dr)
 
     keeper = sub.add_parser("keeper", help="run the team's delivery process")
     keeper.add_argument("--state", required=True)
@@ -4960,7 +5232,7 @@ def main(argv=None):
     if args.cmd == "say":
         args.message = args.to.pop() if args.file is None and len(args.to) > 1 else None
     {"init": cmd_init, "harnesses": cmd_harnesses, "check": cmd_check, "up": cmd_up, "down": cmd_down,
-     "status": cmd_status, "inbox": cmd_inbox, "brief": cmd_brief, "say": cmd_say,
+     "status": cmd_status, "inbox": cmd_inbox, "brief": cmd_brief, "say": cmd_say, "drop": cmd_drop,
      "keeper": cmd_keeper}[args.cmd](args)
 
 

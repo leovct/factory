@@ -29,6 +29,7 @@ Durable storage for every message and every per-recipient outcome (§8.5–8.7):
 | `kind` | str | `say`, `brief` or `note` |
 | `text` | str | Exactly as written by the sender; never changed |
 | `file` | str or absent | Absolute path given with `--file` |
+| `replaces` | list[int] or absent | `say --replaces` (#243): distinct positive message ids this message replaces, each stored once. A number that is not an earlier committed `say` is ignored on replay, never damage, so a stale reference cannot make the log unreadable. See `replaced_by` under Derived facts |
 | `meta` | object or absent | Notes only; see [keeper.md](keeper.md) §5–6. `what` is `blocked:<kind>`, `error`, `exit`, `quiet` or `ready`; `about`, `term` and `since` (the state's `status_ms`) identify a member note; `turns` is a quiet note's snapshot; `digest` a ready note's |
 
 `ok` is the **commit record**: `{"t":"ok","id":N}`, written directly after message N by the same writer in the same lock section. A message exists for delivery, for `inbox` and for every derived fact only once its `ok` record is in the log. A `msg` without one is an *uncommitted entry*: its id is used up, it is never delivered, and `status` counts such entries.
@@ -81,18 +82,24 @@ class Log:
         # LOCK_SH. Records from byte offset to the end and the new offset. offset == 0: full validation. Raises LogDamage.
     def refresh(self, box: "Box") -> None
         # LOCK_SH. Refresh a full box from its proven log lineage, or rebuild it when the lineage changed.
-    def add(self, sender: str, to: list[str], text: str, kind: str = "say",
-            file: str | None = None, meta: dict | None = None) -> tuple[int, int, str | None]
+    def add(self, sender: str, to: list[str], text: str, kind: str = "say", file: str | None = None,
+            meta: dict | None = None, replaces: list[int] | None = None,
+            guard: tuple["Box", Callable[["Box"], str | None]] | None = None) -> tuple[int, int, str | None]
         # LOCK_EX. Validates the prefix, allocates the id, appends msg then ok. Returns (id, offset after the ok record, warning or None).
+        # guard (box, check): before anything is written, box is refreshed under the lock and check(box) runs on it; a problem
+        # is ValueError and nothing is stored, so a reference judged on an older read cannot slip past a repair or an append.
         # Raises ValueError (bad arguments, nothing touched), LogDamage (nothing written), NotStored (the message will never
         # be delivered), or OSError "storage outcome unknown; do not resend; check inbox after repair" (see Append and commit).
     def out(self, box: "Box", id: int, to: str, o: str, **extra) -> bool
         # LOCK_EX. Brings box up to the validated file, then appends the out record only if the move is allowed from the pair's
         # current outcome: sending from queued; delivered and unconfirmed from sending; queued from queued (a new reason) or
         # sending; dropped from queued or sending; nothing after a final outcome. A stale or repeated attempt returns False.
+        # sending is also refused (False) for a copy with replaced_by set (#243).
         # Raises ValueError (bad arguments, a partial box), LogDamage, NotStored, OSError (unreadable read-back).
-    def drop_queued(self, box: "Box", names: set[str], why: str = "stopped by down") -> int
-        # LOCK_EX, one section: dropped for every pair still queued to one of names; returns how many were written.
+    def drop_queued(self, box: "Box", names: set[str], why: str = "stopped by down", ids: set[int] | None = None,
+                    guard=None) -> list[tuple[int, str]]
+        # LOCK_EX, one section: dropped for every pair still queued to one of names (with ids, only copies of those
+        # messages); guard as in add. Returns the (id, recipient) pairs written.
     def remove_delivered_file(self, box: "Box", id: int) -> str | None
         # LOCK_EX. Unlinks the message's managed file once every recipient is delivered; a warning naming the path if it failed.
     def leftovers(self, now: float | None = None) -> tuple[list[dict], list[str]]
@@ -118,6 +125,7 @@ class Box:
     def pending(self, to: str | None = None) -> list[tuple[dict, str]]   # (msg, recipient) pairs not final, by id
     def last_to(self, name: str, sender: str | None = None) -> dict | None   # newest message delivered to name
     def last_from(self, name: str) -> dict | None                            # newest message sent by name
+    def replaced_by(self, id: int, to: str) -> int | None   # the newest committed message replacing this copy (#243)
     # derived facts (§ "Derived facts")
     def briefed(self) -> set[str]                 # terminal IDs with a delivered brief
     def last_note(self, term: str) -> dict | None # meta of the newest member note about that terminal
@@ -198,6 +206,7 @@ Sentence proposed for spec §8.6: "If the disk reports an error after an entry i
 | `say`, `up` (briefs, join news), `brief --send` | `msg` + `ok` | One message per `say`. Briefs are one message per member, since each member's text differs |
 | keeper | `msg` + `ok` for notes; every `out` except the next row | [keeper.md](keeper.md) |
 | `down` | `out` `dropped` for every pair that is `queued` to a member it stops | One `LOCK_EX` section: full read, build a `Box`, append. A pair that is `sending` is left to the keeper |
+| `drop` | `out` `dropped` (why `dropped by @<caller>`) for the named messages' copies that are `queued` | One `LOCK_EX` section, the sender-or-operator check repeated on the refreshed box (#243) |
 
 ### Derived facts
 
@@ -209,6 +218,7 @@ Computed by `Box` from committed records only, so a crash between two steps of t
 | `last_note(term)` | The `meta` of the newest note whose `meta.term` is that terminal. A member note is sent only when the state the keeper observes differs from it in `what` or in `since` ([keeper.md](keeper.md) §5) |
 | `quiet_note()` | The newest note with `meta.what == "quiet"` whose outcome for the operator is not `dropped` |
 | `ready_note()` | The newest note with `meta.what == "ready"` whose outcome for the operator is not `dropped` |
+| `replaced_by(id, to)` | The newest committed message whose `replaces` names `id`, when `to` is a recipient of both and `id` is an earlier `say`. Such a copy is never moved to `sending` (#243) |
 | `deliveries` | The count of `delivered` outcomes of messages that are not notes, in a box replayed from offset 0 (a partial box keeps 0). The quiet note saves it, and a higher count re-arms the quiet rule ([keeper.md](keeper.md) §6) |
 
 ### `say`: waiting for outcomes
@@ -238,7 +248,7 @@ Outcome: delivered
     status: done …
 ```
 
-The word after the time is that recipient's current outcome (`queued (blocked)` with its reason). With no match: `no messages for @NAME`.
+The `Outcome:` line is that recipient's current outcome (`queued (blocked)` with its reason; `dropped (<why>)`). A waiting copy that a later message replaces reads `replaced by message M, not delivered` until the keeper drops it, and a message that replaces one sent to this recipient adds `; replaces N` (#243). With no match: `no messages for @NAME`.
 
 ## Dependencies
 

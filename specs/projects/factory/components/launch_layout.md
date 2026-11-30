@@ -209,7 +209,7 @@ After a successful edit, `up` labels added or swapped terminals with their actua
 
 ## 7. Claude Code settings and sandboxes
 
-`claude_settings(level, message_dir)` keeps v1's shape with these values: `sandbox.excludedCommands` and the matching `permissions.allow` entries are `python3 <SCRIPT> say *` and `python3 <SCRIPT> inbox *`; at `full`, `sandbox.network` is `{"allowUnixSockets": [os.environ["HC_TERMINAL_SOCKET"]]}` on macOS when that variable is set (V12), else `{"allowAllUnixSockets": true}`; the message directory stays in `additionalDirectories`, `Write(...)` and `sandbox.filesystem.allowWrite`. `say` runs outside the sandbox, so it can write the log, reach `hc` and start the keeper; §10.9 proves it for `guarded`.
+`claude_settings(level, message_dir)` keeps v1's shape with these values: `sandbox.excludedCommands` and the matching `permissions.allow` entries are `python3 <SCRIPT> say *`, `python3 <SCRIPT> inbox *` and `python3 <SCRIPT> drop *` (#243: a member drops its own waiting messages); at `full`, `sandbox.network` is `{"allowUnixSockets": [os.environ["HC_TERMINAL_SOCKET"]]}` on macOS when that variable is set (V12), else `{"allowAllUnixSockets": true}`; the message directory stays in `additionalDirectories`, `Write(...)` and `sandbox.filesystem.allowWrite`. `say` runs outside the sandbox, so it can write the log, reach `hc` and start the keeper; §10.9 proves it for `guarded`.
 
 ## 8. Interrupted members (§9.3)
 

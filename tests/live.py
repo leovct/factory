@@ -2773,6 +2773,7 @@ CASES = {   # case -> its subcases: (name, roles it is required for, measurement
     9: (("guarded", "both", False),),    # an operator's guarded peer member (phase_10.md §2)
     10: (("idle-latency", "both", False), ("idle-latency-times", "both", True), ("held-sender-exit", "both", False),
          ("crash", "both", False)),
+    11: (("replace-waiting", "member", False), ("replace-delivered", "member", False), ("drop-one", "member", False)),
     13: (("envelope", "member", False), ("claude-mentions", "member", False)),
     14: (("batch", "member", False), ("overflow", "member", False), ("steering", "member", False)),
 }
@@ -5638,12 +5639,156 @@ def _overflow_lookup(calls, script, header, receipt, markers):
     return None
 
 
+def _held_member(team, view, member, harness):
+    """Keep lead-dev from taking messages (qa1_b_replace_cancel.md §8): a long turn for a between-turns harness, a
+    blocked prompt for one that steers. -> (the queue reason Factory should record, release). NotRun when the hold
+    cannot be made."""
+    if between_turns(harness, "member"):
+        work, release = team.receipt("hold"), team.scratch() / f"release-{token()}"
+        started, finished = token(), token()
+        team.call("say", "lead-dev", team.adapter.long_task(work, started, release, finished), timeout=60)
+        if not team.until(lambda: started in _lines(work) and team.state(member) == "working", 300):
+            release.touch()
+            raise NotRun("the long turn that holds messages did not start")
+        return "busy", release.touch
+    team.call("say", "lead-dev", team.adapter.blocked_request(), timeout=60)
+    if not team.until(lambda: team.state(member) == "blocked", 300):
+        raise NotRun(f"lead-dev never reported blocked (last {team.state(member)}), so no message could be held")
+
+    def answer():
+        view.focus("@lead-dev")
+        view.keys("enter")                          # the owner answers the prompt
+
+    return "blocked", answer
+
+
+def _saw_lines(team, view, terminal, harness, lines, marker):
+    """Consecutive lines of one input: exact in a submitted input, else adjacent on a screen once whitespace and
+    box-drawing borders are removed (a TUI such as OpenCode frames and wraps its input). -> (how seen or None, the
+    screen text around the last line, for the record)."""
+    joined = "\n".join(lines)
+    exact = sum(joined in s for s in _session_inputs(team, harness, marker))
+    if exact:
+        return {"source": "submitted input", "count": exact}, None
+    flat = lambda text: re.sub(r"[\s\u2500-\u257f|]", "", text)
+    near = None
+    for name, text in (("rodeo", view.screen()), ("hc read", _read_pane(team, terminal, 160))):
+        if flat(joined) in flat(text) and marker in text:
+            return {"source": name, "count": flat(text).count(flat(joined))}, None
+        at = text.find(lines[-1])
+        near = near or (text[max(0, at - 400):at + 200] if at >= 0 else None)
+    return None, near
+
+
+def _said(team, *args):
+    code, out = team.call("say", *args, timeout=60)
+    found = _say_id(out)
+    if code not in (0, 1) or not found:
+        raise NotRun(f"say did not store the message: {out[-BOUND:]}")
+    return int(found[1]), out
+
+
+def _replace_waiting(team, view, log, module, member, run, role, harness):
+    receipt, old_tok, new_tok = team.receipt("replace-waiting"), token(), token()
+    how, release = _held_member(team, view, member, harness)
+    try:
+        old, _ = _said(team, "lead-dev", team.adapter.act_append(receipt, old_tok))
+        waited = bool(team.until(lambda: _outcome(log, old, "lead-dev") == ("queued", how), 30))
+        new, out = _said(team, "lead-dev", team.adapter.act_append(receipt, new_tok), "--replaces", str(old))
+    finally:
+        release()
+    team.until(lambda: new_tok in _lines(receipt), 300)
+    team.until(lambda: team.state(member) in READY, 300)
+    time.sleep(10)                                      # time for the replaced copy or a duplicate to show
+    lines = _lines(receipt)
+    line = f"message {old} for @lead-dev: was still waiting; it will not be delivered"
+    outcomes = {"old": _outcome(log, old, "lead-dev"), "new": _outcome(log, new, "lead-dev")}
+    ok = (waited and line in out and lines.count(new_tok) == 1 and old_tok not in lines
+          and outcomes["old"] == ("dropped", f"replaced by message {new}") and outcomes["new"][0] == "delivered")
+    run.row(11, "replace-waiting", role, harness, "pass" if ok else "fail",
+            "a replaced copy still waiting is never delivered; only the replacement is acted on",
+            proof={"held_as": how, "old": old, "new": new, "queued_before_replace": waited, "say_line": line in out,
+                   "outcomes": outcomes, "receipt": [t for t in lines if t in (old_tok, new_tok)]},
+            reason=None if ok else "the replaced copy arrived, the replacement was not acted on once, or say's line"
+                                   " was missing")
+
+
+def _replace_delivered(team, view, log, module, member, run, role, harness):
+    receipt, old_tok, new_tok = team.receipt("replace-delivered"), token(), token()
+    old, _ = _said(team, "lead-dev", team.adapter.act_append(receipt, old_tok))
+    if not (team.until(lambda: old_tok in _lines(receipt), 300) and team.until(lambda: team.state(member) in READY, 300)):
+        raise NotRun("the first message was not acted on")
+    new, out = _said(team, "lead-dev", team.adapter.act_append(receipt, new_tok), "--replaces", str(old))
+    team.until(lambda: new_tok in _lines(receipt), 300)
+    team.until(lambda: team.state(member) in READY, 300)
+    time.sleep(10)
+    header = module.message_header(log.read_box()[1].msgs[new], "lead-dev")
+    lead = f"This replaces message {old}."                # directly under message B's own header
+    seen, screen = _saw_lines(team, view, member, harness, [header, lead], new_tok)
+    lines = _lines(receipt)
+    line = f"message {old} for @lead-dev: already delivered; message {new} tells @lead-dev it replaces it"
+    ok = (line in out and bool(seen) and lines.count(old_tok) == 1 and lines.count(new_tok) == 1
+          and _outcome(log, new, "lead-dev")[0] == "delivered")
+    run.row(11, "replace-delivered", role, harness, "pass" if ok else "fail",
+            "a replacement for a delivered copy starts with the lead line under its header and is acted on",
+            proof={"old": old, "new": new, "say_line": line in out, "lead_seen": seen, "screen_near_lead": screen,
+                   "receipt": [t for t in lines if t in (old_tok, new_tok)]},
+            reason=None if ok else "the lead line was not seen under the header, or the replacement was not acted on")
+
+
+def _drop_one(team, view, log, module, member, run, role, harness):
+    receipt, toks = team.receipt("drop-one"), [token() for _ in range(3)]
+    how, release = _held_member(team, view, member, harness)
+    try:
+        ids = [_said(team, "lead-dev", team.adapter.act_append(receipt, t))[0] for t in toks]
+        waited = bool(team.until(lambda: _outcome(log, ids[0], "lead-dev") == ("queued", how)   # the head carries
+                                 and all(_outcome(log, i, "lead-dev")[0] == "queued" for i in ids), 30))   # the reason
+        code, out = team.call("drop", str(ids[1]), timeout=60)
+    finally:
+        release()
+    team.until(lambda: toks[0] in _lines(receipt) and toks[2] in _lines(receipt), 300)
+    team.until(lambda: team.state(member) in READY, 300)
+    time.sleep(10)
+    acted = [t for t in _lines(receipt) if t in toks]
+    outcomes = [_outcome(log, i, "lead-dev") for i in ids]
+    ok = (waited and code == 0 and out.strip() == f"message {ids[1]} for @lead-dev: dropped"
+          and acted == [toks[0], toks[2]] and outcomes[1][0] == "dropped"
+          and (outcomes[1][1] or "").startswith("dropped by @")
+          and outcomes[0][0] == outcomes[2][0] == "delivered")
+    run.row(11, "drop-one", role, harness, "pass" if ok else "fail",
+            "of three waiting messages, the dropped middle one never arrives; the others are acted on in order",
+            proof={"held_as": how, "ids": ids, "queued_before_drop": waited, "drop_exit": code,
+                   "drop_output": out[-BOUND:], "outcomes": outcomes, "acted": acted},
+            reason=None if ok else "the dropped message arrived, or the others were not acted on once, in order")
+
+
+def case_11(run, role, harness, adapter_class):
+    """#243 (qa1_b_replace_cancel.md §8): replace a waiting copy, replace a delivered one, drop one of three."""
+    team, peer = _team_for(adapter_class, role, harness)
+    with team:
+        names = [name for name, _ in subcases(11, role, harness)]
+        if not _up(team, run, 11, role, harness, names, settle_team=False):
+            return
+        log, module = factory_log(team), factory_module(team.script)
+        member, view = team.member("lead-dev"), _pane_view(team)
+        for name, trial in (("replace-waiting", _replace_waiting), ("replace-delivered", _replace_delivered),
+                            ("drop-one", _drop_one)):
+            if not team.until(lambda: team.state(member) in READY, 300):
+                run.row(11, name, role, harness, "not_run", f"case 11 {name}",
+                        reason=f"lead-dev did not settle before the trial (last {team.state(member)})")
+                continue
+            try:
+                trial(team, view, log, module, member, run, role, harness)
+            except NotRun as why:
+                run.row(11, name, role, harness, "not_run", f"case 11 {name}", reason=str(why))
+
+
 CROSS_FUNCTIONS = {"two-teams": cross_two_teams, "multi-down": cross_multi_down, "owner-pane": cross_owner_pane,
                    "other-version": cross_other_version}
 
 
 CASE_FUNCTIONS = {1: case_1, 2: case_2, 3: case_3, 4: case_4, 5: case_5, 6: case_6, 7: case_7, 8: case_8, 9: case_9,
-                  10: case_10, 13: case_13, 14: case_14}
+                  10: case_10, 11: case_11, 13: case_13, 14: case_14}
 
 
 def _file_evidence(run, first_row):
@@ -5697,7 +5842,7 @@ def qualify(target, role=None, cases=None, json_path=None, fixture=False):
         cases = cases or list(range(1, 11))
         bad = [c for c in cases if c not in CASES]
         if bad:
-            raise ValueError(f"cases are 1 to 10, 13 and 14, not {bad}")
+            raise ValueError(f"cases are 1 to 11, 13 and 14, not {bad}")
         selected = [(r, h, c) for r, h in select_profiles(target, role) for c in cases if subcases(c, r, h)]
         mode = "fixture" if fixture else "real"
     run = Qualification(mode, json_path, _versions())
@@ -6005,7 +6150,7 @@ def main(argv=None):
     qual = sub.add_parser("qualify", help="the live qualification of phase_8.md: a harness, or cross")
     qual.add_argument("target", help=f"one of {', '.join(QUALIFY_HARNESSES)}, or cross")
     qual.add_argument("--role", choices=["operator", "member"])
-    qual.add_argument("--case", type=int, action="append", dest="cases", help="1 to 10, 13 or 14; repeat for several")
+    qual.add_argument("--case", type=int, action="append", dest="cases", help="1 to 11, 13 or 14; repeat for several")
     qual.add_argument("--json", help="checkpoint the evidence to this file after each case")
     qual.add_argument("--fixture", action="store_true", help="fake agents only: never a qualification")
     rep = sub.add_parser("report", help="write docs/qualification/<harness>.md from qualify --json evidence")

@@ -30,6 +30,8 @@ A delivery can contain several messages in order. Read all the envelopes and any
 
 Claude Code can suggest a native session when an authored message contains a literal `@name`. Factory preserves the message text. For team replies, use the bare sender name in the Factory header with `say`.
 
+When an instruction you sent is out of date, send its correction with `factory.py say NAME --replaces N` instead of a separate follow-up. A copy of N still waiting is never delivered; one that already arrived stays, and the correction starts with `This replaces message N.` `say` lists, per recipient, which happened. To withdraw a waiting message without a replacement, run `factory.py drop N` (`--for NAME` for one recipient's copy). Neither stops a copy that is being delivered or recalls one already read; use only exact message numbers. A member's own messages can be replaced or dropped by that member or by you.
+
 Check the reported tests before accepting work. `say` prints a message ID and one outcome per recipient.
 
 | Outcome | Action |

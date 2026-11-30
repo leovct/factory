@@ -37,6 +37,7 @@ Use `factory.py say` for every team message. Members send private drafts with `-
 | `brief` | `factory.py brief` previews the team brief and `factory.py brief NAME` previews a member's instructions. `factory.py brief --send NAME` sends the brief to a running member. |
 | `say` | `factory.py say NAME --file PATH`. Separate recipients with spaces or commas. `all` selects other live members. The operator can pass quoted text in place of the file. |
 | `inbox` | `factory.py inbox [N] [--for NAME]` shows recent messages and their outcomes. It defaults to the last ten addressed to you. |
+| `say --replaces`, `drop` | `factory.py say NAME --replaces N …` sends a correction: a waiting copy of N is never delivered, and a delivered one is named in the new message. `factory.py drop N [--for NAME]` discards waiting copies only. Either works for N's sender or you. |
 
 Bare `/factory2` starts setup if either project file is missing. Otherwise run `status`. If no member runs, run `up`. Use `up <names>` for gone members and start extra members only when asked. Report blocked members by name. Reconcile unfinished work even if everyone is running.
 

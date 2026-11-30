@@ -38,7 +38,8 @@ def find_team(args) -> tuple[Config, pathlib.Path | None, dict | None]
 | `up` | `[names…] [--fresh] [--timeout S]` | yes | operator pane | 0; 2 refused, preflight failed or the team lock is held (nothing changed); 3 a member not started, not ready or not briefed |
 | `down` | `[names…]` | yes | operator | 0; 1 a member could not be stopped or a removed member is still running after shutdown; 2 refused or the team lock is held |
 | `status` | | yes | anyone | 0; 2 `hc` unreachable |
-| `say` | `NAME [NAME…] (--file PATH | TEXT)` | yes | operator or member | 0; 1; 2 (below) |
+| `say` | `NAME [NAME…] (--file PATH | TEXT) [--replaces N]…` | yes | operator or member | 0; 1; 2 (below) |
+| `drop` | `N [N…] [--for NAME]` | yes | the message's sender or the operator | 0 every named copy is now dropped; 1 otherwise or the drop may be incomplete; 2 refused |
 | `keeper` | `--state DIR` | yes | Factory | 0 |
 
 Removed: `wait`, `prompt`, `continue`, `up --restart`, `up --no-brief`, `wait --seen`. `--timeout` is now seconds (default `LAUNCH_TIMEOUT`).
@@ -65,6 +66,13 @@ Refusals exit 2 and print `nothing sent: <reason>`. A storage failure has the di
 | text longer than `MAX_TEXT` bytes | `message is <n> bytes; the limit is 65536. Write it to a file and send the path` |
 | a file in the sender's message directory with a bad name | v1's message |
 | `LogDamage` | the diagnosis |
+| `--replaces N`: N is not a committed message (or not positive) | `message N does not exist` |
+| `--replaces N`: N is a brief or a note | `message N is a brief; only a message sent with say can be replaced` (or `is a Factory note; …`) |
+| `--replaces N`: the caller is neither N's sender nor the operator | `message N was sent by @x; only @x or @<operator> can replace it` |
+| `--replaces N`: none of N's recipients gets the new message | `message N did not go to @a, @b` |
+| `--replaces`: the serving keeper runs another Factory version, or cannot be checked (`require_current_keeper`, checked before anything is stored; a stopped team passes) | `the keeper still runs Factory X; it replaces itself within about 30 s; run this command again then` (or `the keeper could not be checked (…)`) |
+
+The `--replaces` checks run on the log refreshed under the write lock (`Log.add`'s guard); one bad number stores nothing. After the outcome lines, `say` prints one line per recipient of each replaced message ([functional_spec.md](../functional_spec.md) §8.8); if that read fails: `message M is stored; what it replaced could not be read: <error>`. Exit codes do not change.
 
 When `--file` is present, every positional argument is a recipient. Inline text passed beside it is validated as a name.
 
@@ -75,6 +83,10 @@ When `log.add` returns a warning (the commit record is completely written but th
 Once the message is stored, `say` prints its ID before trying the keeper. Startup or outcome-read errors include the ID and leave the stored message available through `inbox`.
 
 Names are split on spaces and commas, `@` stripped, duplicates removed; `all` expands to every other member with a live terminal. One refused name refuses the whole command (§8.5).
+
+### `drop`
+
+`drop N [N…] [--for NAME]` from a team pane: the caller is its `factory.member` label (operator or member). Refusals print `nothing dropped: <reason>` and exit 2: the first three `--replaces` reasons above (with "dropped" and "drop"), and with `--for` `message N did not go to @NAME`. `Log.drop_queued(box, recipients, why="dropped by @<caller>", ids=…, guard=…)` judges them again on the log under its lock and drops only the copies still `queued`. Then one line per named copy, from the refreshed box: `message N for @r: dropped`, or `already delivered`, `being delivered: not stopped`, `delivery unconfirmed`, `already dropped (<why>)`. A storage error prints that the drop may be incomplete, then each named copy's state from the log read again, and per recipient an `inbox --for NAME N` whose count reaches its oldest named copy, and exits 1. A managed message file is left for `up`'s leftover report, as after `down`.
 
 Output and exit code:
 
