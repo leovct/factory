@@ -1986,6 +1986,88 @@ class TeamCase(HcBackend, unittest.TestCase):
         return self.cmd(terminal, "say", *argv)
 
 
+class MessagingArgumentsTests(unittest.TestCase):
+    def parse(self, command, *argv):
+        with patch.object(factory, "cmd_" + command.replace("-", "_")) as handler:
+            factory.main([command, *argv])
+        handler.assert_called_once()
+        return handler.call_args.args[0]
+
+    def test_say_options_before_between_and_after_names_and_message(self):
+        names, message = ["lead-dev,reviewer", "pm"], "reviewer"
+        options = [(["--replaces", "7"], "replaces", [7]),
+                   (["--replaces", "7", "--replaces", "9"], "replaces", [7, 9]),
+                   (["--needs-reply"], "needs_reply", True),
+                   (["--reply-to", "4"], "reply_to", [4]),
+                   (["--no-wake"], "no_wake", True)]
+        for flags, attribute, value in options:
+            for argv in ([*flags, *names, message], [*names, *flags, message], [*names, message, *flags]):
+                with self.subTest(argv=argv):
+                    args = self.parse("say", *argv)
+                    self.assertEqual((args.cmd, args.to, args.message), ("say", names, message))
+                    self.assertEqual(getattr(args, attribute), value)
+        args = self.parse("say", "--replaces", "7", "lead-dev", "--replaces", "9", "correction",
+                          "--replaces", "10")
+        self.assertEqual(args.replaces, [7, 9, 10])
+
+    def test_say_file_leaves_all_positionals_as_names_and_preserves_abbreviations(self):
+        args = self.parse("say", "lead-dev,", "--f", "/tmp/my draft.md", "reviewer", "--needs-repl")
+        self.assertEqual((args.to, args.file, args.message), (["lead-dev,", "reviewer"], "/tmp/my draft.md", None))
+        self.assertTrue(args.needs_reply)
+        args = self.parse("say", "lead-dev", "--reply-t", "4", "word")
+        self.assertEqual(args.reply_to, [4])
+
+    def test_say_double_dash_keeps_a_flag_like_message_literal(self):
+        args = self.parse("say", "lead-dev", "--needs-reply", "--", "--no-wake")
+        self.assertEqual((args.to, args.message), (["lead-dev"], "--no-wake"))
+        self.assertFalse(args.no_wake)
+        self.assertTrue(args.needs_reply)
+        for flags in ([], ["--replaces", "7"]):
+            with self.subTest(flags=flags):
+                args = self.parse("say", *flags, "--", "lead-dev", "reviewer", "--no-wake")
+                self.assertEqual((args.to, args.message), (["lead-dev", "reviewer"], "--no-wake"))
+                self.assertFalse(args.no_wake)
+                self.assertEqual(args.replaces, [7] if flags else None)
+
+    def test_attached_option_value_double_dash_does_not_end_options(self):
+        say = self.parse("say", "lead-dev", "--file=--", "reviewer", "--needs-reply")
+        self.assertEqual((say.to, say.file, say.message), (["lead-dev", "reviewer"], "--", None))
+        self.assertTrue(say.needs_reply)
+        cancel = self.parse("cancel", "--file=--", "--", "lead-dev", "--file")
+        self.assertEqual((cancel.name, cancel.file, cancel.reason), ("lead-dev", "--", "--file"))
+
+    def test_drop_and_release_do_not_split_their_lists_at_options(self):
+        root = "/tmp/team root"
+        drop = self.parse("drop", "7", "--f", "reviewer", "--cw", root, "9")
+        self.assertEqual((drop.cmd, drop.ids, drop.for_name, drop.cwd), ("drop", [7, 9], "reviewer", root))
+        release = self.parse("release", "--cw", root, "lead-dev", "--drop-q", "reviewer")
+        self.assertEqual((release.cmd, release.names, release.drop_queued, release.cwd),
+                         ("release", ["lead-dev", "reviewer"], True, root))
+
+    def test_cancel_and_waive_reply_accept_options_between_their_arguments(self):
+        cancel = self.parse("cancel", "lead-dev", "--cwd", "/tmp", "stop that")
+        self.assertEqual((cancel.name, cancel.reason, cancel.cwd), ("lead-dev", "stop that", "/tmp"))
+        for argv in (["--for", "lead-dev", "7"], ["7", "--for", "lead-dev"]):
+            waiver = self.parse("waive-reply", *argv)
+            self.assertEqual((waiver.id, waiver.for_name), (7, "lead-dev"))
+
+    def test_help_and_usage_errors_name_the_subcommand(self):
+        for command, invalid in (("say", ["lead-dev", "--cwd", "/tmp", "message"]),
+                                 ("drop", ["--for", "lead-dev", "invalid"]), ("release", ["--drop-queued"]),
+                                 ("cancel", ["--file"])):
+            for argv, code in ((["--help"], 0), (invalid, 2)):
+                with self.subTest(command=command, argv=argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    with (contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+                          self.assertRaises(SystemExit) as exited):
+                        factory.main([command, *argv])
+                    self.assertEqual(exited.exception.code, code)
+                    output = err.getvalue() if code else out.getvalue()
+                    self.assertRegex(output, rf"^usage: .* {command} ")
+                    if command == "say" and code:
+                        self.assertIn("unrecognized arguments: --cwd", output)
+
+
 @fake_only
 class ReplyIntentTests(TeamCase):
     def setUp(self):
@@ -2269,7 +2351,7 @@ class ReplaceTests(TeamCase):
         status, out, err = self.send("lead-dev", "review a032df1")
         old = self.ident(out)
         self.assertEqual(self.outcome(old), {**self.outcome(old), "o": "queued", "why": "busy"})
-        status, out, err = self.send("lead-dev", "a032df1 merged; review 7dd05b1 instead", "--replaces", str(old))
+        status, out, err = self.send("lead-dev", "--replaces", str(old), "a032df1 merged; review 7dd05b1 instead")
         new = self.ident(out)
         self.assertEqual(status, 0, err)
         self.assertIn(f"message {old} for @lead-dev: was still waiting; it will not be delivered", out)
@@ -2469,11 +2551,69 @@ class ReplaceTests(TeamCase):
                 status, out, err = self.say(self.operator, "lead-dev", "second", "--replaces", str(old))
             self.assertEqual((status, out), (2, ""))
             self.assertTrue(err.startswith("nothing sent: the keeper could not be checked ("), err)
+            self.assertNotIn("30 s", err)
             self.assertEqual(self.log.path.read_bytes(), before)
         self.beat = (1, factory.VERSION, "t999", 0.0)               # a beat for another terminal
         with patch.object(factory, "ensure_keeper", return_value="keeper"):
             self.assertEqual(self.say(self.operator, "lead-dev", "x", "--replaces", str(old))[0], 2)
         self.assertEqual(self.log.path.read_bytes(), before)
+
+    def test_read_only_keeper_lock_refuses_say_with_state_access_guidance(self):
+        self.member(app="codex", status="working")
+        old = self.add("lead-dev", "first")
+        before = self.log.path.read_bytes()
+        real_open = factory.private_open
+        for number in (errno.EROFS, errno.EACCES):
+            def open_state(path, *args, **kwargs):
+                if path == "keeper.start":
+                    raise OSError(number, os.strerror(number), path)
+                return real_open(path, *args, **kwargs)
+
+            with self.subTest(errno=number), patch.object(factory, "private_open", open_state):
+                code, out, err = self.say(self.operator, "lead-dev", "--replaces", str(old), "correction")
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertIn(os.strerror(number), err)
+                self.assertIn(f"this command needs read and write access to Factory's state directory at"
+                              f" {self.state_dir} and its files", err)
+                self.assertNotIn("30 s", err)
+                self.assertEqual(self.log.path.read_bytes(), before)
+
+    def test_the_30_second_retry_for_missing_beat_requires_a_starting_keeper(self):
+        self.member(app="codex", status="working")
+        old = self.add("lead-dev", "first")
+        before = self.log.path.read_bytes()
+        keeper, _ = self.terminal("keeper", kind="keeper", status=None)
+        self.beat = None
+        created = self.hc.get(keeper)["created_ms"] / 1000
+        for age in (0, factory.BEAT_STALE + 1):
+            with (self.subTest(age=age), patch.object(factory, "ensure_keeper", return_value=keeper),
+                  patch.object(factory.time, "time", return_value=created + age)):
+                code, out, err = self.say(self.operator, "lead-dev", "--replaces", str(old), "correction")
+                self.assertEqual((code, out), (2, ""), err)
+                if age:
+                    self.assertIn("the keeper's version could not be verified", err)
+                    self.assertNotIn("30 s", err)
+                else:
+                    self.assertIn("the keeper is starting", err)
+                    self.assertIn("wait up to 30 s", err)
+                self.assertEqual(self.log.path.read_bytes(), before)
+
+    def test_missing_inline_message_refuses_without_storing(self):
+        self.member()
+        before = self.log.path.read_bytes()
+        with patch.object(factory, "require_current_keeper", side_effect=AssertionError("checked too soon")):
+            code, out, err = self.say(self.operator, "lead-dev", "--needs-reply")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("nothing sent: give a message or --file", err)
+        self.assertEqual(self.log.path.read_bytes(), before)
+
+    def test_dash_leading_inline_text_is_delivered_unchanged(self):
+        term = self.member()
+        code, out, err = self.send("lead-dev", "--", "--no-wake")
+        self.assertEqual(code, 0, out + err)
+        ident = self.ident(out)
+        self.assertEqual(self.outcome(ident)["o"], "delivered")
+        self.assertEqual(self.inputs(term, None)[-1].splitlines()[-1], "--no-wake")
 
     def test_replace_survives_keeper_restart(self):
         term = self.member(app="codex", status="working")
@@ -3531,15 +3671,23 @@ class TeamCommandTests(TeamCase):
         self.assertEqual(waited.call_args.args[3], waited.call_args.args[4])
         self.assertLessEqual(waited.call_args.args[3], time.monotonic())
 
-    def test_a_trust_dialog_without_keys_is_left_to_the_owner(self):
+    def test_agy_trust_recovery_checks_settings_before_briefing(self):
         self.assertEqual(factory.TABLE["agy"]["dialogs"], [["Do you trust the contents of this project?", []]])
         self.env.write_brief(formation({"pm": {"harness": "agy"}}))
         self.fake.on_run("pm", status="idle", screen="Do you trust the contents of this project?")
         code, out, err = self.cmd(self.operator, "up")
-        self.assertEqual(code, 3)
+        self.assertEqual(code, 3, out + err)
         term = self.member_terms()["pm"]
-        self.assertIn(f"ask the owner to answer the trust prompt in {term}. Do not press keys there. "
-                      "After the owner answers, run " + CMD("brief", "--send", "pm"), err)
+        code, retry, retry_err = self.cmd(self.operator, "brief", "--send", "pm")
+        self.assertEqual(code, 1, retry + retry_err)
+        brief = CMD("brief", "--send", "pm")
+        handoff = (f"ask the owner to answer the trust prompt in {term}. Do not press keys there. "
+                   "After the owner answers, compare agy's trustedWorkspaces with the backup and restore missing "
+                   "entries, keeping the new entry. See [the Launch guide]"
+                   "(https://github.com/pkieltyka/factory/blob/master/docs/getting-started.md#launch). Then run ")
+        for output in (err, retry):
+            self.assertIn(handoff + brief, output)
+            self.assertEqual(output.count(brief), 1)
         self.assertFalse(self.fake.calls("terminal.keys"))
         self.assertFalse([m for m in self.log.read_box()[1].msgs.values() if m["kind"] == "brief"])
 
@@ -3558,6 +3706,8 @@ class TeamCommandTests(TeamCase):
         code, out, _ = self.cmd(self.operator, "brief", "--send", "lead-dev")
         self.assertEqual(code, 1, out)
         self.assertIn(handoff, out)
+        self.assertNotIn("trustedWorkspaces", err + out)
+        self.assertNotIn("getting-started.md#launch", err + out)
         self.assertFalse(self.fake.calls("terminal.keys"))
         self.assertFalse(self.log.read_box()[1].msgs)
 
@@ -3915,14 +4065,14 @@ class TeamCommandTests(TeamCase):
         clock.sleep = lambda s: setattr(clock, "t", clock.t + s)
         hc = types.SimpleNamespace(get=lambda a: {"state": "live", "status": {"state": "done"}},
                                    read=lambda a: "", keys=lambda a, k: None)
-        self.assertEqual(factory.await_ready(hc, {"x": (record, [])}, timeout=1, clock=clock),
+        self.assertEqual(factory.await_ready(hc, {"x": (record, {})}, timeout=1, clock=clock),
                          {"x": "not ready after 1 s (done)"})
-        self.assertEqual(factory.await_ready(hc, {"x": (record, [])}, timeout=1, clock=clock, ready=("idle", "done")),
+        self.assertEqual(factory.await_ready(hc, {"x": (record, {})}, timeout=1, clock=clock, ready=("idle", "done")),
                          {"x": None})
         hc.read = lambda a: "Do you trust the contents of this project?"
-        dialog = [["Do you trust the contents of this project?", []]]
+        profile = {"dialogs": [["Do you trust the contents of this project?", []]]}
         self.assertIn(f"ask the owner to answer the trust prompt in {term}",
-                      factory.await_ready(hc, {"x": (record, dialog)}, timeout=1, clock=clock,
+                      factory.await_ready(hc, {"x": (record, profile)}, timeout=1, clock=clock,
                                           ready=("idle", "done"))["x"])
 
     def test_brief_send_closes_by_whether_the_terminal_was_briefed(self):
@@ -6407,6 +6557,129 @@ class CancelTests(TeamCase):
         self.deliver()
         self.assertEqual(self.outcome(waiting), {**self.outcome(waiting), "o": "queued", "why": "held"})
         self.assertIn("lead-dev", self.held())
+
+
+@fake_only
+class StateAccessTests(TeamCase):
+    def setUp(self):
+        super().setUp()
+        self.operator, _ = self.terminal("operator", kind="operator")
+        self.term, _ = self.terminal("lead-dev")
+
+    def deny_open(self, name, *, after=0, read=False):
+        real_open = factory.private_open
+        attempts = 0
+
+        def denied(path, flags, *args, **kwargs):
+            nonlocal attempts
+            reading = flags & os.O_ACCMODE == os.O_RDONLY
+            if path == name and reading == read:
+                attempts += 1
+                if attempts > after:
+                    number = errno.EACCES if read else errno.EROFS
+                    raise OSError(number, os.strerror(number), path)
+            return real_open(path, flags, *args, **kwargs)
+
+        return patch.object(factory, "private_open", denied)
+
+    def assert_access(self, output, number=errno.EROFS):
+        self.assertIn(f"this command needs read and write access to Factory's state directory at"
+                      f" {self.state_dir} and its files", output)
+        self.assertIn(os.strerror(number), output)
+        self.assertNotIn("Traceback", output)
+        self.assertNotIn("Check the disk", output)
+        self.assertNotIn("30 s", output)
+
+    def test_lifecycle_lock_denial_changes_no_team_state(self):
+        factory.set_held(self.state_dir, ["lead-dev"], True)
+        self.add("lead-dev", "waiting")
+        team, log = self.state_dir / "team.json", self.log.path
+        original = team.read_bytes(), log.read_bytes()
+        for command in (["cancel"], ["down"], ["down", "--cancel"], ["up"], ["release"]):
+            with self.subTest(command=command), self.deny_open("up.lock"):
+                code, out, err = self.cmd(self.operator, *command, "lead-dev")
+                self.assertEqual((code, out), (2, ""), err)
+                self.assert_access(err)
+                self.assertIn("Nothing was changed.", err)
+            self.assertEqual((team.read_bytes(), log.read_bytes()), original)
+        for method in ("terminal.run", "terminal.kill", "terminal.interrupt", "terminal.label", "terminal.send"):
+            self.assertFalse(self.fake.calls(method))
+
+    def test_plain_say_denied_at_log_append_uses_the_shared_message(self):
+        self.add("lead-dev", "earlier")
+        before = self.log.path.read_bytes()
+        with self.deny_open(factory.Log.LOG):
+            code, out, err = self.say(self.operator, "lead-dev", "new message")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("not stored:", err)
+        self.assert_access(err)
+        self.assertEqual(self.log.path.read_bytes(), before)
+
+    def test_drop_denied_on_initial_team_read_is_a_refusal(self):
+        ident = self.add("lead-dev", "still waiting")
+        before = self.log.path.read_bytes()
+        with self.deny_open("team.json", read=True):
+            code, out, err = self.cmd(self.operator, "drop", str(ident))
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("nothing dropped:", err)
+        self.assertNotIn("may be incomplete", err)
+        self.assert_access(err, errno.EACCES)
+        self.assertEqual(self.log.path.read_bytes(), before)
+
+    def test_down_leaves_the_member_running_when_the_log_cannot_be_read(self):
+        self.add("lead-dev", "still waiting")
+        before = self.log.path.read_bytes()
+        with self.deny_open(factory.Log.LOG, read=True):
+            code, out, err = self.cmd(self.operator, "down", "lead-dev")
+        self.assertEqual(code, 1, out + err)
+        self.assert_access(out, errno.EACCES)
+        self.assertIn(factory.Log.LOG, out)
+        self.assertIn("members left running", out)
+        self.assertFalse(self.fake.calls("terminal.kill"))
+        self.assertEqual(self.hc.get(self.term)["state"], "live")
+        self.assertEqual(self.log.path.read_bytes(), before)
+
+    def test_drop_keeps_report_for_each_copy_after_read_only_failure(self):
+        first, second = self.add("lead-dev", "first"), self.add("lead-dev", "second")
+        with self.deny_open(factory.Log.LOG, after=1):
+            code, out, err = self.cmd(self.operator, "drop", str(first), "--for", "lead-dev", str(second))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("the drop may be incomplete", err)
+        self.assert_access(err)
+        self.assertIn(f"message {first} for @lead-dev: dropped", out)
+        self.assertIn(f"message {second} for @lead-dev: not dropped", out)
+        self.assertEqual((self.outcome(first)["o"], self.outcome(second)["o"]), ("dropped", "queued"))
+
+    def test_release_keeps_hold_after_one_of_two_drops(self):
+        factory.set_held(self.state_dir, ["lead-dev"], True)
+        first, second = self.add("lead-dev", "first"), self.add("lead-dev", "second")
+        with self.deny_open(factory.Log.LOG, after=1):
+            code, out, err = self.cmd(self.operator, "release", "lead-dev", "--drop-queued")
+        self.assertEqual(code, 1, out + err)
+        self.assert_access(out)
+        self.assertIn("@lead-dev stays held", out)
+        self.assertIn(f"dropped so far: #{first}", out)
+        self.assertEqual((self.outcome(first)["o"], self.outcome(second)["o"]), ("dropped", "queued"))
+        self.assertIn("lead-dev", factory.read_team(self.state_dir)["held"])
+
+    def test_release_reports_the_drop_when_the_final_hold_write_is_uncertain(self):
+        factory.set_held(self.state_dir, ["lead-dev"], True)
+        ident = self.add("lead-dev", "waiting")
+        set_held = factory.set_held
+
+        def write_then_fail(*args, **kwargs):
+            set_held(*args, **kwargs)
+            raise OSError(errno.EROFS, os.strerror(errno.EROFS))
+
+        with patch.object(factory, "set_held", side_effect=write_then_fail):
+            code, out, err = self.cmd(self.operator, "release", "lead-dev", "--drop-queued")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn(f"dropped: #{ident}", out)
+        self.assertNotIn("stays held", out + err)
+        self.assertNotIn("Nothing was changed", out + err)
+        self.assert_access(err)
+        self.assertEqual(self.outcome(ident)["o"], "dropped")
+        self.assertNotIn("held", factory.read_team(self.state_dir))
 
 
 class CliTests(TeamCase):
@@ -9052,7 +9325,7 @@ class ReadyTests(unittest.TestCase):
 
     def ready(self, scripts, dialogs=(), timeout=5, on_keys=None):
         hc = ScriptedHc(scripts, on_keys)
-        started = {a: ({"address": a}, dialogs.get(a, []) if isinstance(dialogs, dict) else list(dialogs))
+        started = {a: ({"address": a}, {"dialogs": dialogs.get(a, []) if isinstance(dialogs, dict) else list(dialogs)})
                    for a in scripts}
         return factory.await_ready(hc, started, timeout=timeout, clock=FakeClock()), hc
 
@@ -9083,7 +9356,7 @@ class ReadyTests(unittest.TestCase):
         hc = ScriptedHc({"a": [("live", "idle", "")]})
         hc.get = lambda address: {"address": address, "state": "finished", "exit_code": None, "signal": 9,
                                   "status": None}
-        out = factory.await_ready(hc, {"a": ({"address": "a"}, [])}, timeout=5, clock=FakeClock())
+        out = factory.await_ready(hc, {"a": ({"address": "a"}, {})}, timeout=5, clock=FakeClock())
         self.assertEqual(out, {"a": "was stopped by signal 9"})
 
     def test_a_dialog_is_answered_on_its_second_poll_not_as_it_is_drawn(self):
@@ -9118,7 +9391,7 @@ class ReadyTests(unittest.TestCase):
         clock = FakeClock()
         hc = ScriptedHc({"a": [("live", "working", "")] * 6 + [("live", "idle", "")],
                          "b": [("live", "working", "")] * 8 + [("live", "idle", "")]})
-        out = factory.await_ready(hc, {"a": ({"address": "a"}, []), "b": ({"address": "b"}, [])}, timeout=60,
+        out = factory.await_ready(hc, {"a": ({"address": "a"}, {}), "b": ({"address": "b"}, {})}, timeout=60,
                                   clock=clock)
         self.assertEqual(out, {"a": None, "b": None})
         self.assertEqual(clock.now, 4.0)

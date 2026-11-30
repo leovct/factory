@@ -49,6 +49,8 @@ Removed: `wait`, `prompt`, `continue`, `up --restart`, `up --no-brief`, `wait --
 
 When `up` starts or resumes any member, it prints one reminder to read `references/leading.md` before the first assignment and wait for each started member's ready or pickup report. Delivery of the brief and receipt of the report are separate events.
 
+`up`, `down`, `cancel`, `release`, `say` and `drop` need read and write access to Factory's state directory and its files. Permission and read-only failures name the directory and the error. A refusal at the first lifecycle lock leaves the team unchanged. If an operation has already begun, use its reported outcomes and check status or inbox before retrying.
+
 ### `say`
 
 Steps: `resolve_team` → `record_session` when the caller is a member ([launch_layout.md](launch_layout.md) §3) → validate → read text → `log.add` → `ensure_keeper` → wait ([message_log.md](message_log.md)) → print. Every `hc` call uses `Hc(expect_core=<team.json core>)`, so a pane whose environment points at another core is refused before anything is written.
@@ -73,11 +75,11 @@ Refusals exit 2 and print `nothing sent: <reason>`. A storage failure has the di
 | `--replaces N`: N is a brief or a note | `message N is a brief; only a message sent with say can be replaced` (or `is a Factory note; …`) |
 | `--replaces N`: the caller is neither N's sender nor the operator | `message N was sent by @x; only @x or @<operator> can replace it` |
 | `--replaces N`: none of N's recipients gets the new message | `message N did not go to @a, @b` |
-| `--replaces`: the serving keeper runs another Factory version, or cannot be checked (`require_current_keeper`, checked before anything is stored; a stopped team passes) | `the keeper still runs Factory X; it replaces itself within about 30 s; run this command again then` (or `the keeper could not be checked (…)`) |
+| `--replaces`: the serving keeper is older, still starting, or cannot be checked (`require_current_keeper` before storage) | Wait up to 30 s to retry for an older or starting keeper. A verification error names the cause. A permission or read-only error names the state directory that the command needs to access. |
 
 The `--replaces` checks run on the log refreshed under the write lock (`Log.add`'s guard); one bad number stores nothing. After the outcome lines, `say` prints one line per recipient of each replaced message ([functional_spec.md](../functional_spec.md) §8.8); if that read fails: `message M is stored; what it replaced could not be read: <error>`. Exit codes do not change.
 
-When `--file` is present, every positional argument is a recipient. Inline text passed beside it is validated as a name.
+Options can come before, between or after positional arguments in `say`, `drop`, `release` and `cancel`. For `say`, the final positional is the inline message. With `--file`, every positional is a recipient. Use `--` before inline text that starts with a dash.
 
 `--needs-reply` asks each recipient to send a linked reply. `--reply-to N` repeats and may accompany `--needs-reply`. Under the add lock, every N must name an earlier committed say addressed to this caller, and the new message must include every original sender. A failed check stores nothing. `--no-wake` waits zero seconds for outcomes and is incompatible with the reply and replacement flags. These flags require a current serving keeper before storing. `waive-reply N [--for NAME]` is a scoped, idempotent metadata write from the requester or operator. It exits 2 on invalid IDs or authority and exits 1 on uncertain storage with an inbox lookup for each affected recipient.
 

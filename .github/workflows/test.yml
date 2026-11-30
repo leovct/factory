@@ -18,6 +18,18 @@ jobs:
           git config --global user.name "factory CI"
           git config --global user.email "ci@example.invalid"
           python3 tests/test_factory.py
+  test-python311:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Run tests
+        run: |
+          git config --global user.name "factory CI"
+          git config --global user.email "ci@example.invalid"
+          python3 tests/test_factory.py
   test-real-hc:
     runs-on: ubuntu-latest
     steps:

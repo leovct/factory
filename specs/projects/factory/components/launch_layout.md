@@ -144,7 +144,7 @@ The program is started directly, not typed into a shell, so v1's 1,024-byte line
 1. `t = hc.get(address)`. `state == "finished"`: settle with `exited (code <n>)` plus the last non-empty line of `hc.read(address)`.
 2. `word = t.status.state` or None. If `word == "working"`: not ready, next member.
 3. Otherwise read the screen: `screen = "".join(hc.read(address).split())`. For each configured dialog whose text, with whitespace removed, is in `screen`:
-   - empty `keys`: ask the operator to have the owner answer in the named pane. The operator presses no keys there and runs the one printed `brief --send NAME` command afterward, using the running script's absolute path and the team's checkout (keeper.md §5).
+   - empty `keys`: ask the operator to have the owner answer in the named pane. The operator presses no keys there and follows the harness's `after_trust` instruction if present. It then runs the one printed `brief --send NAME` command, using the running script's absolute path and the team's checkout (keeper.md §5).
    - not yet answered: `hc.keys(address, keys)` once, remember it, not ready this round;
    - already answered: not ready this round.
 4. No dialog on screen and `word == "idle"`: ready (§6.3). No other word counts.

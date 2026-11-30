@@ -74,7 +74,7 @@ Before `up` starts agy members in untrusted workspaces, [back up agy's trust set
 
 Enter `/factory2 up`. It marks your current pane as the operator and adds the members and a narrow keeper pane to the `team` tab. Your pane stays where it is. Check `/factory2 status` for members, pending messages and keeper state.
 
-If a member's trust prompt remains open, answer it yourself in that pane only if you trust the workspace. Your operator agent should leave the prompt to you and run the printed `brief --send NAME` command afterward. For agy, compare `trustedWorkspaces` with your backup after accepting. Restore any missing entries, keep the new workspace entry and back up the resulting settings.
+If a member's trust prompt remains open, answer it yourself in that pane only if you trust the workspace. For agy, have your operator compare `trustedWorkspaces` with your backup after accepting. Restore any missing entries, keep the new workspace entry and back up the resulting settings. Then have your operator run the printed `brief --send NAME` command.
 
 Factory can trust a Codex member's directory for one launch without adding a saved entry. It skips this override for applicable local distrust, an unreadable or invalid config, a selected profile, a local managed config, or your own project or directory flags. Cloud settings cannot be checked locally. On Codex 0.172.0 the generated entry can supersede cloud distrust for that directory or mask it for a linked worktree's repository root, since Codex checks the directory first. Local managed settings take precedence for the same key.
 

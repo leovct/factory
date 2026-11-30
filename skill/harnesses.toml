@@ -12,6 +12,7 @@
 #                `pointer` (a system line names the file; the text also goes in the first message), `message`
 #   dialogs      start-up questions `up` answers itself: text on the screen, then the keys that accept it. Empty
 #                keys: never answered; `up` reports it and leaves it to the owner
+#   after_trust  instruction to follow after the owner answers and before sending the brief
 #   session      what Factory sets at launch: `id` (an ID it chooses) or `dir` (a session folder per member)
 #   session_env  the variable in which the harness gives its current conversation ID to the commands it runs
 #   session_follow  false: `say` records that variable once per launch, not at every change (LC-12)
@@ -117,6 +118,7 @@ session_env = "ANTIGRAVITY_CONVERSATION_ID"
 status_app = "antigravity"   # its OSC 7501 app (agy as operator at 5cdcbd4; hc-capabilities.md)
 session_follow = false   # LC-12 not shown yet
 dialogs = [["Do you trust the contents of this project?", []]]   # a fallback: LC-7 trusts the member's folder per launch
+after_trust = "compare agy's trustedWorkspaces with the backup and restore missing entries, keeping the new entry. See [the Launch guide](https://github.com/pkieltyka/factory/blob/master/docs/getting-started.md#launch)."
 
 [agy.permissions]   # Factory has no guarded mode for agy. Both levels use the same flags.
 full = ["--mode", "accept-edits", "--settings", '{"toolPermission":"always-proceed"}']

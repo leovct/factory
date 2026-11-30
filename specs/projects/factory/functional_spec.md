@@ -103,7 +103,7 @@ Each member keeps running when clients close, when the owner detaches, and when 
 
 ### 6.3 Readiness and startup dialogs
 
-Factory sends a member its first message once it reports `idle` and none of its known startup dialogs is visible (v1 #125). On `hc` 0.1.20, Claude Code and agy report `blocked` on their trust dialog. Codex reports no state. Factory answers known dialogs with their configured keys once. It sends no keys for Codex or agy trust dialogs. If either remains open, `up` tells the operator to ask the owner to answer in the member's pane, then run the printed `brief --send NAME` command. Members that fail readiness get no brief.
+Factory sends a member its first message once it reports `idle` and none of its known startup dialogs is visible (v1 #125). On `hc` 0.1.20, Claude Code and agy report `blocked` on their trust dialog. Codex reports no state. Factory answers known dialogs with their configured keys once. It sends no keys for Codex or agy trust dialogs. If either remains open, `up` and `brief --send` ask the operator to have the owner answer in the member's pane. For agy, they print the `trustedWorkspaces` check before the `brief --send NAME` recovery command. Factory leaves that check to the operator. Members that fail readiness get no brief.
 
 Factory uses launch-only trust for agy and, when applicable, a `-c` inline `projects` table for the Codex member's own directory (LC-2). No saved entry is added. Factory reads only the project and active-profile settings from the user's and system's base Codex configuration. Applicable local distrust, unreadable or invalid configuration, a selected profile, a local managed file, or owner arguments that specify project trust or change the directory suppress generation.
 
