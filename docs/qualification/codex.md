@@ -24,6 +24,7 @@
 - **Case 8 as operator:** operator-gone and same-pane pass at db85120. quit-during-hold, measurement only: the first Ctrl+C clears the owner's draft, which ends hc's hold, and the held message is then typed, so a keyboard quit cannot happen during a hold.
 - **Case 7 as operator:** at 9cf44d9, suffix, multiline, two-senders and held-quiet pass. The upgrade trial has the requeue history (#3 sending → queued (busy) → sending → delivered in turn 3, started), but that run predates the delivery facts the judge now needs. The rerun at 5caa350 passes. pending-restart is not_run: a Codex operator could not be made to report blocked, the same limit as case 5.
 - **Open rows:** operator 7 pending-restart, member 5 blocked and member 7 pending-restart. In the full preset, Codex was never made to report `blocked`, which all three need. Every other row in both roles has a current pass.
+- **Replace, drop and cancel (#243, #244), as member:** case 11 passes at 55c8103 (run 20261130T154350Z-3372083; held by a long turn). An earlier run at that head (20261130T153845Z-3213823) was not_run: the brief was delivered, but lead-dev was still working on its first turn when the 180 s readiness wait ended, at about 189 s. The rerun reached ready. Case 12 passes at 895d135 (run 20261130T161254Z-3688933); `cancel` ended the turn. Measured: one stop key on an idle member left a typed, unsent line in its input.
 
 <!-- qualify report: generated, do not edit -->
 

@@ -23,6 +23,7 @@
 - **owner-interrupt at 4954e2f:** next-delivery held: both effects once, with M1 acting 68.54 s after Esc, after the next delivery.
   - The owner-line trial failed only on the driver's before-Enter screen check: pi's screen did not show the whole pasted line. M1 acted once after Enter, at 125.57 s, and the owner's receipt was byte-exact.
   - The driver now judges the owner's line by its exact receipt, so the row needs a rerun.
+- **Replace, drop and cancel (#243, #244), as member:** pi never reports blocked (as in case 5), so case 11 holds it with Factory's own `cancel`/`release`. Case 11 passes at 5acf7b5 (run 20261130T160213Z-3642226). At 55c8103, before that hold existed, only replace-delivered ran, and it passed. Case 12 passes at 28b58a9 (run 20261130T162314Z-3824790). `cancel` ended the turn, 9.7 s after the stop key. Measured: a typed, unsent line stayed in an idle member's input after one stop key.
 
 <!-- qualify report: generated, do not edit -->
 

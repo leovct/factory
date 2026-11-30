@@ -13,6 +13,7 @@
   - case 6 member-switch: not_run. No agy command to start a new conversation is known yet; the first five slash-menu entries have none.
   - case 7 upgrade: failed at cc2e84e because the Codex operator ignored text typed into its working turn. At 709f1a3, with the Codex operator taking messages between turns, it passes. @lead-dev's screens and transcript show #3 requeued busy during the owner's turn, then #3 and #4 as separate turns, each acted on once, in order. The table shows it unproved until a run records the between-turns facts the driver now collects.
 - LC-12 passes at db85120 for agy: the child's ID differs from the parent's, so session_follow stays false.
+- **Replace, drop and cancel (#243, #244), as member:** case 11 passes at 55c8103 (run 20261130T153032Z-3176084; held by a blocked prompt). Case 12 passes at 28b58a9 (run 20261130T162614Z-3889592). `cancel` ended the turn, 22.0 s after the stop key. Measured: a typed, unsent line stayed in an idle member's input after one stop key.
 
 <!-- qualify report: generated, do not edit -->
 

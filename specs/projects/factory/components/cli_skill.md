@@ -36,9 +36,11 @@ def find_team(args) -> tuple[Config, pathlib.Path | None, dict | None]
 | `brief` | `[NAME]` | no | anyone | 0 |
 | `brief --send` | `[all | names…]` | yes | operator | 0; 1 a brief not `delivered`; 2 refused |
 | `up` | `[names…] [--fresh] [--timeout S]` | yes | operator pane | 0; 2 refused, preflight failed or the team lock is held (nothing changed); 3 a member not started, not ready or not briefed |
-| `down` | `[names…]` | yes | operator | 0; 1 a member could not be stopped or a removed member is still running after shutdown; 2 refused or the team lock is held |
+| `down` | `[names…] [--cancel]` | yes | operator | 0; 1 a member could not be stopped or a removed member is still running after shutdown; 2 refused or the team lock is held |
 | `status` | | yes | anyone | 0; 2 `hc` unreachable |
 | `say` | `NAME [NAME…] (--file PATH | TEXT) [--replaces N]…` | yes | operator or member | 0; 1; 2 (below) |
+| `cancel` | `NAME [TEXT | --file PATH]` | yes | operator pane | 0 the turn ended or the member was not working, and the notice is delivered or waiting; 1 otherwise; 2 refused (nothing held) |
+| `release` | `NAME… [--drop-queued]` | yes | operator pane | 0; 1 a drop failed or a stopped member stays held; 2 refused |
 | `drop` | `N [N…] [--for NAME]` | yes | the message's sender or the operator | 0 every named copy is now dropped; 1 otherwise or the drop may be incomplete; 2 refused |
 | `keeper` | `--state DIR` | yes | Factory | 0 |
 
@@ -84,6 +86,14 @@ Once the message is stored, `say` prints its ID before trying the keeper. Startu
 
 Names are split on spaces and commas, `@` stripped, duplicates removed; `all` expands to every other member with a live terminal. One refused name refuses the whole command (§8.5).
 
+### `cancel`, `down --cancel` and `release` (#244)
+
+`cancel NAME [TEXT | --file PATH]` runs from the operator's pane under the lifecycle lock. It refuses (exit 2, nothing changed) a name that is not a member, a member that is not running (`@x is not running; to hold its queue run <down x --cancel>`), or a keeper that is not current (`require_current_keeper`). Then: `set_held`; note the copies `sending` to it and, if it is working at turn T, the `say` IDs delivered to its terminal at T; only if working, `hc.interrupt(term, 5)`, and the turn counts as ended only when the state left `working` and the turn rose; then the notice (`cancel_text`, `meta = {"what": "cancel"}`) and `wait_outcomes`. Lines: the turn ended / its harness exited / could not confirm its turn ended (`<outcome>`) / is blocked on a dialog, Factory pressed nothing / was not working; the notice's outcome, or that it was certainly not sent (run `cancel` again) or may have arrived (check `inbox` and the pane, no resend); `reached @x during that turn …`; `being delivered when the hold began …`; `held: K messages waiting …; nothing was dropped`; `Factory undid nothing. Check <dir> …`; `when @x has reported: <drop N...> …, then <release x>`. A held member may be cancelled again: the hold keeps its time and a new notice is sent.
+
+`down NAMES --cancel` runs `require_current_keeper` and `set_held` before any stop; `_down` keeps every held member's queue.
+
+`release NAMES [--drop-queued]` refuses a name that is not held, and without the flag a stopped held member. Without the flag it ends the hold and prints the IDs that will be delivered in order. With it, per member: list and flush the waiting ordinary copies; `drop_queued(ids=those)`; print `dropped: …` and `not dropped: #N (<outcome>)`; then release, except that a stopped member with more copies waiting stays held. A failed drop keeps the hold and names what was dropped so far.
+
 ### `drop`
 
 `drop N [N…] [--for NAME]` from a team pane: the caller is its `factory.member` label (operator or member). Refusals print `nothing dropped: <reason>` and exit 2: the first three `--replaces` reasons above (with "dropped" and "drop"), and with `--for` `message N did not go to @NAME`. `Log.drop_queued(box, recipients, why="dropped by @<caller>", ids=…, guard=…)` judges them again on the log under its lock and drops only the copies still `queued`. Then one line per named copy, from the refreshed box: `message N for @r: dropped`, or `already delivered`, `being delivered: not stopped`, `delivery unconfirmed`, `already dropped (<why>)`. A storage error prints that the drop may be incomplete, then each named copy's state from the log read again, and per recipient an `inbox --for NAME N` whose count reaches its oldest named copy, and exits 1. A managed message file is left for `up`'s leftover report, as after `down`.
@@ -128,7 +138,7 @@ operator: reachable
 
 ### `brief`
 
-`brief` prints `render_team_brief` for the configured roster. `brief NAME` prints the header line and `member_prompt` (v1's `prompt`). `brief --send [all | names]`: each named member must be live (`not running: …`, exit 2); one `log.add(operator, [name], message_for(...), kind="brief")` per member, closing with `No reply needed.` for a member whose terminal is in `box.briefed()` and with the ready or pickup request for one that is not (§9.6); then wait and print like `say`. A pending first brief is reported by ID and outcome with exit 1 for that member. The command holds the same lifecycle lock as `up` and `down` through session settlement.
+`brief` prints `render_team_brief` for the configured roster. `brief NAME` prints the header line and `member_prompt` (v1's `prompt`). `brief --send [all | names]`: each named member must be live (`not running: …`, exit 2); one `log.add(operator, [name], message_for(...), kind="brief")` per member, closing with `No reply needed.` for a member whose terminal is in `box.briefed()` and with the ready or pickup request for one that is not (§9.7), or the cancelled report-and-wait text for a held member (§9.6); then wait and print like `say`. A pending first brief is reported by ID and outcome with exit 1 for that member. The command holds the same lifecycle lock as `up` and `down` through session settlement.
 
 ### `check`
 

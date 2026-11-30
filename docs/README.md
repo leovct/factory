@@ -45,7 +45,9 @@ Use these in the Claude Code operator conversation. For another harness, use its
 | `/factory2 status` | Shows member state, pending messages, the keeper and the operator. |
 | `/factory2 inbox` | Rereads recent messages addressed to you and their outcomes. |
 | `/factory2 brief` | Previews or resends the team brief. |
-| `/factory2 say` | Lets the operator send one message to one or more teammates. |
+| `/factory2 say` | Lets the operator send one message to one or more teammates. With `--replaces N`, the new message replaces message N: a copy still waiting is never delivered. |
+| `/factory2 drop N` | Drops the copies of message N that are still waiting. |
+| `/factory2 cancel NAME` | Asks a member to stop its current task: holds what is sent to it, presses its stop key if it is working (that may not end the turn; the command says), and asks it to report and wait. `/factory2 release NAME` ends the hold. |
 
 Members send messages with the standalone command `factory.py say NAME --file <path>`.
 

@@ -164,7 +164,7 @@ A message **passes a hold** when its `kind` is `brief`, or it is the cancel noti
 
   It comes before M1, so a held member that is stopped keeps its ordinary messages. A cancel notice to a stopped member still falls to M1 and is dropped: `up`'s brief carries the instruction instead.
 - **Selection.** `eligible_messages(name, box, ready, held=False)`: for a held member only messages that pass a hold are candidates. The keeper records every other copy whose outcome is `queued` as `queued`, why `held`, once. A copy that is `sending` keeps that outcome until its result settles it.
-- **The claim is fenced.** `claim_many` reads `held` from `team.json` through the directory descriptor of its own lock (as `settle_refusal` reads `stopped`, line 1612; no public `Log` or team call inside the lock) and claims nothing when the recipient is held and a selected message does not pass the hold. A tick that read `team.json` before a `cancel` cannot type ordinary work after it.
+- **The claim is fenced.** `claim_many` reads `held` from `team.json` through the directory descriptor of its own lock (as `settle_refusal` reads `stopped`, line 1612; no public `Log` or team call inside the lock) and claims nothing when the recipient is held and a selected message does not pass the hold. A tick that read `team.json` before a `cancel` cannot type ordinary work after it. **An unknown hold is a hold:** when `team.json` is missing or unreadable inside that lock, the claim claims nothing, and the stop drop below drops nothing; the keeper already withholds dispatch for a team whose `team.json` it cannot read.
 - **So is the stop drop.** M1's drop of a stopped member's queue goes through `drop_queued(box, [name], why="stopped by down", keep_held=True)`, not per-copy records, so a tick with a stale view cannot destroy a queue that `down --cancel` just held.
 - `settle_refusal` (line 1612): when the claimed terminal is in `stopped` and the recipient is in `held`, the copy goes back to `queued`, why `held`, not `dropped`.
 - `quiet_now` (line 1847) takes `held` and passes `held=name in held` to `decide`; `_true_in` passes it on. Without it a held head would decide `send` and the team would never count as quiet.
@@ -181,9 +181,9 @@ A message **passes a hold** when its `kind` is `brief`, or it is the cancel noti
 
 One member per call: positional `name`, optional positional `reason`, `--file`. Run from the operator's pane (as `_down` checks, line 4477); holds `lifecycle_lock`. Refuse with exit 2 and change nothing when the name is not a member, or has no live terminal or is `gone` (`@x is not running; to hold its queue run <down x --cancel>`), or when `require_current_keeper` refuses (§3.6). The reason is read as `_say_payload` reads a message.
 
-1. `set_held(state, [name], True)`. From here nothing ordinary is claimed for it.
+1. `set_held(state, [name], True, guard=...)`. The guard records, from the box refreshed under that lock, the ordinary copies to the member that are `sending`: those were claimed before the hold. From here nothing ordinary is claimed for it.
 2. (The keeper is running and current: §3.6 checked it before step 1.)
-3. Read the box and the member's terminal. Note the copies to it that are `sending` (claimed before the hold) and, if its state is `working` at turn T, the IDs `delivered` to this terminal at turn T.
+3. Read the member's terminal now with `hc.get`, not from the view taken before the hold, and read the box. The state and turn T of this read decide step 4. If the state is `working`, note the IDs `delivered` to this terminal at turn T.
 4. Only if the state is `working`: `hc.interrupt(term, 5)`, then read the terminal again. **The turn ended** when `hc` did not report `still_working` or `unknown`, the state is no longer `working` and `turn > T`. `hc` returns `stopped` for an idle terminal too (measured on 0.1.20), so its word alone is not used.
 5. `log.add(operator, [name], cancel_text(...), kind="say", meta={"what": "cancel"})`, then `wait_outcomes`.
 
@@ -235,6 +235,7 @@ Send <operator> a report with the say command in your standing instructions: wha
   cancelled_fresh:  You are starting in a new session and know nothing of the work so far. The task this member was doing was cancelled: do not start it. Look at your worktree (its status, its recent commits) and send <operator> a report with the say command in your standing instructions: what you find changed or unfinished. Then wait for new instructions.
   ```
 
+- `_up` and a `team.json` it cannot use: `update_team(state, reset=True, …)` reads the file again under its write lock and rebuilds it only when, there, the file is missing or its content is not a valid `team.json` (it does not parse, or fails `_validate_team`). A read error on a file that exists (an `OSError` other than not-found) proves no damage: nothing is written, and `up` stops with `team.json could not be read (<error>); it was left as it is and no member was started. Run <up> again`, exit 3 (as when the keeper cannot start: the operator's label is already set by then). So no failed read, however often it repeats, drops a hold. The rebuild warning below is printed from that locked decision. **A hold does not survive the real loss of `team.json`** (malformed, or missing from a state directory whose log already has messages): `up` rebuilds it and resumes as usual. That is damage to Factory's own state, outside the merge bar; the operator accepted it on 2026-11-30 as the one exception, and functional spec §9.6 says so. In both cases, whenever the log has messages, `up` prints: `warning: team.json was <missing|unreadable> and was rebuilt; Factory cannot tell whether @a, @b were held after a cancel. Check <status> and <inbox --for NAME> for each before assigning work`, naming every member of `factory.toml`. No member is held automatically.
 - `_up` (line 4368): for a member in `held`, `closing = cancelled if sess["resume"] else cancelled_fresh`; this covers `--fresh` and a resume that failed and fell back to a fresh start. Other members keep the existing choice. After the briefs, `up` prints for each held member it started: `@x is held after a cancel: K messages waiting. Read its report, then <release x>.`
 - `_brief_send_locked` (line 4744): for a held member with no confirmed brief, the closing is `cancelled`, not the `ready` text.
 
@@ -248,7 +249,7 @@ Operator's pane; `lifecycle_lock`. Refuse with exit 2 and change nothing when a 
   2. Print and flush one line per ID: `message N from @s at <time>: <first line, at most 80 characters>`. If this output fails, stop: nothing is dropped and the hold stays.
   3. `drop_queued(box, [name], why="dropped by @<operator>", ids=<those IDs>)`. If it raises, the hold stays; print the error and the IDs the refreshed box shows as dropped.
   4. Print `dropped: #a, #b` from the pairs it returned, and `not dropped: #c (<its outcome now>)` for any listed ID that was no longer waiting.
-  5. Read the box again. For a running member: `set_held(..., False)` and `released @x`; a message that arrived after step 1 was not listed, is not dropped, and is delivered now. For a stopped member with ordinary copies still waiting (a late arrival, or a claim that was refused and came back): the hold stays, and the line is `@x stays held: K more messages are waiting (#…). Run <release x --drop-queued> again, or <up x>`. Otherwise `set_held(..., False)` and `released @x`.
+  5. Decide the release under one lock. `set_held(state, names, on, guard=None)` takes the same kind of guard as `Log.add`: with the log lock held it refreshes a box and calls the check, and a problem leaves `team.json` unwritten. For a stopped member the check fails when any ordinary copy for it is `queued` or `sending` (a copy still in flight can be refused later and come back). For a running member: `set_held(..., False)` and `released @x`; a message that arrived after step 1 was not listed, is not dropped, and is delivered now. For a stopped member whose check failed (a late arrival, a claim that was refused and came back, or one still in flight): the hold stays, and the line is `@x stays held: K more messages are waiting (#…). Run <release x --drop-queued> again, or <up x>`. Otherwise `set_held(..., False)` and `released @x`.
 
 ### 5.6 Other output
 
@@ -298,6 +299,7 @@ Two pull requests: steps 1–3 close #243, steps 4–6 close #244. Every test be
    - `test_decide_M0` and `test_decide_row_order` extended; `test_held_member_gets_brief_and_cancel_notice_only`
    - `test_held_queue_marked_once`; `test_sending_copy_is_not_marked_held`; `test_held_survives_keeper_restart`; `test_held_stopped_member_keeps_queue` (M0 before M1)
    - `test_claim_after_hold_with_stale_view_claims_nothing` and `test_claim_before_hold_is_in_flight` (both lock orders, the second with a delayed worker)
+   - `test_claim_and_stop_drop_do_nothing_while_team_json_is_missing_or_unreadable`; `test_up_with_one_failed_team_read_keeps_the_hold`; `test_up_stops_when_team_json_exists_but_every_read_fails` (three reads raise `EAGAIN`: nothing rebuilt, the queue untouched, and the next `up` keeps the hold); `test_up_that_rebuilds_a_malformed_or_missing_team_json_warns_and_names_the_members`; `test_first_up_with_no_log_prints_no_such_warning`
    - `test_stop_drop_with_stale_view_keeps_held_queue` (the keeper read `team.json` before `down --cancel` and the view after)
    - `test_in_flight_refusal_after_down_cancel_is_held_not_dropped`
    - `test_team_counts_as_quiet_with_only_held_messages_waiting`
@@ -308,7 +310,7 @@ Two pull requests: steps 1–3 close #243, steps 4–6 close #244. Every test be
    - `test_cancel_unconfirmed_says_so_and_exits_1` (`still_working`, `unknown`, `HcDown`, and `stopped` with no turn change)
    - `test_cancel_blocked_member_presses_nothing`; `test_cancel_idle_member_presses_nothing`
    - `test_cancel_between_turns_notice_waits_busy_when_turn_did_not_end`
-   - `test_cancel_lists_messages_delivered_in_the_stopped_turn_and_in_flight`
+   - `test_cancel_lists_messages_delivered_in_the_stopped_turn_and_in_flight`; `test_cancel_lists_a_copy_that_was_sending_at_the_hold_and_delivered_before_the_read`; `test_cancel_presses_nothing_when_the_member_went_idle_before_the_hold`
    - `test_cancel_notice_not_stored_keeps_hold_and_says_resend`; `test_cancel_notice_uncertain_append_or_lost_reply_keeps_id_and_suggests_no_resend`; `test_cancel_again_resends_notice_without_a_second_press_when_idle`
    - `test_cancel_and_down_cancel_refused_while_an_older_keeper_serves` (nothing held, nothing pressed, nobody stopped)
    - `test_cancel_refused_for_stopped_member`; `test_cancel_only_from_operator_pane`; `test_cancel_reason_inline_and_from_file`
@@ -317,7 +319,7 @@ Two pull requests: steps 1–3 close #243, steps 4–6 close #244. Every test be
    - `test_release_delivers_in_order`; `test_release_refused_when_not_held`; `test_release_of_stopped_member_refused_without_drop_queued`
    - `test_release_drop_queued_lists_before_the_first_drop` (the rows are flushed before the first `dropped` record is written; a failed print drops nothing)
    - `test_release_drop_queued_drops_exactly_the_listed` (a message appended between the list and the drop survives and is delivered); `test_release_drop_error_keeps_hold_and_reports_actual_drops`
-   - `test_release_drop_queued_of_stopped_member_with_late_copy_stays_held`
+   - `test_release_drop_queued_of_stopped_member_with_late_copy_stays_held`; `test_release_of_stopped_member_with_a_copy_in_flight_stays_held` (the refusal is settled between the last read and the release: the hold stays and the copy is not dropped)
    - `test_cancel_then_keeper_restart_then_down_up_stays_held`
 6. **Specs and skill text**, with the existing `SkillTextTests` pattern: one test that SKILL.md, leading.md and member-prompt.md name each new command and the fixed lines (`This replaces message`, the cancel notice's first line).
 
@@ -346,4 +348,5 @@ A harness whose `cancel-stop` shows the turn did not end is listed on its qualif
 - **A stopped turn can leave a command running** (Codex says so in its `turn_aborted` text). Factory does not look for it; the operator is told to.
 - **`cancel` holds the lifecycle lock for up to the 5 s watch.** Accepted: it is an operator command.
 - **For up to about 30 s after Factory is updated, `say --replaces`, `cancel` and `down --cancel` refuse** and ask to be run again (§3.6). Accepted: it happens once per update.
+- **A lost `team.json` loses the holds** (§5.4): accepted by the operator, warned about, recorded in spec §9.6. Holding every member after such a loss is in the backlog, not built.
 - **A downgrade to a Factory that does not know `held`** would refuse the log. Not handled; v2 has no release yet.

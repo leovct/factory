@@ -35,6 +35,7 @@
   - quit-during-hold did not run: the trial's message was delivered rather than held, and Ctrl+C then interrupted the working operator instead of quitting.
   - The driver now waits for a quiet team before each quit and for the shell prompt before a restart. A start that never comes back is recorded as not run.
 - **member-switch at 670dd76 did not switch.** `/clear` went in a Factory say as "[from @operator] /clear". From 4954e2f the owner types it through rodeo.
+- **Replace, drop and cancel (#243, #244), as member:** case 11 passes at 55c8103 (run 20261130T153845Z-3213825; held by a blocked prompt). Case 12 passes at 28b58a9 (run 20261130T162614Z-3889597). `cancel` ended the turn, 14.0 s after the stop key. Measured: one stop key on an idle member changed nothing, and a typed, unsent line stayed in its input.
 
 <!-- qualify report: generated, do not edit -->
 

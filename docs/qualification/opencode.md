@@ -13,6 +13,7 @@
   - From the next head, each case 7 trial runs on its own, and pending-restart's rodeo view is set up before the fault. Those three subcases need a rerun.
   - The quit-during-hold row is measurement only and has no sink for a member.
 - **Earlier batch at f4e5ea1:** cases 3, 7 and 9 were not_run because the Codex operator was still working on the member's ready report after 300 s. The wait is now 600 s.
+- **Replace, drop and cancel (#243, #244), as member:** case 11 passes at 55c8103 (run 20261130T152734Z-3167068). OpenCode keeps no transcript the driver reads, so the lead line was found on its framed screen. Case 12 passes at 895d135 (run 20261130T161254Z-3688934). **`cancel` cannot stop its turn: the notice arrives when the turn ends.** `hc` reported `still_working` after the stop key, but the member still reported and its other messages waited held until `release`. Measured: a typed, unsent line stayed in an idle member's input after one stop key.
 
 <!-- qualify report: generated, do not edit -->
 

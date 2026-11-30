@@ -37,6 +37,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import types
 import uuid
 
 SCRIPT = pathlib.Path(__file__).resolve()
@@ -290,6 +291,13 @@ class Hc:
 
     def kill(self, term: str) -> dict:
         return self.call("terminal.kill", {"terminal": term})
+
+    def interrupt(self, term: str, timeout: float = 5) -> dict:
+        """terminal.interrupt: hc presses esc (a terminal that reports status) or ctrl+c and watches up to timeout
+        seconds -> {"key", "outcome"}, outcome stopped, exited, still_working or unknown; error kind finished for
+        an ended terminal. hc says stopped for an idle terminal too (0.1.20), so callers check the turn themselves.
+        Only the cancel command calls it: its deadline is above the watch, the keeper's 10 s is not."""
+        return self.call("terminal.interrupt", {"terminal": term, "timeout": timeout})
 
     def rm(self, term: str) -> None:
         self.call("terminal.rm", {"terminal": term})
@@ -569,7 +577,8 @@ def resolve_listed(model, listed, harness):
 LOG_KINDS = ("say", "brief", "note")
 OUTCOMES = ("sending", "delivered", "queued", "unconfirmed", "dropped")
 FINAL = ("delivered", "unconfirmed", "dropped")
-QUEUE_REASONS = ("waiting", "blocked", "not ready", "gone", "busy")   # busy: a between-turns recipient is working
+QUEUE_REASONS = ("waiting", "blocked", "not ready", "gone", "busy", "held")   # busy: a between-turns recipient is
+# working; held: a cancel was requested and the operator has not released it (#244)
 READ_QUEUE_REASONS = QUEUE_REASONS
 MOVES = {"sending": ("queued",), "delivered": ("sending",), "unconfirmed": ("sending",),
          "queued": ("queued", "sending"), "dropped": ("queued", "sending")}   # new outcome: allowed from these
@@ -1371,11 +1380,17 @@ class Log:
         ids = [msg["id"] for msg in messages]
         if ids != sorted(set(ids)):
             raise ValueError("claim IDs must be distinct and ordered")
-        with self.locked(exclusive=True):
+        with self.locked(exclusive=True) as directory:
             self._refresh(box)
             current = tuple(self._queued_message(box, msg, recipient) for msg in messages)
             if any(msg is None or box.replaced_by(msg["id"], recipient) is not None for msg in current):
                 return ()   # changed, claimed or replaced (#243) since the selection: select again next tick
+            try:
+                held = _held_in(self, directory)
+            except Problem:
+                return ()                              # team.json unreadable: claim nothing; the keeper reports it
+            if recipient in held and not all(passes_hold(msg) for msg in current):
+                return ()                              # held since the selection's view (#244)
             if still_eligible is not None and not all(still_eligible(msg) for msg in current):
                 return ()
             for ident in ids:
@@ -1393,18 +1408,25 @@ class Log:
             rec = self._check_out(box, message["id"], recipient, "dropped", {"why": reason})
             return self._out_locked(box, rec)
 
-    def drop_queued(self, box, names, why="stopped by down", ids=None, guard=None):
+    def drop_queued(self, box, names, why="stopped by down", ids=None, guard=None, keep_held=False):
         """Drop every pair still queued to one of names, in one locked section (down's batch; with ids, only copies
-        of those messages, as drop does). guard: as in add. -> the (id, recipient) pairs dropped."""
+        of those messages, as drop does). guard: as in add. keep_held: skip the names team.json holds, read under
+        this lock, so a stale view cannot destroy a queue a cancel just held (#244). -> the (id, recipient) pairs
+        dropped."""
         names = set(names)
         if not (isinstance(why, str) and why.strip()):
             raise ValueError("dropped needs a reason")
-        with self.locked(exclusive=True):
+        with self.locked(exclusive=True) as directory:
             self._refresh(box)
             if guard is not None:
                 problem = guard[1](box)
                 if problem:
                     raise ValueError(problem)
+            if keep_held:
+                try:
+                    names -= _held_in(self, directory)
+                except Problem:
+                    return []                          # holds unknown: drop nothing rather than a held queue
             dropped = []
             for msg, to in box.pending():
                 if (to in names and (ids is None or msg["id"] in ids)
@@ -1629,9 +1651,19 @@ def _validate_team(team):
     if "stopped" in team and (not isinstance(team["stopped"], list)
                               or not all(isinstance(term, str) and term for term in team["stopped"])):
         raise ValueError("expected stopped to list terminal IDs")
+    if "held" in team and (not isinstance(team["held"], dict)
+                           or not all(isinstance(name, str) and name and _utc(since)
+                                      for name, since in team["held"].items())):
+        raise ValueError("expected held to map member names to UTC times")
+
+
+class TeamUnreadable(Problem):
+    """team.json exists but reading it failed (an I/O error): no proof of damage, so nothing may rebuild it."""
 
 
 def _read_team_file(state, directory):
+    """team.json, {} when it is missing; TeamUnreadable for a read error, Problem for content that is not a valid
+    team.json (it does not parse, or fails _validate_team)."""
     if directory is None:
         return {}
     try:
@@ -1640,10 +1672,14 @@ def _read_team_file(state, directory):
         except FileNotFoundError:
             return {}
         with os.fdopen(fd, "rb") as stream:
-            team = json.load(stream)
+            raw = stream.read()
+    except OSError as error:
+        raise TeamUnreadable(f"{state}/team.json cannot be read: {error}", f"run {factory_command('up')}") from error
+    try:
+        team = json.loads(raw)
         _validate_team(team)
         return team
-    except (OSError, ValueError) as error:
+    except ValueError as error:
         raise Problem(f"{state}/team.json cannot be read: {error}", f"run {factory_command('up')}") from error
 
 
@@ -1674,10 +1710,25 @@ def _write_team_file(directory, team):
         raise
 
 
-def update_team(state, reset=False, **changes):
+def update_team(state, reset=False, lost=None, **changes):
+    """reset: rebuild an unreadable team.json. It is read once more under this write lock and rebuilt only when it is
+    missing or its content is not a valid team.json; a read error on a file that exists proves no damage, so it is
+    raised (TeamUnreadable) and nothing is written (plan B §5.4, a transient failure never drops a hold). lost: when
+    given, gets "missing" or "malformed" for what this locked decision found."""
     log = open_log(state)
     with log.locked(exclusive=True) as directory:
-        current = {} if reset else _read_team_file(log.state, directory)
+        if reset:
+            try:
+                current = _read_team_file(log.state, directory)
+            except TeamUnreadable:
+                raise
+            except Problem:
+                current = None
+        else:
+            current = _read_team_file(log.state, directory)
+        if lost is not None and not current:
+            lost.append("missing" if current == {} else "malformed")
+        current = current or {}
         team = {"v": 1, **current, **changes}
         _write_team_file(directory, team)
         return team
@@ -1695,6 +1746,49 @@ def mark_stopped(state, terms, box):
         keep = [term for term in team.get("stopped", []) if term in claimed]
         team["stopped"] = list(dict.fromkeys([*keep, *terms]))
         _write_team_file(directory, team)
+
+
+def set_held(state, names, on, guard=None):
+    """Hold members after a cancel, or release them (#244): team.json's held maps each name to when its hold began; a
+    name already held keeps its time. guard: (box, check), as in Log.add: under the same lock box is refreshed and a
+    problem from check(box) leaves team.json unchanged and raises ValueError. -> the new mapping."""
+    log = open_log(state)
+    with log.locked(exclusive=True) as directory:
+        team = _read_team_file(log.state, directory)
+        if not team:
+            raise Problem(f"no team.json in {log.state}", f"run {factory_command('up')}")
+        if guard is not None:
+            box, check = guard
+            log._refresh(box)
+            problem = check(box)
+            if problem:
+                raise ValueError(problem)
+        held = dict(team.get("held") or {})
+        for name in names:
+            if on:
+                held.setdefault(name, utc_now())
+            else:
+                held.pop(name, None)
+        if held:
+            team["held"] = held
+        else:
+            team.pop("held", None)
+        _write_team_file(directory, team)
+        return held
+
+
+def passes_hold(msg):
+    """What a held member still gets: briefs and the cancel notice (qa1_b_replace_cancel.md §5.1)."""
+    return msg["kind"] == "brief" or (msg["kind"] == "say" and msg.get("meta") == {"what": "cancel"})
+
+
+def _held_in(log, directory):
+    """team.json's held names, read through the directory descriptor of a lock the caller holds. A missing or
+    unreadable file is Problem, never "nobody held": the callers then claim and drop nothing (architect-2)."""
+    team = _read_team_file(log.state, directory)
+    if not team:
+        raise Problem(f"no team.json in {log.state}", f"run {factory_command('up')}")
+    return set(team.get("held") or {})
 
 
 def _unsettled_refusal(error, term):
@@ -1715,6 +1809,8 @@ def settle_refusal(log, box, ident, to, term, why):
         if current["o"] != "sending" or current["term"] != term:
             return None
         stopped = term in team.get("stopped", [])
+        if stopped and to in (team.get("held") or {}):
+            stopped, why = False, "held"               # a hold keeps the queue (#244)
         outcome = "dropped" if stopped else "queued"
         rec = log._check_out(box, ident, to, outcome, {"why": "stopped by down" if stopped else why})
         return outcome if log._out_locked(box, rec) else None
@@ -1871,18 +1967,18 @@ def pane_message(msg, recipient, lead=()):
     return wire if wire.endswith("\n") else wire + "\n"
 
 
-def eligible_messages(name, box, ready):
+def eligible_messages(name, box, ready, held=False):
     """Ordered queued copies, plus the copies to drop with their reasons: replaced copies (#243) and superseded
-    startup briefs."""
+    startup briefs. A held member's candidates are only what passes a hold (#244)."""
     pending, drops = [], []
     for msg, _ in box.pending(name):
         if box.outcome(msg["id"], name)["o"] != "queued":
             continue
         newer = box.replaced_by(msg["id"], name)
-        if newer is None:
-            pending.append(msg)
-        else:
+        if newer is not None:
             drops.append((msg, f"replaced by message {newer}"))
+        elif not held or passes_hold(msg):
+            pending.append(msg)
     if not ready:
         briefs = [msg for msg in pending if msg["kind"] == "brief"]
         if briefs:
@@ -1946,7 +2042,7 @@ def harness_for_app(app):
     return next((key for key, t in TABLE.items() if t.get("status_app") == app), None)
 
 
-def decide(name, msg, view, box, cfg, now, op_null_since, still_true=True):
+def decide(name, msg, view, box, cfg, now, op_null_since, still_true=True, held=False):
     """Choose the first matching delivery action from keeper.md's decision table."""
     if name == cfg.operator["name"]:
         if _quiet_or_ready_note(msg) and not still_true:
@@ -1963,6 +2059,8 @@ def decide(name, msg, view, box, cfg, now, op_null_since, still_true=True):
             return "queue", "blocked"
         return between_turns(status, cfg.operator.get("harness"), terminal["address"])
 
+    if held and not passes_hold(msg):             # M0, before M1: a held member keeps its queue (#244)
+        return "queue", "held"
     state = view.state(name)
     if state == "not started":
         return "drop", "stopped by down"
@@ -2008,7 +2106,7 @@ def _member_terminals(view, cfg):
     return {t["address"]: t for t in (view.terminal(n) for n in cfg.members) if t is not None}
 
 
-def quiet_now(view, box, cfg, wall_now, monotonic_now, inflight, op_null_since):
+def quiet_now(view, box, cfg, wall_now, monotonic_now, inflight, op_null_since, held=()):
     """keeper.md §6: whether the team is quiet now. Quiet and ready notes are left out of the heads they could hide."""
     operator = view.operator
     if operator is None or operator.get("status") is None or operator["status"]["state"] == "working" or inflight:
@@ -2025,9 +2123,10 @@ def quiet_now(view, box, cfg, wall_now, monotonic_now, inflight, op_null_since):
     for name in dict.fromkeys(name for _, name in box.pending()):
         terminal = view.terminal(name)
         ready = name == cfg.operator["name"] or (terminal is not None and terminal["address"] in briefed)
-        messages, _ = eligible_messages(name, box, ready)
+        messages, _ = eligible_messages(name, box, ready, held=name in held)
         head = next((msg for msg in messages if not _quiet_or_ready_note(msg)), None)
-        if head is not None and decide(name, head, view, box, cfg, monotonic_now, op_null_since)[0] == "send":
+        if head is not None and decide(name, head, view, box, cfg, monotonic_now, op_null_since,
+                                       held=name in held)[0] == "send":
             return False
     return True
 
@@ -2043,7 +2142,7 @@ def rearmed(q, view, box, cfg):
     return box.deliveries > q["meta"].get("deliveries", 0)
 
 
-def quiet_text(view, box, cfg, wall_now, quiet_for):
+def quiet_text(view, box, cfg, wall_now, quiet_for, held=()):
     """keeper.md §6's note, from metadata only."""
     lines = [f"team quiet for {_age(quiet_for)}: nobody is working and nothing is waiting to be delivered."]
     for name in cfg.members:
@@ -2058,6 +2157,10 @@ def quiet_text(view, box, cfg, wall_now, quiet_for):
         line += (f" Last sent #{sent['id']} to {', '.join(sent['to'])}." if sent
                  else " Last sent none.")
         lines.append(line)
+    for name in held:
+        waiting = sum(1 for msg, _ in box.pending(name)
+                      if not passes_hold(msg) and box.outcome(msg["id"], name)["o"] == "queued")
+        lines.append(f"{name} is held after a cancel with {waiting} messages waiting: release or drop them.")
     lines.append("A member whose last received message is newer than anything it sent may owe a reply.")
     return "\n".join(lines)
 
@@ -2074,6 +2177,7 @@ class Keeper:
         self.cfg = None
         self._cfg_stamp = None
         self.team = {}
+        self.held_seen = {}                 # (member, hold start) -> when this keeper first saw it idle with work
         self.results = queue.Queue()
         self.unsettled = []
         self.inflight = {}
@@ -2314,6 +2418,7 @@ class Keeper:
         try:
             if self.damaged is None and self.team.get("up") is True and not self.draining:
                 self._member_notes(view)
+                self._held_notes(view)
                 self._unstarted_notes(view)
                 self._quiet(view, now)
             if self.damaged is None and not self.draining:   # draining: no new claims, only settlements
@@ -2364,7 +2469,8 @@ class Keeper:
         q = self.box.quiet_note()
         told = q is not None and not rearmed(q, view, self.box, self.cfg)
         self._told = told
-        if self._cfg_failed or not quiet_now(view, self.box, self.cfg, wall, now, self.inflight, self.op_null_since):
+        if self._cfg_failed or not quiet_now(view, self.box, self.cfg, wall, now, self.inflight, self.op_null_since,
+                                             held=self.team.get("held") or {}):
             self.quiet_since = self._quiet_sample = self.ready_next = self._ready_done = None
             self._told = False
             return
@@ -2383,7 +2489,7 @@ class Keeper:
         if now - self.quiet_since < self.cfg.quiet_grace:
             return
         meta = {"what": "quiet", "turns": sample[0], "deliveries": sample[1]}
-        text = quiet_text(view, self.box, self.cfg, wall, now - self.quiet_since)
+        text = quiet_text(view, self.box, self.cfg, wall, now - self.quiet_since, self.team.get("held") or {})
         ident = self.log.add("factory", [operator], text, kind="note", meta=meta)[0]
         self.log.refresh(self.box)
         stamp = time.strftime("%H:%M:%S", time.localtime(wall))
@@ -2480,7 +2586,8 @@ class Keeper:
         if (not team or team.get("up") is not True or operator is None or operator.get("status") is None
                 or operator["status"]["state"] == "blocked"):
             return False
-        if not quiet_now(view, self.box, self.cfg, self.clock.time(), now, self.inflight, self.op_null_since):
+        if not quiet_now(view, self.box, self.cfg, self.clock.time(), now, self.inflight, self.op_null_since,
+                         held=team.get("held") or {}):
             return False
         q = self.box.quiet_note()
         if q is None or rearmed(q, view, self.box, self.cfg):
@@ -2536,6 +2643,7 @@ class Keeper:
 
     def _deliver(self, view, now):
         operator = self.cfg.operator["name"]
+        held = self.team.get("held") or {}
         recipients = dict.fromkeys(name for _, name in self.box.pending())
         for name in recipients:
             if self.stop:
@@ -2544,9 +2652,12 @@ class Keeper:
                 continue
             terminal = view.terminal(name)
             ready = name == operator or (terminal and terminal["address"] in self.box.briefed())
-            messages, drops = eligible_messages(name, self.box, ready)
+            is_held = name != operator and name in held
+            messages, drops = eligible_messages(name, self.box, ready, held=is_held)
             for old, reason in drops:
                 self._drop_selected(old, name, reason)
+            if is_held:
+                self._mark_held(name)
             route, still_eligible = view, None
             batching = self._batch_mode(name, view)
             if not batching and messages and not _quiet_or_ready_note(messages[0]):
@@ -2558,7 +2669,7 @@ class Keeper:
             if not messages:
                 continue
             msg = messages[0]
-            action, *detail = decide(name, msg, route, self.box, self.cfg, now, self.op_null_since)
+            action, *detail = decide(name, msg, route, self.box, self.cfg, now, self.op_null_since, held=is_held)
             if action == "hold":
                 continue
             if action == "latch":
@@ -2573,8 +2684,15 @@ class Keeper:
                 continue
             why = detail[0]
             outcome = "queued" if action == "queue" else "dropped"
-            if why in ("gone", "not ready", "stopped by down"):
+            if why == "stopped by down" and is_held:
+                self._record(msg, name, outcome, why=why)    # a cancel notice to a stopped member: up's brief says it
+            elif why == "stopped by down":
+                for ident, _ in self.log.drop_queued(self.box, [name], why=why, keep_held=True):
+                    self._emit_outcome(self.box.msgs[ident], name, outcome, why)
+            elif why in ("gone", "not ready"):
                 for pending, _ in self.box.pending(name):
+                    if is_held and not passes_hold(pending):
+                        continue                         # its reason stays held (architect at 5acf7b5)
                     if self.box.outcome(pending["id"], name)["o"] == "queued":
                         if _quiet_or_ready_note(pending):   # never queued behind another head
                             self._drop_selected(pending, name, "no longer true")
@@ -2582,6 +2700,46 @@ class Keeper:
                             self._record(pending, name, outcome, why=why)
             else:
                 self._record(msg, name, outcome, why=why)
+
+    def _mark_held(self, name):
+        """Record each waiting ordinary copy for a held member as queued (held), once; a copy already sending keeps
+        its outcome (#244)."""
+        for msg, _ in self.box.pending(name):
+            current = self.box.outcome(msg["id"], name)
+            if current["o"] == "queued" and current.get("why") != "held" and not passes_hold(msg):
+                self._record(msg, name, "queued", why="held")
+
+    def _held_waiting(self, name):
+        return [msg["id"] for msg, _ in self.box.pending(name)
+                if not passes_hold(msg) and self.box.outcome(msg["id"], name)["o"] == "queued"]
+
+    def _held_notes(self, view):
+        """One note to the operator per hold whose member has sat idle with ordinary messages waiting for the quiet
+        grace, whether or not the rest of the team is quiet (#244, the operator's condition)."""
+        operator, now = self.cfg.operator["name"], self.clock.monotonic()
+        held = self.team.get("held") or {}
+        for key in [k for k in self.held_seen if held.get(k[0]) != k[1]]:
+            self.held_seen.pop(key)
+        for name, since in held.items():
+            record = view.terminal(name) if name in self.cfg.members else None
+            waiting = self._held_waiting(name)
+            meta = {"what": "held", "about": name, "since": since}
+            if (record is None or (record.get("status") or {}).get("state") not in ("idle", "done") or not waiting
+                    or any(m.get("kind") == "note" and m.get("meta") == meta for m in self.box.msgs.values())):
+                self.held_seen.pop((name, since), None)
+                continue
+            first = self.held_seen.setdefault((name, since), now)
+            if now - first < self.cfg.quiet_grace:
+                continue
+            ids = ", ".join(f"#{i}" for i in waiting)
+            text = (f"{name} is held after a cancel and idle, with {len(waiting)} messages waiting ({ids}). Read its"
+                    f" report, then discard the ones you do not want with {factory_command('drop', 'N...')} and run"
+                    f" {factory_command('release', name)}.")
+            ident = self.log.add("factory", [operator], text, kind="note", meta=meta)[0]
+            self.log.refresh(self.box)
+            self.held_seen.pop((name, since), None)
+            stamp = time.strftime("%H:%M:%S", time.localtime(self.clock.time()))
+            self.emit(f"{stamp} #{ident} note: @{name} held with {len(waiting)} waiting")
 
     def _claim(self, messages, name, term, cond=None, *, still_eligible=None):
         def lead(msg):
@@ -3203,6 +3361,9 @@ def outcome_lines(outcomes, operator, sender):
             missing.append(f"@{name}")
         if name == operator and outcome == "queued" and record["why"] == "gone":
             line += ": operator not running; message queued"
+        if outcome == "queued" and record["why"] == "held":
+            line += (f": a cancel was requested for @{name}, which may still be finishing its turn; its messages"
+                     f" wait until @{operator} releases it ({factory_command('release', name)})")
         if outcome == "queued" and record["why"] == "busy":    # the recipient whose turn it waits for
             line += (": Factory will deliver it when the operator's turn ends." if name == operator
                      else f": Factory will deliver it when @{name}'s turn ends.")
@@ -4434,6 +4595,280 @@ def closings(operator):
     return ready, pickup, "You are starting in a new session and know nothing of the work so far. " + ready
 
 
+def cancel_closings(operator):
+    """The brief's last line for a held member (#244): (resumed, new conversation)."""
+    cancelled = (f"Your earlier task was cancelled: do not continue it. Send {operator} a report for this launch with"
+                 " the say command in your standing instructions: what you changed (files, commits, pushes), what is"
+                 " unfinished, and any command still running. Then wait for new instructions. A reply in your own"
+                 f" pane does not reach {operator}.")
+    fresh = ("You are starting in a new session and know nothing of the work so far. The task this member was doing"
+             " was cancelled: do not start it. Look at your worktree (its status, its recent commits) and send"
+             f" {operator} a report with the say command in your standing instructions: what you find changed or"
+             " unfinished. Then wait for new instructions.")
+    return cancelled, fresh
+
+
+def cancel_text(operator, reason, earlier):
+    """The cancel notice (plan B §5.3), exactly."""
+    lines = ["Your current task is cancelled. Stop it now and do not continue it."]
+    if reason:
+        lines.append(reason.rstrip("\n"))
+    listed = (": " + ", ".join(f"#{i}" for i in earlier)) if earlier else ""
+    lines.append(f"Do not undo anything. Do not act on messages you received before this one{listed} unless"
+                 f" {operator} repeats them.")
+    lines.append(f"Send {operator} a report with the say command in your standing instructions: what you changed"
+                 " (files, commits, pushes), what is unfinished, and any command you left running. Then wait for new"
+                 " instructions.")
+    return "\n".join(lines) + "\n"
+
+
+def held_waiting(box, name):
+    """The ordinary copies waiting for a held member, by ID."""
+    return [msg["id"] for msg, _ in box.pending(name)
+            if not passes_hold(msg) and box.outcome(msg["id"], name)["o"] == "queued"]
+
+
+def _ids(ids):
+    return ", ".join(f"#{i}" for i in ids)
+
+
+def _operator_pane(hc, team, verb):
+    """The team view, after checking this command runs in the operator's pane (as down does)."""
+    try:
+        view = team_view(hc, team)
+    except (HcDown, HcError) as error:
+        stop_with(f"hc is not reachable: {error}")
+    if view.operator is None or view.operator["address"] != os.environ.get("HC_TERMINAL_ID"):
+        stop_with(f"run {verb} from the operator's pane")
+    return view
+
+
+def _team_command(args, verb):
+    if not os.environ.get("HC_TERMINAL_ID"):
+        stop_with(f"run {verb} from the operator's pane")
+    hc = Hc()
+    try:
+        cfg, state, _ = resolve_team(args, hc)
+    except HcDown as error:
+        stop_with(f"hc is not reachable: {error}")
+    except Problem as error:
+        stop_with(f"{error.what}; {error.fix}")
+    return hc, cfg, state, team_key(cfg.root)
+
+
+def cmd_cancel(args):
+    """Stop a member's turn, hold its queue and tell it to report and wait (#244, plan B §5.3)."""
+    hc, cfg, state, team = _team_command(args, "cancel")
+    name = args.name.lstrip("@")
+    if name not in cfg.members:
+        stop_with(f"@{name} is not on the team (members: {', '.join(cfg.members)})")
+    lock = lifecycle_lock(state)
+    try:
+        sys.exit(_cancel(cfg, hc, team, state, name, args))
+    finally:
+        os.close(lock)
+
+
+def _cancel(cfg, hc, team, state, name, args):
+    operator = cfg.operator["name"]
+    view = _operator_pane(hc, team, "cancel")
+    record = view.terminal(name)
+    if record is None or view.state(name) in ("gone", "not started"):
+        stop_with(f"@{name} is not running; to hold its queue run {factory_command('down', name, '--cancel')}")
+    reason = None
+    if args.file is not None or args.reason is not None:
+        try:
+            reason, _ = _say_payload(types.SimpleNamespace(file=args.file, message=args.reason), state, operator, False)
+        except ValueError as error:
+            stop_with(str(error))
+    log, lines, in_flight = open_log(state), [], []
+
+    def capture(fresh):
+        """Under the hold's own lock: the ordinary copies already claimed, which may still arrive (architect-2)."""
+        in_flight.extend(m["id"] for m, _ in fresh.pending(name)
+                         if not passes_hold(m) and fresh.outcome(m["id"], name)["o"] == "sending")
+
+    try:
+        require_current_keeper(cfg, state, hc, view)
+        set_held(state, [name], True, guard=(log.read_box()[1], capture))
+    except (Problem, LogDamage, OSError) as error:
+        stop_with(f"{error.what}; {error.fix}" if isinstance(error, Problem) else str(error))
+    term = record["address"]
+    try:
+        record = hc.get(term)                        # after the hold: what decides the press (plan §5.3 step 3)
+    except (HcError, HcDown) as error:
+        record = {"status": None, "turn": None, "unread": True}
+        lines.append(f"@{name}'s terminal could not be read ({error}); Factory pressed nothing")
+    status = record.get("status") or {}
+    state_word, turn = status.get("state"), record.get("turn")
+    try:
+        box = log.read_box()[1]
+    except (LogDamage, OSError) as error:
+        box = None
+        lines.append(f"the log could not be read ({error}); what reached @{name} is not listed")
+    reached = sorted(ident for (ident, to), rec in (box.outcomes.items() if box else ())
+                     if to == name and rec["o"] == "delivered" and rec.get("term") == term
+                     and rec.get("turn") == turn and box.msgs[ident]["kind"] == "say"
+                     and not passes_hold(box.msgs[ident])) if state_word == "working" else []
+    stopped = state_word not in ("working", "blocked", None)   # None: the terminal could not be read
+    if state_word == "working":
+        try:
+            outcome = hc.interrupt(term, 5).get("outcome")
+            after = hc.get(term)
+        except HcError as error:
+            outcome, after = ("exited" if error.kind == "finished" else f"{error.kind}: {error.message}"), None
+        except HcDown as error:
+            outcome, after = f"hc is not reachable: {error}", None
+        now = (after or {}).get("status") or {}
+        if outcome == "exited":
+            lines.append(f"@{name}: its harness exited; run {factory_command('up', name)}")
+        elif (outcome not in ("still_working", "unknown") and after is not None and now.get("state") != "working"
+              and isinstance(after.get("turn"), int) and isinstance(turn, int) and after["turn"] > turn):
+            stopped = True
+            lines.append(f"@{name}: its turn ended (stopped by cancel, or it finished as cancel pressed the stop key)")
+        else:
+            lines.append(f"@{name}: could not confirm its turn ended ({outcome})")
+    elif state_word == "blocked":
+        lines.append(f"@{name}: is blocked on a dialog; Factory pressed nothing. Answer or dismiss it in its pane")
+    elif state_word is not None:
+        lines.append(f"@{name}: was not working")
+    elif not record.get("unread"):
+        lines.append(f"@{name}: its state is not known yet; Factory pressed nothing")
+    sent = False
+    try:
+        ident, offset, _ = log.add(operator, [name], cancel_text(operator, reason, reached), kind="say",
+                                   meta={"what": "cancel"})
+    except (NotStored, LogDamage) as error:
+        lines.append(f"@{name} is held, but the cancel notice was not sent ({error}). Run"
+                     f" {factory_command('cancel', name)} again to send it")
+    except OSError as error:
+        lines.append(f"@{name} is held. A cancel notice may have reached it ({error}). Before sending anything more,"
+                     f" check {factory_command('inbox', '--for', name)} and its pane, or wait for its report")
+    else:
+        try:
+            got = wait_outcomes(log, ident, [name], offset)[name]
+        except (LogDamage, OSError) as error:
+            got = {"o": "unconfirmed", "why": f"its outcome could not be read: {error}"}
+        if got["o"] == "dropped":
+            lines.append(f"@{name} is held, but the cancel notice was not sent ({got.get('why')}). Run"
+                         f" {factory_command('cancel', name)} again to send it")
+        elif got["o"] == "unconfirmed":
+            lines.append(f"@{name} is held. Cancel notice {ident} may have reached it ({got.get('why')}). Before"
+                         f" sending anything more, check {factory_command('inbox', '--for', name)} and its pane, or"
+                         " wait for its report")
+        else:
+            sent = True
+            lines.append(f"cancel notice: message {ident} " + outcome_lines({name: got}, operator, operator)[0][0]
+                         .split(": ", 1)[1])
+    if reached:
+        lines.append(f"reached @{name} during that turn, it may still act on them: {_ids(reached)}")
+    if in_flight:
+        lines.append(f"being delivered when the hold began, they may still arrive: {_ids(in_flight)}")
+    with contextlib.suppress(LogDamage, OSError):
+        box = log.read_box()[1]
+    waiting = held_waiting(box, name) if box else []
+    lines.append(f"held: {len(waiting)} messages waiting for @{name}" + (f" ({_ids(waiting)})" if waiting else "")
+                 + "; nothing was dropped")
+    lines.append(f"Factory undid nothing. Check {plan(cfg, name, state)['dir']} and for commands still running.")
+    lines.append(f"when @{name} has reported: {factory_command('drop', 'N...')} for the ones to discard, then"
+                 f" {factory_command('release', name)}")
+    print("\n".join(lines))
+    return 0 if stopped and sent else 1
+
+
+def cmd_release(args):
+    """End the hold of members after a cancel (#244, plan B §5.5)."""
+    hc, cfg, state, team = _team_command(args, "release")
+    names = list(dict.fromkeys(n.lstrip("@") for n in args.names))
+    lock = lifecycle_lock(state)
+    try:
+        sys.exit(_release(cfg, hc, team, state, names, args.drop_queued))
+    finally:
+        os.close(lock)
+
+
+def _release(cfg, hc, team, state, names, drop):
+    operator = cfg.operator["name"]
+    view = _operator_pane(hc, team, "release")
+    log = open_log(state)
+    try:
+        held, box = read_team(state).get("held") or {}, log.read_box()[1]
+    except (Problem, LogDamage, OSError) as error:
+        stop_with(str(error))
+    for name in names:
+        if name not in held:
+            stop_with(f"@{name} is not held")
+        if not drop and view.state(name) == "not started":
+            stop_with(f"@{name} is stopped; released now, its {len(held_waiting(box, name))} waiting messages would"
+                      f" be dropped. Run {factory_command('up', name)} first, or"
+                      f" {factory_command('release', name, '--drop-queued')}")
+    code = 0
+    for name in names:
+        if drop:
+            code |= _release_dropping(cfg, log, state, view, name, operator)
+            continue
+        set_held(state, [name], False)
+        with contextlib.suppress(Problem, HcDown, HcError, OSError, LogDamage):
+            ensure_keeper(cfg, state, hc, view)
+        waiting = held_waiting(box, name)
+        print(f"released @{name}: {len(waiting)} messages will be delivered in order ({_ids(waiting)})" if waiting
+              else f"released @{name}: nothing was waiting")
+    return code
+
+
+def _release_dropping(cfg, log, state, view, name, operator):
+    """release --drop-queued for one member: list, then drop exactly the listed copies, then release."""
+    box = log.read_box()[1]
+    ids = held_waiting(box, name)
+    try:
+        for ident in ids:
+            msg = box.msgs[ident]
+            first = (msg.get("text") or "").splitlines()[0][:80] if msg.get("text") else ""
+            print(f"message {ident} from @{msg['from']} at {msg['at']}: {first}", flush=True)
+    except OSError:
+        return 1                                     # nothing listed, nothing dropped: the hold stays
+    try:
+        dropped = log.drop_queued(box, [name], why=f"dropped by @{operator}", ids=set(ids))
+    except (LogDamage, NotStored, OSError) as error:
+        with contextlib.suppress(LogDamage, OSError):
+            box = log.read_box()[1]
+        gone = [i for i in ids if box.outcome(i, name).get("why") == f"dropped by @{operator}"]
+        print(f"@{name} stays held: the drop failed ({error}); dropped so far: {_ids(gone) or 'none'}")
+        return 1
+    done = [i for i, _ in dropped]
+    if done:
+        print(f"dropped: {_ids(done)}")
+    for ident in (i for i in ids if i not in done):
+        print(f"not dropped: #{ident} ({outcome_word(box.outcome(ident, name))})")
+    stopped = view.state(name) == "not started"
+
+    def keep(fresh):
+        """For a stopped member, judged under the lock that clears the hold (lead-dev at 5acf7b5): a copy that
+        arrived, or came back from a refused claim, would otherwise be dropped unseen by M1; so would one still
+        being delivered, if its refusal comes later."""
+        if not stopped:
+            return None
+        more = held_waiting(fresh, name)
+        flying = [msg["id"] for msg, _ in fresh.pending(name)
+                  if not passes_hold(msg) and fresh.outcome(msg["id"], name)["o"] == "sending"]
+        if more:
+            return (f"{len(more)} more messages are waiting ({_ids(more)}). Run"
+                    f" {factory_command('release', name, '--drop-queued')} again, or {factory_command('up', name)}")
+        if flying:
+            return (f"{_ids(flying)} {'is' if len(flying) == 1 else 'are'} still being delivered. Run"
+                    f" {factory_command('release', name, '--drop-queued')} again once settled, or"
+                    f" {factory_command('up', name)}")
+        return None
+
+    try:
+        set_held(state, [name], False, guard=(box, keep))
+    except ValueError as error:
+        print(f"@{name} stays held: {error}")
+        return 1
+    print(f"released @{name}")
+    return 0
+
+
 def check_operator(cfg, team, me, view):
     """up's refusals, read-only (launch_layout.md §2): exits 2 with the reason."""
     labels = me.get("labels") or {}
@@ -4667,7 +5102,22 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
     # Preflight passed: from here on up changes things.
     mark_operator(cfg, hc, team, me, view, state)
     facts = {"v": 1, "root": str(cfg.root), "team": team, "core": hc.core, "up": True}
-    update_team(state, reset=current is None, **facts)
+    if current is None:                              # once more: one failed read must not erase a hold (#244)
+        with contextlib.suppress(Problem):
+            current = read_team(state)
+    lost = []
+    try:
+        current = update_team(state, reset=current is None, lost=lost, **facts)
+    except TeamUnreadable as error:                  # a read error proves no damage: leave the file as it is
+        print(f"{state}/team.json could not be read ({error.__cause__ or error}); it was left as it is and no member"
+              f" was started. Run {factory_command('up')} again", file=sys.stderr)
+        sys.exit(3)
+    if lost and box.msgs:                            # the operator's §9.6 exception: resume, but say so
+        how = "could not be read and was rebuilt" if lost[0] == "malformed" else "was missing and was written again"
+        print(f"warning: {state}/team.json {how}, so Factory cannot vouch that"
+              f" {', '.join('@' + n for n in cfg.members)} {'is' if len(cfg.members) == 1 else 'are'} not held after"
+              f" a cancel: any hold is gone and their waiting messages will be delivered. Check"
+              f" {factory_command('status')} and their inboxes before assigning work.", file=sys.stderr)
     unsaved = _settle_current_launches(cfg, state, hc, team, log)
     failed, fixes = {}, {}                           # per-member launch failures and their recovery commands
     for name, why in unsaved.items():
@@ -4770,12 +5220,19 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
         if why:
             failed[n] = why
     ready_text, pickup_text, fresh_text = closings(operator)
+    cancelled_text, cancelled_fresh = cancel_closings(operator)
+    try:
+        held = read_team(state).get("held") or {}    # up holds the lifecycle lock: no cancel since preflight
+    except Problem:
+        held = (current or {}).get("held") or {}
     roster = [plan(cfg, n, state) for n in cfg.members]
     briefs = {}
     for n in [n for n in starts if ready.get(n) is None]:
         m, sess, _ = starts[n]
         ran_before = newest.get(n) is not None or view.terminal(n) is not None or view.finished(n) is not None
         closing = pickup_text if sess["resume"] else fresh_text if ran_before else ready_text
+        if n in held:                                # #244: report and wait, never pick the task up again
+            closing = cancelled_text if sess["resume"] else cancelled_fresh
         try:
             ident, offset, warning = log.add(operator, [n], message_for(cfg, m, roster, operator, closing),
                                              kind="brief")
@@ -4824,6 +5281,13 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
         print(f"Read {SKILL / 'references' / 'leading.md'} before assigning the first task. "
               "Wait for each started member's ready or pickup report before assigning them work. "
               "End your turn while waiting.")
+    held_started = [n for n in starts if n in held]
+    if held_started:
+        with contextlib.suppress(LogDamage, OSError):
+            box = log.read_box()[1]
+            for n in held_started:
+                print(f"@{n} is held after a cancel: {len(held_waiting(box, n))} messages waiting. Read its report,"
+                      f" then {factory_command('release', n)}.")
     if failed:
         ended += ("could not be watched",)
         for n, why in failed.items():
@@ -4851,7 +5315,21 @@ def cmd_down(args):
     team = team_key(cfg.root)
     lock = lifecycle_lock(state)
     try:
-        sys.exit(_down(cfg, hc, team, state, names))
+        if getattr(args, "cancel", False):           # #244: hold first, so nothing ordinary reaches them later
+            view = _operator_pane(hc, team, "down")
+            try:
+                require_current_keeper(cfg, state, hc, view)
+                set_held(state, names, True)
+            except Problem as error:
+                stop_with(f"{error.what}; {error.fix}")
+        code = _down(cfg, hc, team, state, names)
+        if getattr(args, "cancel", False):           # held first, so one not stopped is held while running
+            with contextlib.suppress(HcDown, HcError):
+                after = team_view(hc, team)
+                for name in names:
+                    if after.terminal(name) is not None:
+                        print(f"@{name} was not stopped and is held: {factory_command('release', name)}")
+        sys.exit(code)
     finally:
         os.close(lock)
 
@@ -4924,14 +5402,20 @@ def _down(cfg, hc, team, state, names):
     if stopped:
         try:
             box = log.read_box()[1]
-            dropped = log.drop_queued(box, list(stopped), why="stopped by down")
+            dropped = log.drop_queued(box, list(stopped), why="stopped by down", keep_held=True)
             queued = {n: sum(1 for _, to in dropped if to == n) for n in stopped}
-        except (LogDamage, OSError, NotStored) as error:
+            held = (read_team(state).get("held") or {})
+            kept = {n: len(held_waiting(box, n)) for n in stopped if n in held}
+        except (LogDamage, OSError, NotStored, Problem) as error:
             print(f"queued messages to the stopped members were not dropped ({error}); their records are kept."
                   f" Run {factory_command('down', *stopped)} again.")
             return 1
         for name, word in stopped.items():
-            print(f"stopped @{name} (was {word}); {queued[name]} queued messages dropped")
+            if name in kept:                         # a hold always keeps the queue (#244)
+                print(f"stopped @{name} (was {word}); {kept[name]} queued messages held"
+                      f" ({factory_command('release', name)} or {factory_command('drop', 'N...')})")
+            else:
+                print(f"stopped @{name} (was {word}); {queued[name]} queued messages dropped")
         for name, address in recorded:               # only now: the swept stop no longer needs its gate
             try:
                 hc.rm(address)
@@ -5016,6 +5500,9 @@ def cmd_status(args):
         if view.state(name) == "gone":
             print(interrupted_line(name, view.terminal(name) or view.finished(name), box))
     print("\n".join(pending_lines(state, operator)))
+    with contextlib.suppress(Problem):
+        for line in held_lines(read_team(state), box):
+            print(line)
     keeper, keeper_error = None, None
     try:
         keeper = ensure_keeper(cfg, state, hc, view)
@@ -5068,6 +5555,16 @@ def cmd_status(args):
         size = 0
     if size > 64 * 1024 * 1024:
         print(f"warning: the message log is {size // (1024 * 1024)} MiB ({pathlib.Path(state) / Log.LOG})")
+
+
+def held_lines(team, box):
+    """status: each held member, since when, how many ordinary messages wait for it, and how to release it (#244)."""
+    lines = []
+    for name, since in (team.get("held") or {}).items():
+        waiting = "?" if box is None else sum(1 for msg, _ in box.pending(name)
+                                              if not passes_hold(msg) and box.outcome(msg["id"], name)["o"] == "queued")
+        lines.append(f"held: @{name} since {since}, {waiting} waiting; release with: {factory_command('release', name)}")
+    return lines
 
 
 def _brief_preview(cfg, name, state):
@@ -5132,6 +5629,10 @@ def _brief_send_locked(cfg, state, hc, me, names):
     except (LogDamage, OSError) as error:
         stop_with(str(error))
     briefed, roster = box.briefed(), [plan(cfg, n, state) for n in cfg.members]
+    try:
+        held = read_team(state).get("held") or {}
+    except Problem as error:
+        stop_with(f"{error.what}; a held member's brief could lose its cancel. {error.fix}")
     ready_text = (f"Send {operator} one line saying `ready` with the say command in your standing instructions,"
                   " and mention any work you have already picked up, then wait for your task.")
     code, sent = 0, {}
@@ -5154,7 +5655,7 @@ def _brief_send_locked(cfg, state, hc, me, names):
                 print(f"@{name} is not ready: {why}")
                 code = 1
                 continue
-            closing = ready_text
+            closing = cancel_closings(operator)[0] if name in held else ready_text
         try:
             ident, offset, warning = log.add(operator, [name], message_for(cfg, m, roster, operator, closing),
                                              kind="brief")
@@ -5231,7 +5732,20 @@ def main(argv=None):
 
     down = sub.add_parser("down", help="stop members; up resumes their conversations")
     selection(down)
+    down.add_argument("--cancel", action="store_true",
+                      help="hold their queues first: after up they report and wait, and get nothing until release")
     common(down)
+
+    cn = sub.add_parser("cancel", help="hold a member's queue, press its stop key if it works, ask it to report and wait")
+    cn.add_argument("name", help="the member")
+    cn.add_argument("reason", nargs="?", help="why, added to the notice (or --file)")
+    cn.add_argument("--file", help="read the reason from this file")
+    common(cn)
+
+    rl = sub.add_parser("release", help="end the hold after a cancel: waiting messages are delivered in order")
+    rl.add_argument("names", nargs="+", help="held members")
+    rl.add_argument("--drop-queued", action="store_true", help="list, then drop, the messages waiting for them")
+    common(rl)
 
     st = sub.add_parser("status", help="members and whether they are running")
     common(st)
@@ -5265,7 +5779,7 @@ def main(argv=None):
     if args.cmd == "say":
         args.message = args.to.pop() if args.file is None and len(args.to) > 1 else None
     {"init": cmd_init, "harnesses": cmd_harnesses, "check": cmd_check, "up": cmd_up, "down": cmd_down,
-     "status": cmd_status, "inbox": cmd_inbox, "brief": cmd_brief, "say": cmd_say, "drop": cmd_drop,
+     "status": cmd_status, "inbox": cmd_inbox, "brief": cmd_brief, "say": cmd_say, "drop": cmd_drop, "cancel": cmd_cancel, "release": cmd_release,
      "keeper": cmd_keeper}[args.cmd](args)
 
 

@@ -58,6 +58,12 @@ class Hc:
     def label(self, term: str, labels: dict) -> dict              # terminal.label; "" removes a label
     def keep_off(self, term: str) -> None                         # terminal.keep {keep: false}
     def kill(self, term: str) -> dict                             # terminal.kill
+    def interrupt(self, term: str, timeout: float = 5) -> dict    # terminal.interrupt {terminal, timeout} (#244):
+        # {"key": "esc" | "ctrl+c", "outcome": "stopped" | "exited" | "still_working" | "unknown"}; error kind
+        # finished for an ended terminal. Measured on hc 0.1.20: esc for a terminal that reports status, else ctrl+c;
+        # stopped at once for a working terminal that stops (its turn rises) and also for an idle one (nothing
+        # changes), so the caller checks state and turn itself; still_working after the full timeout; params other
+        # than terminal and timeout are ignored. Only cancel calls it: the keeper's 10 s deadline is too short.
     def rm(self, term: str) -> None                               # terminal.rm
     def doc_get(self) -> tuple[dict | None, int]                  # doc.get {name: "herdr-app"} -> (value, version)
     def doc_set(self, value: dict, version: int) -> int           # doc.set; HcError kind "conflict" on a stale version

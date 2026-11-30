@@ -38,7 +38,7 @@ CLI: `factory.py keeper --state <dir>`. Exit 0 always, including "already runnin
 |---|---|
 | memory | `box` (log index and offset); `inflight: dict[recipient, msg id]`; `results: queue.Queue`; withheld results (`unsettled`); `quiet_since`; `op_null_since`; `ready_job`, `ready_next`; last title; last error line and when |
 | the log | Everything that must survive a crash: outcomes, which terminals are briefed, which notes were sent, the last quiet and ready notes ([message_log.md](message_log.md), "Derived facts") |
-| `team.json` | `up` and `ready_clear`: read under `LOCK_SH` each tick; `ready_clear` written under `LOCK_EX`. `stopped`: explicit stops written by `down` and checked while settling a member's refusal under `LOCK_EX` |
+| `team.json` | `up` and `ready_clear`: read under `LOCK_SH` each tick; `ready_clear` written under `LOCK_EX`. `stopped`: explicit stops written by `down` and checked while settling a member's refusal under `LOCK_EX`. `held` (#244): member name to the UTC time its hold began, written by `cancel`, `down --cancel` and `release` (`set_held`); read each tick, and read again through the directory descriptor of the log's lock by `claim_many`, `drop_queued(keep_held=True)` and `settle_refusal` |
 | labels | `factory.last` per member terminal (shown by `status` and exit notes only); `factory.kind` on the operator |
 | `factory.toml` | Re-read through `Config(root)` when its mtime changes: roster, `quiet_grace`, `ready_check`, `ready_check_every` |
 
@@ -88,10 +88,13 @@ For each recipient `name` with pending pairs and not in `inflight`:
 
 ```python
 ready = name == operator or (t := view.terminal(name)) and t["address"] in box.briefed()
-messages, drops = eligible_messages(name, box, ready)
+held = name in team.get("held", {})
+messages, drops = eligible_messages(name, box, ready, held)
 # Verify selected drops against the refreshed log before writing them.
-action = decide(name, messages[0], view, box, cfg, now, op_null_since)
+action = decide(name, messages[0], view, box, cfg, now, op_null_since, held=held)
 ```
+
+**A held member (#244).** A message passes a hold when it is a brief or the cancel notice (`kind == "say"`, `meta == {"what": "cancel"}`). For a held member `eligible_messages` offers only those, and the keeper records each other waiting copy `queued (held)` once; a copy already `sending` keeps its outcome. `claim_many` reads the hold again under its lock and claims nothing ordinary for a held member, so a tick whose view predates a `cancel` types nothing after it.
 
 `eligible_messages` returns queued copies in committed order and a list of drops with reasons. An unbriefed member gets only the newest pending brief. Older pending briefs are superseded. With no pending brief, ordinary work stays not ready. For recipients that accept steering the keeper considers just the first eligible copy. Before a hand-off with conditional notes, it refreshes the view and the log, drops stale notes throughout the selection, and defers if the route changed.
 
@@ -107,6 +110,7 @@ action = decide(name, messages[0], view, box, cfg, now, op_null_since)
 | O5 | operator | between-turns harness (§9) and `working` | `("queue", "busy")` |
 | O6 | operator | between-turns harness and `idle` | `("send", address, "idle")` |
 | O7 | operator | otherwise | `("send", address)` |
+| M0 | member | `held` and `msg` does not pass a hold (#244) | `("queue", "held")` |
 | M1 | member | `view.state(name) == "not started"` | `("drop", "stopped by down")` |
 | M2 | member | `view.state(name) == "gone"` | `("queue", "gone")` |
 | M3 | member | `starting` | `("hold",)` |
@@ -124,7 +128,7 @@ Applying the action:
 |---|---|
 | `send` | `Log.claim_many` refreshes the log under one exclusive lock and validates the whole selected prefix before writing any `sending` record. It returns the current claimed records. The keeper renders those records, puts their ordered IDs in the recipient's slot and launches one worker. Conditional notes are rechecked against the refreshed log before any claim, using the sampled team and pane view. A claim write failure types nothing and recovery marks unresolved claims `unconfirmed`. |
 | `queue` | `log.out(…, "queued", why=why)` for the head only, and only when `why` differs from its current outcome. With `gone` or `not ready`: the same for every pending pair of that recipient |
-| `drop` | `log.out(…, "dropped", why=why)`; with `stopped by down`, for every pending pair of that recipient |
+| `drop` | `log.out(…, "dropped", why=why)`; with `stopped by down`, `drop_queued(box, [name], keep_held=True)` for every queued pair of that recipient, which skips a member held under the lock, so a view read before `down --cancel` cannot drop the queue it holds. A cancel notice to a stopped held member is dropped alone: `up`'s brief carries the instruction |
 | `hold` | nothing; the default `queued (waiting)` stands |
 | `latch` | `hc.label(operator terminal, {"factory.kind": "operator-lost"})`, then as `("queue", "gone")` (§7.4) |
 
@@ -146,7 +150,7 @@ Apply the receipt to each claimed ID separately. A valid receipt with `started=f
 | `HcError` `unavailable` with exactly `<term> is still starting: its output has not settled` | `queued`, `waiting` | hc refuses before typing anything (0.1.20 `input.rs`; its hint says nothing was typed); the pair is sent again once the terminal settles. Members use the stop check below. Any other `unavailable` stays `unconfirmed` |
 | any other failure or an unexpected result | `unconfirmed`, with the reason | Final. Later messages to that recipient can go on |
 
-For a member's definite refusal, `settle_refusal` checks the claimed terminal against `team.json`'s `stopped` list and appends the outcome under the same directory `LOCK_EX`. An explicit stop produces `dropped (stopped by down)`. A lost terminal with no recorded stop can be retried after its replacement is briefed. If the metadata is unreadable or missing, the keeper withholds settlement and retries each tick. A restart during this wait makes the pair `unconfirmed`.
+For a member's definite refusal, `settle_refusal` checks the claimed terminal against `team.json`'s `stopped` list and appends the outcome under the same directory `LOCK_EX`. An explicit stop produces `dropped (stopped by down)`, unless the member is held: then `queued (held)`. A lost terminal with no recorded stop can be retried after its replacement is briefed. If the metadata is unreadable or missing, the keeper withholds settlement and retries each tick. A restart during this wait makes the pair `unconfirmed`.
 
 For a quiet or ready note, every row that would write `queued` writes `dropped`, why `operator could not take it`, instead.
 
@@ -179,6 +183,8 @@ Because a note's identity is in the log record itself, a restarted keeper repeat
 - **Operator:** `status` shows one line for each delivery to the operator, notes excepted, that did not start a turn while the operator is still idle at that turn. Each line has the message ID, the terminal and the inbox command. Nothing is typed into its input.
 - **Why no Enter:** hc 0.1.20 exposes no draft or input state, so Factory cannot tell Factory's text from the owner's and does not press Enter itself. A person checks first (leading.md). A longer protected gap before hc's own submit is requested upstream (#178).
 
+**A held member left idle (#244).** `_held_notes` runs beside `_member_notes`. For each held member whose terminal is `idle` or `done` with at least one ordinary copy waiting, and with no committed note whose `meta` is `{"what": "held", "about": name, "since": <the hold's time>}`: once that has held for `quiet_grace` on this keeper's clock, the operator gets one note with that `meta`: "NAME is held after a cancel and idle, with K messages waiting (#a, #b). Read its report, then discard the ones you do not want with <drop N...> and run <release NAME>." One note per hold, whether or not the rest of the team is quiet; a restart repeats nothing, and a new hold (a new time) gets its own note.
+
 Note texts (`<msg>` is `status.msg` when the harness gave one):
 
 ```
@@ -192,7 +198,7 @@ Note texts (`<msg>` is `status.msg` when the harness gave one):
 
 ## 6. Team-quiet rule and ready check (§8a)
 
-`quiet_now` is true when all of these hold: the operator is reachable; no live terminal of kind `operator` or `member` has `status.state == "working"`; no member has been `starting` for less than `LAUNCH_TIMEOUT` seconds; `inflight` is empty; and for no recipient does `decide` on its head (quiet and ready notes left out) return `send`.
+`quiet_now` is true when all of these hold: the operator is reachable; no live terminal of kind `operator` or `member` has `status.state == "working"`; no member has been `starting` for less than `LAUNCH_TIMEOUT` seconds; `inflight` is empty; and for no recipient does `decide` on its head (quiet and ready notes left out) return `send`. A held member's head is chosen among what passes its hold, and `decide` gets `held=True` (#244), so ordinary messages held for it never keep the team from counting as quiet; `quiet_text` names each held member with its waiting count.
 
 The quiet state is derived, with `q = box.quiet_note()`:
 

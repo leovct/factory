@@ -2790,6 +2790,8 @@ CASES = {   # case -> its subcases: (name, roles it is required for, measurement
     10: (("idle-latency", "both", False), ("idle-latency-times", "both", True), ("held-sender-exit", "both", False),
          ("crash", "both", False)),
     11: (("replace-waiting", "member", False), ("replace-delivered", "member", False), ("drop-one", "member", False)),
+    12: (("cancel-report", "member", False), ("cancel-stop", "member", True), ("idle-esc", "member", True),
+         ("cancel-resume", "member", False), ("plain-resume", "member", False)),
     13: (("envelope", "member", False), ("claude-mentions", "member", False)),
     14: (("batch", "member", False), ("overflow", "member", False), ("steering", "member", False)),
 }
@@ -5668,8 +5670,14 @@ def _held_member(team, view, member, harness):
             raise NotRun("the long turn that holds messages did not start")
         return "busy", release.touch
     team.call("say", "lead-dev", team.adapter.blocked_request(), timeout=60)
-    if not team.until(lambda: team.state(member) == "blocked", 300):
-        raise NotRun(f"lead-dev never reported blocked (last {team.state(member)}), so no message could be held")
+    if not team.until(lambda: team.state(member) == "blocked", 180):
+        # pi never reports blocked (its case 5): hold it with Factory's own hold instead (#244), once it settles
+        if not team.until(lambda: team.state(member) in READY, 300):
+            raise NotRun(f"lead-dev never reported blocked or settled (last {team.state(member)})")
+        code, out = team.call("cancel", "lead-dev", "Qualification hold: report briefly, then wait.", timeout=120)
+        if "held:" not in out:
+            raise NotRun(f"lead-dev never reported blocked, and cancel did not hold it: {out[-BOUND:]}")
+        return "held", lambda: team.call("release", "lead-dev", timeout=60)
 
     def answer():
         view.focus("@lead-dev")
@@ -5799,12 +5807,201 @@ def case_11(run, role, harness, adapter_class):
                 run.row(11, name, role, harness, "not_run", f"case 11 {name}", reason=str(why))
 
 
+def _reports_after(log, after, operator="operator", tag=None):
+    """IDs of messages lead-dev committed to the operator after message `after` (carrying tag, when given)."""
+    records, box = log.read_box()
+    return [rec["id"] for rec in records if rec["t"] == "msg" and rec["id"] > after and rec["id"] in box.msgs
+            and rec.get("from") == "lead-dev" and rec.get("to") == [operator] and rec.get("kind") == "say"
+            and (tag is None or tag in rec.get("text", ""))]
+
+
+def _cancel_notice(log, after):
+    records, box = log.read_box()
+    return next((rec["id"] for rec in records if rec["t"] == "msg" and rec["id"] > after
+                 and rec.get("meta") == {"what": "cancel"}), None)
+
+
+def _long_turn(team, member):
+    """Start a long task the member keeps working on until the driver touches its release file."""
+    work, release = team.receipt("long"), team.scratch() / f"release-{token()}"
+    started, finished = token(), token()
+    team.call("say", "lead-dev", team.adapter.long_task(work, started, release, finished), timeout=60)
+    if not team.until(lambda: started in _lines(work) and team.state(member) == "working", 300):
+        release.touch()
+        raise NotRun("the long task did not start")
+    return work, release, finished
+
+
+def _cancel_report(team, log, member, run, role, harness):
+    work, release, finished = _long_turn(team, member)
+    turn, mark = team.get(member)["turn"], max(log.read_box()[1].msgs)
+    pressed, tag = time.monotonic(), token()
+    code, out = team.call("cancel", "lead-dev", f"Qualification: put {tag} in your report.", timeout=120)
+    ended_at = team.until(lambda: team.state(member) != "working" or None, 60) and time.monotonic()
+    notice = _cancel_notice(log, mark)
+    run.row(12, "cancel-stop", role, harness, "measured", "the stop key's effect on a working member, recorded",
+            observed=_bounded(out.splitlines()[0] if out else ""),
+            proof={"cancel_exit": code, "first_line": out.splitlines()[:1], "turn_before": turn,
+                   "turn_after": team.get(member).get("turn"),
+                   "seconds_to_turn_end": round(ended_at - pressed, 1) if ended_at else None})
+    if notice is None:
+        release.touch()
+        raise NotRun(f"cancel stored no notice: {out[-BOUND:]}")
+    held_tok, held_receipt = token(), team.receipt("held")
+    held, _ = _said(team, "lead-dev", team.adapter.act_append(held_receipt, held_tok))
+    queued_held = bool(team.until(lambda: _outcome(log, held, "lead-dev") == ("queued", "held"), 60))
+    def settled():
+        return _outcome(log, notice, "lead-dev")[0] in ("delivered", "unconfirmed", "dropped") or None
+    delivered = team.until(settled, 120)
+    if not delivered:                                 # a turn the key did not stop ends only when its task can
+        release.touch()
+        delivered = team.until(settled, 300)
+    after_notice = list(_lines(work)) if delivered else None
+    reports = team.until(lambda: _reports_after(log, notice, tag=tag) or None, 300) or []   # this cancel's report
+    release.touch()                                   # a turn that was never stopped can end now
+    team.until(lambda: team.state(member) in READY, 300)
+    time.sleep(10)
+    work_after = list(_lines(work))
+    still_held = _outcome(log, held, "lead-dev") == ("queued", "held") and held_tok not in _lines(held_receipt)
+    rel_code, rel_out = team.call("release", "lead-dev", timeout=60)
+    team.until(lambda: held_tok in _lines(held_receipt), 300)
+    team.until(lambda: team.state(member) in READY, 300)
+    time.sleep(10)
+    count = _lines(held_receipt).count(held_tok)
+    gained = after_notice is not None and finished in work_after and finished not in after_notice
+    ok = (bool(reports) and queued_held and still_held and rel_code == 0 and count == 1 and not gained
+          and _outcome(log, notice, "lead-dev")[0] == "delivered")
+    run.row(12, "cancel-report", role, harness, "pass" if ok else "fail",
+            "after cancel the member reports through say and leaves the task; a message sent meanwhile is held"
+            " until release, then acted on once",
+            proof={"cancel_exit": code, "cancel_output": _bounded(out), "notice": notice,
+                   "notice_outcome": _outcome(log, notice, "lead-dev"), "reports": reports,
+                   "held_message": held, "queued_held": queued_held, "held_until_release": still_held,
+                   "release_exit": rel_code, "release_output": _bounded(rel_out), "held_action_count": count,
+                   "task_finished_after_notice": gained},
+            reason=None if ok else "no report, the cancelled task went on after the notice, or the held message"
+                                   " was not held until release and then acted on once")
+
+
+def _idle_esc(team, view, member, run, role, harness):
+    if not team.until(lambda: team.state(member) in READY, 300):
+        raise NotRun("lead-dev did not settle")
+    facts = {}
+    for name, typed in (("empty", None), ("typed", f"draft {token()}")):
+        if typed:
+            view.focus("@lead-dev")
+            view.type(typed)
+            time.sleep(1)
+        before = team.get(member)
+        try:
+            result = team.qa.rpc("terminal.interrupt", {"terminal": member, "timeout": 3})
+        except HcError as error:
+            result = {"error": str(error)}
+        time.sleep(2)
+        after, screen = team.get(member), _read_pane(team, member)
+        facts[name] = {"result": result, "state_before": (before.get("status") or {}).get("state"),
+                       "state_after": (after.get("status") or {}).get("state"),
+                       "turn_before": before.get("turn"), "turn_after": after.get("turn"),
+                       "typed_still_on_screen": (typed in screen) if typed else None}
+        if typed and facts[name]["typed_still_on_screen"]:
+            view.focus("@lead-dev")
+            view.keys(*(["backspace"] * (len(typed) + 2)))   # leave the input as the trial found it
+    run.row(12, "idle-esc", role, harness, "measured", "one stop key on an idle member, empty and with typed input",
+            observed=_bounded(json.dumps(facts, sort_keys=True)), proof=facts)
+
+
+def _cancel_resume(team, log, member, run, role, harness):
+    _member_says(team, "ready")                       # the member's own say records its conversation
+    work, release, finished = _long_turn(team, member)
+    code, out = team.call("down", "lead-dev", "--cancel", timeout=120)
+    release.touch()
+    if code:
+        raise NotRun(f"down --cancel exited {code}: {out[-BOUND:]}")
+    work_at_down = list(_lines(work))
+    mark = max(log.read_box()[1].msgs)
+    code, out = team.call("up", "lead-dev", timeout=240)
+    resumed = "resumed @lead-dev" in out
+    if not resumed:
+        raise NotRun("lead-dev's conversation was not resumed, so the resume row cannot be judged")
+    member = team.member("lead-dev")
+    records, box = log.read_box()
+    brief = next((rec for rec in records if rec["t"] == "msg" and rec["id"] > mark and rec.get("kind") == "brief"),
+                 None)
+    module = factory_module(team.script)
+    cancelled = module.cancel_closings("operator")[0]
+    reports = team.until(lambda: _reports_after(log, brief["id"]) or None, 300) if brief else None
+    held_tok, held_receipt = token(), team.receipt("held-resume")
+    held, _ = _said(team, "lead-dev", team.adapter.act_append(held_receipt, held_tok))
+    queued_held = bool(team.until(lambda: _outcome(log, held, "lead-dev") == ("queued", "held"), 60))
+    team.until(lambda: team.state(member) in READY, 300)
+    time.sleep(10)
+    gained = [line for line in _lines(work)[len(work_at_down):]]
+    rel_code, _ = team.call("release", "lead-dev", timeout=60)
+    team.until(lambda: held_tok in _lines(held_receipt), 300)
+    time.sleep(10)
+    count = _lines(held_receipt).count(held_tok)
+    ok = (brief is not None and cancelled in brief.get("text", "") and bool(reports) and not gained
+          and queued_held and rel_code == 0 and count == 1)
+    run.row(12, "cancel-resume", role, harness, "pass" if ok else "fail",
+            "after down --cancel and up the resumed member reports first and does not resume the task; a message"
+            " waits held until release",
+            proof={"brief": brief and brief["id"], "cancelled_closing": bool(brief) and cancelled in brief.get("text", ""),
+                   "reports": reports, "task_lines_after_resume": gained, "queued_held": queued_held,
+                   "release_exit": rel_code, "held_action_count": count},
+            reason=None if ok else "the brief, the report, the task or the held message was not as required")
+
+
+def _plain_resume(team, log, member, run, role, harness):
+    mark = max(log.read_box()[1].msgs)
+    team.call("down", "lead-dev", timeout=120)
+    code, out = team.call("up", "lead-dev", timeout=240)
+    if "resumed @lead-dev" not in out:
+        raise NotRun("lead-dev's conversation was not resumed")
+    records, _ = log.read_box()
+    brief = next((rec for rec in records if rec["t"] == "msg" and rec["id"] > mark and rec.get("kind") == "brief"),
+                 None)
+    pickup = factory_module(team.script).closings("operator")[1]
+    ok = brief is not None and pickup in brief.get("text", "")
+    run.row(12, "plain-resume", role, harness, "pass" if ok else "fail",
+            "a plain down then up sends the unchanged pickup text", proof={"brief": brief and brief["id"]},
+            reason=None if ok else "the resumed brief did not carry the pickup text")
+
+
+def case_12(run, role, harness, adapter_class):
+    """#244 (plan B §8): cancel during a long turn, down --cancel and up, and the plain resume control; the stop
+    key's effects are measured, never judged."""
+    if adapter_class is FixtureAdapter:
+        raise NotRun("case 12 needs a real harness to act on the cancel notice")
+    team, peer = _team_for(adapter_class, role, harness)
+    with team:
+        names = [name for name, _ in subcases(12, role, harness)]
+        if not _up(team, run, 12, role, harness, names, settle_team=False):
+            return
+        log, view = factory_log(team), _pane_view(team)
+        trials = (("cancel-report", lambda m: _cancel_report(team, log, m, run, role, harness)),
+                  ("idle-esc", lambda m: _idle_esc(team, view, m, run, role, harness)),
+                  ("plain-resume", lambda m: _plain_resume(team, log, m, run, role, harness)),
+                  ("cancel-resume", lambda m: _cancel_resume(team, log, m, run, role, harness)))
+        for name, trial in trials:
+            member = team.member("lead-dev")
+            if name == "plain-resume" and "lead-dev" in (factory_module(team.script).read_team(
+                    pathlib.Path(log.state)).get("held") or {}):
+                team.call("release", "lead-dev", "--drop-queued", timeout=60)
+            if not member or not team.until(lambda: team.state(member) in READY, 300):
+                run.row(12, name, role, harness, "not_run", f"case 12 {name}", reason="lead-dev did not settle")
+                continue
+            try:
+                trial(member)
+            except NotRun as why:
+                run.row(12, name, role, harness, "not_run", f"case 12 {name}", reason=str(why))
+
+
 CROSS_FUNCTIONS = {"two-teams": cross_two_teams, "multi-down": cross_multi_down, "owner-pane": cross_owner_pane,
                    "other-version": cross_other_version}
 
 
 CASE_FUNCTIONS = {1: case_1, 2: case_2, 3: case_3, 4: case_4, 5: case_5, 6: case_6, 7: case_7, 8: case_8, 9: case_9,
-                  10: case_10, 11: case_11, 13: case_13, 14: case_14}
+                  10: case_10, 11: case_11, 12: case_12, 13: case_13, 14: case_14}
 
 
 def _file_evidence(run, first_row):
@@ -5858,7 +6055,7 @@ def qualify(target, role=None, cases=None, json_path=None, fixture=False):
         cases = cases or list(range(1, 11))
         bad = [c for c in cases if c not in CASES]
         if bad:
-            raise ValueError(f"cases are 1 to 11, 13 and 14, not {bad}")
+            raise ValueError(f"cases are 1 to 14, not {bad}")
         selected = [(r, h, c) for r, h in select_profiles(target, role) for c in cases if subcases(c, r, h)]
         mode = "fixture" if fixture else "real"
     run = Qualification(mode, json_path, _versions())
@@ -6166,7 +6363,7 @@ def main(argv=None):
     qual = sub.add_parser("qualify", help="the live qualification of phase_8.md: a harness, or cross")
     qual.add_argument("target", help=f"one of {', '.join(QUALIFY_HARNESSES)}, or cross")
     qual.add_argument("--role", choices=["operator", "member"])
-    qual.add_argument("--case", type=int, action="append", dest="cases", help="1 to 11, 13 or 14; repeat for several")
+    qual.add_argument("--case", type=int, action="append", dest="cases", help="1 to 14; repeat for several")
     qual.add_argument("--json", help="checkpoint the evidence to this file after each case")
     qual.add_argument("--fixture", action="store_true", help="fake agents only: never a qualification")
     rep = sub.add_parser("report", help="write docs/qualification/<harness>.md from qualify --json evidence")

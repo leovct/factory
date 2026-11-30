@@ -26,6 +26,7 @@
   - case 9 guarded. Its fail at 26f0611 had no say from the member, the same compound-line cause as Claude Code's case 9, and the member's say now runs alone.
   - case 4 owner-interrupt. It was inconclusive at 26f0611: the message was not pending at Esc.
 - Older batches (f4e5ea1, 26f0611) predate the stricter checks; a newer run's row supersedes theirs.
+- **Replace, drop and cancel (#243, #244), as member, with FACTORY_QA_MODEL_OMP=openai-codex/gpt-6-luna:** case 11 passes at 55c8103 (run 20261130T153032Z-3176085; held by a long turn). With gpt-6-astra at 9cec47b, lead-dev acted on nothing, and all three rows were not_run (run 20261130T150644Z-3078478). Case 12 passes at 28b58a9 (run 20261130T162314Z-3824768). `cancel` ended the turn, 10.2 s after the stop key. Measured: a typed, unsent line stayed in an idle member's input after one stop key.
 
 <!-- qualify report: generated, do not edit -->
 

@@ -158,6 +158,22 @@ def terminal_call(state, method, params):
         return {**example("terminal.rm"), "removed": target}
     if method == "terminal.read":
         return {**example("terminal.read"), "text": state["screens"].get(target, "")}
+    if method == "terminal.interrupt":
+        # as measured on hc 0.1.20 (#244): esc for a terminal that reports status, else ctrl+c; stopped, with the turn
+        # raised, for a working one; stopped and nothing else for an idle one; a scripted still_working, unknown
+        # or exited; error finished for an ended terminal
+        if record["state"] != "live":
+            raise RpcFailure("finished")
+        if not isinstance(params.get("timeout", 10), (int, float, type(None))):
+            raise RpcFailure("invalid_params", "invalid type, expected f64")
+        status = record.get("status") or {}
+        key = "esc" if record.get("reported") else "ctrl+c"
+        outcome = state["rules"].get("interrupt", {}).get(target)
+        if outcome == "exited":
+            finish(record, "exited", 130)
+        elif outcome is None and status.get("state") == "working":
+            set_status(record, "idle", app=status.get("app", "fake"))
+        return {"key": key, "outcome": outcome or "stopped"}
     if method == "terminal.keys":
         if record["state"] != "live":
             raise RpcFailure("finished")
@@ -185,7 +201,7 @@ def dispatch(directory, request):
             target = params.get("terminal")
             if method != "terminal.send":
                 if method in ("terminal.get", "terminal.keys", "terminal.read", "terminal.label",
-                              "terminal.keep", "terminal.kill", "terminal.rm"):
+                              "terminal.keep", "terminal.kill", "terminal.rm", "terminal.interrupt"):
                     return terminal_call(state, method, params)
                 raise RpcFailure("invalid_params", f"unknown method {method}")
             if not isinstance(params.get("text"), str):
