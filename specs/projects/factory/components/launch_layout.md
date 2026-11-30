@@ -174,7 +174,9 @@ A doc's spaces contain tabs with split-tree roots. Each root is a container, eve
 - A replacement takes the old block's position when it still exists. `where` finds its actual space and tab, including panes moved by the owner.
 - `remove_panes` deletes the requested blocks and prunes changed non-root containers from the bottom up: empty containers go away, single-child containers collapse into that child. Only an empty tracked team tab is removed, along with its empty space if Factory made it. An already missing block is fine.
 
-After a successful edit, `up` labels added or swapped terminals with their actual `herdr.space` and `herdr.tab`. Rodeo owns `herdr.seen`. The saved layout changes only when the resolved team tab exists in the resulting document. A layout failure is a warning; a later `up` places the live terminals without blocks.
+After a successful edit, `up` labels added or swapped terminals with their actual `herdr.space` and `herdr.tab`. Rodeo owns `herdr.seen`. `up` saves the team tab only when it exists in the resulting document. A layout failure is a warning. A later `up` places the live terminals without blocks.
+
+The same edit names the operator's tab after the configured operator when the tab is unnamed and contains only that operator's pane. Custom names and shared tabs are preserved. On handoff, Factory restores its previous tab to the default name if it still has the name Factory assigned.
 
 ## 6. `up` and `down` sequences
 

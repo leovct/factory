@@ -2509,6 +2509,64 @@ class TeamCommandTests(TeamCase):
         self.assertEqual(self.cmd(self.operator, "up", "lead-dev")[0], 0)
         self.assertEqual(self.hc.doc_get(), (doc, version))
 
+    def test_up_names_only_the_operator_tab_and_moves_the_name_on_handoff(self):
+        self.env.write_brief(formation({n: CATALOG_MEMBERS[n] for n in self.cfg.members},
+                                       operator={"name": "coordinator"}))
+        second = self.fake.add({}, "idle")
+        old = {**LayoutTests.tab("old", LayoutTests.pane(self.operator)), "name": ""}
+        new = {**LayoutTests.tab("new", LayoutTests.pane(second)), "name": ""}
+        custom = {**LayoutTests.tab("custom", LayoutTests.pane("other")), "name": "3"}
+        self.hc.doc_set({"spaces": [LayoutTests.space("qa", old, new, custom)]}, 0)
+        self.hc.label(self.operator, {"herdr.space": "qa", "herdr.tab": "old"})
+        self.hc.label(second, {"herdr.space": "qa", "herdr.tab": "new"})
+
+        code, out, err = self.cmd(self.operator, "up", "lead-dev")
+        self.assertEqual(code, 0, out + err)
+        doc, version = self.hc.doc_get()
+        tabs = doc["spaces"][0]["tabs"]
+        self.assertEqual(tabs[:3], [{**old, "name": "coordinator"}, new, custom])
+        self.assertEqual(tabs[3]["name"], "team")
+        self.assertEqual(self.cmd(self.operator, "up", "lead-dev")[0], 0)
+        self.assertEqual(self.hc.doc_get(), (doc, version))
+
+        self.fake.finish(self.operator)
+        code, out, err = self.cmd(second, "up", "lead-dev")
+        self.assertEqual(code, 0, out + err)
+        doc, _ = self.hc.doc_get()
+        self.assertEqual(doc["spaces"][0]["tabs"], [old, {**new, "name": "coordinator"}, custom, tabs[3]])
+
+    def test_up_keeps_a_shared_or_custom_named_operator_tab(self):
+        for title, panes in (("", ("other",)), ("1", ()), ("owner work", ())):
+            with self.subTest(title=title, panes=panes):
+                tab = {**LayoutTests.tab("owner", *(LayoutTests.pane(term) for term in (self.operator, *panes))),
+                       "name": title}
+                doc, version = self.hc.doc_get()
+                if not doc or not doc["spaces"]:
+                    doc = {"spaces": [LayoutTests.space("qa", tab)]}
+                else:
+                    doc["spaces"][0]["tabs"][0] = tab
+                self.hc.doc_set(doc, version)
+                self.hc.label(self.operator, {"herdr.space": "qa", "herdr.tab": "owner"})
+                code, out, err = self.cmd(self.operator, "up", "lead-dev")
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(self.hc.doc_get()[0]["spaces"][0]["tabs"][0], tab)
+
+    def test_up_keeps_the_operator_title_after_another_pane_joins_its_tab(self):
+        tab = {**LayoutTests.tab("owner", LayoutTests.pane(self.operator)), "name": ""}
+        self.hc.doc_set({"spaces": [LayoutTests.space("qa", tab)]}, 0)
+        self.hc.label(self.operator, {"herdr.space": "qa", "herdr.tab": "owner"})
+        self.assertEqual(self.cmd(self.operator, "up", "lead-dev")[0], 0)
+        doc, version = self.hc.doc_get()
+        named = doc["spaces"][0]["tabs"][0]
+        self.assertEqual(named["name"], "operator")
+        named["root"]["children"].append(LayoutTests.pane("other"))
+        version = self.hc.doc_set(doc, version)
+
+        self.assertEqual(self.cmd(self.operator, "up", "lead-dev")[0], 0)
+        self.assertEqual(self.hc.doc_get(), (doc, version))
+        self.assertEqual(factory.read_team(self.state_dir)["layout"]["operator_tab"],
+                         {"id": "owner", "name": "operator"})
+
     def test_up_recovers_existing_ids_without_a_write_and_keeps_newly_proposed_ids_out(self):
         self.assertEqual(self.cmd(self.operator, "up", "lead-dev")[0], 0)
         layout = factory.read_team(self.state_dir)["layout"]

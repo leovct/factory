@@ -1924,6 +1924,12 @@ def smoke():
         mock.chmod(0o755)
         agent_log = qa.dir / "smoke-lead.jsonl"
         op = qa.rpc("terminal.run", {"argv": agent, "cwd": str(work)})["address"]
+        space, op_tab = "sp" + "1" * 32, "tb" + "1" * 32
+        doc = {"spaces": [{"id": space, "name": "smoke", "folder": str(work), "tabs": [
+            {"id": op_tab, "name": "", "root": {"id": "s" + "1" * 32, "type": "row", "children": [
+                {"id": "p" + "1" * 32, "type": "block", "title": "owner", "content": {"terminal": op}}]}}]}]}
+        qa.rpc("doc.set", {"name": "herdr-app", "value": doc, "version": 0})
+        qa.rpc("terminal.label", {"terminal": op, "labels": {"herdr.space": space, "herdr.tab": op_tab}})
         env = {**qa.env, "HC_TERMINAL_ID": op, "HC_BIN": shutil.which(HC) or HC,
                "PATH": f"{bin_}:{qa.env['PATH']}", "XDG_CACHE_HOME": str(qa.dir / "cache"),
                "CODEX_HOME": str(codex)}
@@ -1962,13 +1968,22 @@ def smoke():
         check(all(re.search(rf"{name}: brief \d+ delivered", out) for name in (lead, reviewer)),
               "up delivered both briefs")
         doc = qa.rpc("doc.get", {"name": "herdr-app"})["value"]
-        panes = doc["spaces"][0]["tabs"][0]["root"]["children"]
+        operator_tab, team_tab = doc["spaces"][0]["tabs"]
+        check(operator_tab["id"] == op_tab and operator_tab["name"] == "operator"
+              and operator_tab["root"]["children"][0]["content"]["terminal"] == op
+              and team_tab["name"] == "team", "up named the original operator tab beside team")
+        panes = team_tab["root"]["children"]
         keeper = panes[-1]["content"]["terminal"]
         check([pane["title"] for pane in panes] == [lead, reviewer, "keeper"]
               and panes[-1]["size"]["weight"] == 0.4, "doc puts the keeper last at weight 0.4")
         rodeo = Rodeo(qa, drv)
         try:
-            screen = rodeo.wait_for(["team", lead, reviewer, "keeper"])
+            check(rodeo.wait_for(["operator", "team"]) is not None,
+                  "rodeo displayed the operator and team tab names")
+            rodeo.keys("ctrl+b")
+            time.sleep(0.2)
+            rodeo.keys("2")
+            screen = rodeo.wait_for(["operator", "team", lead, reviewer, "keeper"])
             title_row = next((line for line in (screen or "").splitlines() if lead in line and reviewer in line
                               and "keeper" in line), "")
             a, b, k = (title_row.find(title) for title in (lead, reviewer, "keeper"))
@@ -1976,6 +1991,7 @@ def smoke():
                   and title_row.count(lead) == title_row.count(reviewer) == 1,
                   "rodeo showed team and each member title once, with the keeper last and narrowest")
             # Navigate away and back to test that the driver's keys reach the intended pane.
+            rodeo.focused_terminal = panes[0]["content"]["terminal"]
             rodeo.focus(reviewer)
             rodeo.focus(lead)
             rodeo.type("manual input")
@@ -2007,7 +2023,7 @@ def smoke():
                         sending.kill()
                         sending.communicate()
 
-            tab = doc["spaces"][0]["tabs"][0]["id"]
+            tab = team_tab["id"]
             call("down")
             check(until(lambda: not any(t["id"] == tab
                                         for space in qa.rpc("doc.get", {"name": "herdr-app"})["value"]["spaces"]

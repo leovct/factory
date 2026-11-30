@@ -3024,6 +3024,32 @@ def swap_terminal(doc, old, new):
     return True
 
 
+def name_operator_tab(doc, terminal, name, team_tab, previous):
+    """Name the operator's own unnamed tab and restore the previous Factory name on handoff."""
+    tabs = {tab["id"]: tab for _, tab in _layout_tabs(doc)}
+    location = where(doc, terminal)
+    target = tabs[location[1]] if location and location[1] != team_tab else None
+    if target is not None and [block["content"].get("terminal") for block in _pane_blocks(target["root"])] != [terminal]:
+        target = None
+    changed = False
+    if isinstance(previous, dict):
+        old = tabs.get(previous.get("id")) if isinstance(previous.get("id"), str) else None
+        old_name = previous.get("name")
+        if old is not None and old_name and old.get("name") == old_name and old["id"] != team_tab:
+            if location is None or location[1] == old["id"]:
+                if target is None:
+                    return previous, False
+                changed = old_name != name
+                old["name"] = name
+                return {"id": old["id"], "name": name}, changed
+            old["name"] = ""
+            changed = True
+    if target is not None and target.get("name", "") == "":
+        target["name"] = name
+        return {"id": target["id"], "name": name}, True
+    return None, changed
+
+
 def edit_layout(hc, change):
     """Apply a layout edit by compare-and-set, recomputing it after each conflict."""
     for attempt in range(1, CAS_TRIES + 1):
@@ -3082,8 +3108,15 @@ def _place_team(cfg, state, hc, team, me, keeper, replacements):
             saved_layout = {"space": space, "tab": tab, "made_space": made}
             if keeper and where(doc, keeper):
                 saved_layout["keeper"] = keeper
+        named, renamed = name_operator_tab(doc, me["address"], cfg.operator["name"], tab, layout.get("operator_tab"))
+        if named is not None or "operator_tab" in layout:
+            if saved_layout is None:
+                saved_layout = dict(layout)
+            saved_layout.pop("operator_tab", None)
+            if named is not None:
+                saved_layout["operator_tab"] = named
         placed = {terminal: where(doc, terminal) for terminal in changed}
-        return bool(changed)
+        return bool(changed) or renamed
 
     reason = edit_layout(hc, change)
     if reason is not None:
