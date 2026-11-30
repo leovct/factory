@@ -49,6 +49,8 @@ factory.py up reviewer pm
 
 `up` marks your pane as operator, places members and the keeper in the `team` tab, prepares worktrees and sends briefs when members are ready. Running members stay running. For stopped members, `up` tries compatible saved conversations. Use `factory.py up NAME --fresh` for a new conversation.
 
-Exit 2 gives the reason the launch was refused or failed preflight. Resolve the reported problem before retrying and keep the owner's chosen harnesses, models and thinking. Exit 3 names a member that failed to start, get ready or receive its brief. Follow the recovery command it gives. Have the owner handle agy's trust dialog in the member's pane and [check the settings after accepting](https://github.com/pkieltyka/factory/blob/master/docs/getting-started.md#launch). Wait for each member's ready or pickup report before assigning work.
+Read the [leading guide](references/leading.md) before assigning the first task. After `up` starts or resumes a member, wait for that member's `ready` or pickup report before assigning work to them. A delivered brief confirms the instructions reached their pane. End your turn while waiting for the report.
+
+Exit 2 gives the reason the launch was refused or failed preflight. Resolve the reported problem before retrying and keep the owner's chosen harnesses, models and thinking. Exit 3 names a member that failed to start, get ready or receive its brief. Follow the recovery command it gives. Have the owner handle agy's trust dialog in the member's pane and [check the settings after accepting](https://github.com/pkieltyka/factory/blob/master/docs/getting-started.md#launch).
 
 Add members in `factory.toml` using the role's next name and an explicit harness and model. Set `role` for numbered names. Run `check` and `up NAME`. For changed settings, run `down NAME` and then `up NAME`. Keep member names stable.

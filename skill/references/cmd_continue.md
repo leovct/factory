@@ -23,7 +23,7 @@ After an `hc` restart, `status` can report interrupted members as `gone`. Run `f
 1. Read `FACTORY.md`, `factory.toml` and project plans, then the tracker.
 2. Check Git, including each worktree's status and diff, and the current PRs and CI where applicable. Match each uncommitted change to an active item. Leave unexplained changes alone and ask the user.
 3. Summarize each open item, its evidence and next action to the user before reading member replies. Git and CI outrank the tracker when they disagree. Have the tracker owner correct a stale record.
-4. Read your recent messages with `factory.py inbox` and check pickup replies. Ask the members concerned for a status if needed. Assign or repeat a task only after verifying it still needs assignment.
+4. Read your recent messages with `factory.py inbox`. Wait for each resumed member's new pickup report or the `ready` report from a fresh session before assigning work to them. A delivered brief confirms the instructions reached the pane. End your turn while waiting for a report. Verify the task still needs assignment before sending it.
 5. A verdict covers the commit or paths it names. Request a new review when the head moved, checks or verdict are missing, or approved changes were never committed.
 
 Give a member that started fresh the relevant criteria, branch or files, evidence and remaining work when it needs the task again. Then follow [leading.md](leading.md).

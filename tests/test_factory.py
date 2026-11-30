@@ -1994,6 +1994,9 @@ class TeamCommandTests(TeamCase):
     def test_up_starts_briefs_and_saves_each_launch(self):
         code, out, err = self.cmd(self.operator, "up", "lead-dev", "frontend-dev")
         self.assertEqual(code, 0, out + err)
+        guide = f"Read {factory.SKILL / 'references' / 'leading.md'} before assigning the first task."
+        self.assertEqual(out.count(guide), 1)
+        self.assertIn("ready or pickup report before assigning them work", out)
         terms = self.member_terms()
         self.assertEqual(set(terms), {"lead-dev", "frontend-dev"})
         labels = self.hc.get(self.operator)["labels"]
@@ -2023,6 +2026,9 @@ class TeamCommandTests(TeamCase):
         self.assertIn("already running: @lead-dev, @frontend-dev", out)
         self.assertEqual(len([m for m in self.log.read_box()[1].msgs.values() if m["kind"] == "brief"]), 4)
         self.assertEqual(sum(1 for c in self.mutations()[before:] if c["method"] == "terminal.run"), 2)
+        code, unchanged, err = self.cmd(self.operator, "up", "lead-dev")
+        self.assertEqual(code, 0, unchanged + err)
+        self.assertNotIn(guide, unchanged)
 
     def test_the_exit_note_command_reaches_its_team_from_another_directory(self):
         """@reviewer on #234: the note's command carries --cwd and the team's checkout, so an operator that runs it
@@ -2316,8 +2322,9 @@ class TeamCommandTests(TeamCase):
         def in_flight(log, ident, recipients, offset, timeout=0):
             return {recipients[0]: {"o": "queued", "why": "waiting"}}
         with patch.object(factory, "wait_outcomes", in_flight):
-            code, _, _ = self.cmd(self.operator, "up", "lead-dev", "--fresh")
+            code, out, _ = self.cmd(self.operator, "up", "lead-dev", "--fresh")
         self.assertEqual(code, 3)                                      # its brief is still in flight
+        self.assertIn("ready or pickup report before assigning them work", out)
         new = self.member_terms()["lead-dev"]
         self.deliver()                                                 # delivered after up gave up waiting
         self.fake.finish(new)                                          # and it ends before any say
@@ -2429,6 +2436,7 @@ class TeamCommandTests(TeamCase):
             code, out, err = self.cmd(self.operator, "up", "pm")
         self.assertEqual(code, 0, out + err)
         self.assertIn("resumed @pm", out)
+        self.assertIn("ready or pickup report before assigning them work", out)
         self.assertIn("--continue", self.fake.calls("terminal.run")[-1]["params"]["argv"])
         new = self.member_terms()["pm"]
         entry = factory.saved_sessions(self.state_dir)[0]["pm"]

@@ -4521,6 +4521,10 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
             log.add(operator, others, f"Joined the team: {news}. No reply needed.")
         except (LogDamage, NotStored, OSError) as error:
             print(f"warning: the news of who joined was not stored: {error}", file=sys.stderr)
+    if starts:
+        print(f"Read {SKILL / 'references' / 'leading.md'} before assigning the first task. "
+              "Wait for each started member's ready or pickup report before assigning them work. "
+              "End your turn while waiting.")
     if failed:
         ended += ("could not be watched",)
         for n, why in failed.items():
