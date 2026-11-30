@@ -251,7 +251,7 @@ Each step is mergeable alone and ends with its tests green ([testing.md](compone
 
 | # | Question | Needed by | Fallback |
 |---|---|---|---|
-| LC-2 | Codex: does `-c 'projects."<dir>".trust_level="trusted"'` suppress the trust dialog without writing `config.toml`? | launch | Answer the dialog with `enter`, as v1 |
+| LC-2 | Codex 0.172.0: the dotted `-c 'projects."<dir>".trust_level="trusted"'` left the dialog open. The inline `-c 'projects={"<dir>"={trust_level="trusted"}}'` avoided it without changing `config.toml`. Why the earlier first Enter was lost remains unknown. | launch | Apply the inline value for one launch when local checks allow it. The owner answers any remaining prompt (§6.3). |
 | LC-3 | Claude Code: is `--session-id <uuid>` accepted together with `--append-system-prompt-file` and `--settings`, and does `--resume <id>` reopen that conversation? | sessions | Drop the flag; the ID recorded by `say` is enough |
 | LC-4 | OpenCode: which ID format does `--session <id>` accept for a session that does not exist yet? | sessions | Its variable if LC-11 finds one; else OpenCode starts fresh with a notice |
 | LC-6 | pi and omp: does `--session-dir <dir> --continue` resume the newest conversation in that directory, and start a new one without `--continue`? | sessions | pi: record `PI_SESSION_ID` and resume with `--session <id>`; omp: fresh with a notice |

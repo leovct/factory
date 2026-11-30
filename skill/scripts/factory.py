@@ -4173,9 +4173,15 @@ def argv_claude(m, prompt_file, sess):
 
 
 # ---- codex
+CODEX_SYSTEM_DIR = pathlib.Path("/etc/codex")
+
+
+def codex_home():
+    return pathlib.Path(os.environ.get("CODEX_HOME") or pathlib.Path.home() / ".codex").expanduser().absolute()
+
+
 def codex_models():
-    home = pathlib.Path(os.environ.get("CODEX_HOME") or pathlib.Path.home() / ".codex")
-    path = home / "models_cache.json"
+    path = codex_home() / "models_cache.json"
     try:
         data = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
@@ -4192,6 +4198,86 @@ def model_codex(checker, model, harness):
     return bare, models[bare]
 
 
+def _codex_owner_launch_args(args):
+    for i, arg in enumerate(args):
+        flag, _, value = arg.partition("=")
+        if flag in ("--profile", "--cd", "--worktree", "--remote") or flag.startswith(("-p", "-C")):
+            return True
+        if flag in ("-c", "--config"):
+            override = value if "=" in arg else (args[i + 1] if i + 1 < len(args) else "")
+        elif arg.startswith("-c"):
+            override = arg[2:]
+        else:
+            continue
+        key = override.partition("=")[0].partition(".")[0].strip().strip("\"'")
+        if key in ("projects", "profile", "project_root_markers"):
+            return True
+    return False
+
+
+def _codex_file_absent(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _codex_config(path):
+    try:
+        with path.open("rb") as stream:
+            return tomllib.load(stream)
+    except FileNotFoundError:
+        if _codex_file_absent(path):
+            return {}
+        raise       # a broken symlink also opens with ENOENT
+
+
+def _codex_checkout_paths(directory):
+    """The current checkout and the linked worktree's primary checkout, in addition to cwd."""
+    git = ["git", "-C", str(directory)]
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    top = subprocess.run(git + ["rev-parse", "--show-toplevel"], capture_output=True, check=True,
+                         timeout=PROBE_TIMEOUT, env=env).stdout.removesuffix(b"\n")
+    listing = subprocess.run(git + ["worktree", "list", "--porcelain", "-z"], capture_output=True, check=True,
+                             timeout=PROBE_TIMEOUT, env=env).stdout
+    first = listing.split(b"\0", 1)[0]
+    if not first.startswith(b"worktree "):
+        raise ValueError("no primary checkout")
+    roots = {pathlib.Path(os.fsdecode(path)) for path in (top, first.removeprefix(b"worktree "))}
+    if not all(root.is_absolute() for root in roots):
+        raise ValueError("checkout path is not absolute")
+    return {directory, *(root.resolve(strict=True) for root in roots)}
+
+
+def _codex_trust_args(m, home):
+    """Trust only the launch cwd and only when the local trust sources permit it (LC-2)."""
+    if _codex_owner_launch_args(m["args"]):
+        return []
+    try:
+        if not _codex_file_absent(CODEX_SYSTEM_DIR / "managed_config.toml"):
+            return []
+        configs = [_codex_config(path / "config.toml") for path in (home, CODEX_SYSTEM_DIR)]
+        if any("profile" in config for config in configs):
+            return []
+        directory = pathlib.Path(m["dir"]).resolve(strict=True)
+        applicable = _codex_checkout_paths(directory)
+        applicable |= {parent for path in applicable for parent in path.parents}
+        for config in configs:
+            projects = config.get("projects", {})
+            if not isinstance(projects, dict):
+                return []
+            for path, project in projects.items():
+                folder = pathlib.Path(path)
+                if (folder.is_absolute() and folder.resolve() in applicable
+                        and (not isinstance(project, dict) or project.get("trust_level") not in (None, "trusted"))):
+                    return []
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return []
+    quoted = json.dumps(str(directory), ensure_ascii=False).replace("\x7f", "\\u007f")
+    return ["-c", f'projects={{{quoted}={{trust_level="trusted"}}}}']
+
+
 def argv_codex(m, prompt_file, sess):
     # Developer instructions point Codex to the private file with its full standing instructions.
     pointer = (f"You are {m['name']}, the {m['role']} on a team of coding agents. Your standing instructions are in"
@@ -4202,9 +4288,11 @@ def argv_codex(m, prompt_file, sess):
     argv = ["--no-daemon", "-m", m["model"], "-C", m["dir"],
             "-c", f"model_reasoning_effort={json.dumps(m['thinking'])}",
             "-c", f"developer_instructions={json.dumps(pointer)}"]
+    home = codex_home()
+    argv.extend(_codex_trust_args(m, home))
     if m["permissions"] == "guarded":
         argv += ["--add-dir", str(m["state_dir"])]
-    return (sess["args"] if sess else []) + argv, {}   # resume <id> goes before the options
+    return (sess["args"] if sess else []) + argv, {"CODEX_HOME": str(home)}   # resume <id> before options
 
 
 # ---- pi and omp (omp keeps pi's flags and session format)
@@ -4607,6 +4695,9 @@ def _last_line(hc, address):
     return lines[-1] if lines else ""
 
 
+OWNER_TRUST_PROMPT = "ask the owner to answer the trust prompt"
+
+
 def await_ready(hc, started, timeout=LAUNCH_TIMEOUT, clock=time, ready=("idle",)):
     """started: {member: (its terminal record, its harness's dialogs)}. Polls every member every 0.5 s until each
     is settled or the deadline passes. -> {member: None when ready, else the reason it is not}. A launch waits for
@@ -4639,7 +4730,8 @@ def await_ready(hc, started, timeout=LAUNCH_TIMEOUT, clock=time, ready=("idle",)
                 if asked:
                     text, keys = asked
                     if not keys:
-                        outcome[name] = ("waits on its trust dialog: accept it in its pane, then run:"
+                        outcome[name] = (f"{OWNER_TRUST_PROMPT} in {address}. Do not press keys"
+                                         " there. After the owner answers, run"
                                          f" {factory_command('brief', '--send', name)}")
                     elif text not in answered[name] and seen.get(name) == text:
                         hc.keys(address, keys)       # on its second poll: a harness that just drew it may not read yet
@@ -5348,9 +5440,53 @@ def _warn_unsaved_launches(failed):
         print(f"warning: @{name}: its conversation could not be saved yet: {why}", file=sys.stderr)
 
 
-def _brief_lines(name, ident, outcome):
+def _busy_brief(outcome):
+    return outcome["o"] == "queued" and outcome["why"] == "busy"
+
+
+def wait_briefs(log, box, briefs, deadline, busy_deadline):
+    """Follow {recipient: (id, expected terminal, first brief)} through one log cursor.
+
+    A first brief seen busy gets the longer shared deadline. Keep following its sending and busy requeues.
+    Return each final sample or its read error.
+    """
+    pending, results = dict(briefs), {}
+    first = {(ident, name) for name, (ident, _, initial) in briefs.items() if initial}
+    busy = {pair for pair in first if _busy_brief(box.outcome(*pair))}
+    while pending:
+        try:
+            records, offset = log.read(box.offset)
+            box.apply(records)
+            box.offset = offset
+        except (LogDamage, OSError) as error:
+            results.update(dict.fromkeys(pending, error))
+            break
+        busy.update((rec["id"], rec["to"]) for rec in records if rec["t"] == "out" and _busy_brief(rec)
+                    and (rec["id"], rec["to"]) in first)
+        now = time.monotonic()
+        next_deadline = busy_deadline
+        for name, (ident, terminal, _) in list(pending.items()):
+            outcome = box.outcome(ident, name)
+            follows_busy = (ident, name) in busy
+            limit = busy_deadline if follows_busy else deadline
+            waiting = (outcome["o"] == "sending" and outcome["term"] == terminal
+                       or outcome["o"] == "queued" and outcome["why"] == ("busy" if follows_busy else "waiting"))
+            if waiting and now < limit:
+                next_deadline = min(next_deadline, limit)
+            else:
+                results[name] = outcome
+                del pending[name]
+        if pending:
+            time.sleep(min(0.2, next_deadline - now))
+    return results
+
+
+def _brief_lines(name, ident, outcome, terminal):
     """The lines up and brief --send print for one brief, and whether it is confirmed."""
     o = outcome["o"]
+    if outcome.get("term") not in (None, terminal):
+        return [f"@{name}: brief {ident} {outcome_word(outcome)} on {outcome['term']}, expected {terminal}. Run"
+                f" {factory_command('status')}."], False
     if o == "delivered":
         return [f"@{name}: brief {ident} delivered"], True
     if o in ("sending", "queued"):
@@ -5361,10 +5497,16 @@ def _brief_lines(name, ident, outcome):
             f" {factory_command('brief', '--send', name)}"], False
 
 
-def _pending_brief_line(box, name):
+def _pending_brief(box, name):
     for msg, _ in reversed(box.pending(name)):
         if msg["kind"] == "brief":
-            return f"@{name}: first brief {msg['id']} is still {outcome_word(box.outcome(msg['id'], name))}"
+            return msg["id"]
+    return None
+
+
+def _pending_brief_line(box, name):
+    if ident := _pending_brief(box, name):
+        return f"@{name}: first brief {ident} is still {outcome_word(box.outcome(ident, name))}"
     return None
 
 
@@ -5539,6 +5681,7 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
         group = {n: (starts[n][2], TABLE[starts[n][0]["harness"]].get("dialogs", [])) for n in names_now}
         return await_ready(hc, group, timeout=args.timeout) if group else {}
 
+    launch_end = time.monotonic() + args.timeout
     ready = ready_group(list(starts))
     ended = ("exited", "was stopped", "ended")
     retry = [n for n, why in ready.items() if why and starts[n][1]["resume"] and why.startswith(ended)]
@@ -5571,8 +5714,7 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
         if n in held:                                # #244: report and wait, never pick the task up again
             closing = cancelled_text if sess["resume"] else cancelled_fresh
         try:
-            ident, offset, warning = log.add(operator, [n], message_for(cfg, m, roster, operator, closing),
-                                             kind="brief")
+            ident, _, warning = log.add(operator, [n], message_for(cfg, m, roster, operator, closing), kind="brief")
         except NotStored as error:
             failed[n] = f"its brief was not stored: {error.detail}"
             continue
@@ -5585,25 +5727,19 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
             continue
         if warning:
             print(f"warning: brief {ident}: {warning}", file=sys.stderr)
-        briefs[n] = (ident, offset)
-    deadline = time.monotonic() + SAY_WAIT
-    for n, (ident, offset) in briefs.items():
-        _, _, record = starts[n]
-        try:
-            outcome = wait_outcomes(log, ident, [n], offset, max(0.0, deadline - time.monotonic()))[n]
-        except (LogDamage, OSError) as error:
-            failed[n] = f"brief {ident} is stored; its outcome could not be read ({error})"
+        briefs[n] = (ident, starts[n][2]["address"], True)
+    start_wait = time.monotonic()
+    outcomes = wait_briefs(log, box, briefs, start_wait + SAY_WAIT, max(start_wait, launch_end) + SAY_WAIT)
+    for n, (ident, terminal, _) in briefs.items():
+        outcome = outcomes[n]
+        if isinstance(outcome, Exception):
+            failed[n] = f"brief {ident} is stored; its outcome could not be read ({outcome})"
             fixes[n] = factory_command("status")
             continue
-        lines, confirmed = _brief_lines(n, ident, outcome)
+        lines, confirmed = _brief_lines(n, ident, outcome, terminal)
         print("\n".join(lines))
-        if outcome["o"] in ("sending", "queued"):        # the keeper owns it: never a second brief
-            failed[n], fixes[n] = f"brief {ident} is not delivered yet", factory_command("status")
-        elif confirmed and outcome.get("term") != record["address"]:
-            confirmed = False
-            failed[n] = f"brief {ident} went to another terminal ({outcome.get('term')})"
-        if not confirmed and n not in failed:
-            failed[n] = f"brief {ident} was not confirmed"
+        if not confirmed:
+            failed[n] = None                          # already reported above, including the recovery command
     _warn_unsaved_launches(_settle_current_launches(cfg, state, hc, team, log))
     joined = [starts[n][0] for n in briefs if n not in failed and starts[n][0]["name"] not in newest
               and view.terminal(n) is None and view.finished(n) is None]
@@ -5628,6 +5764,11 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
     if failed:
         ended += ("could not be watched",)
         for n, why in failed.items():
+            if why is None:
+                continue
+            if why.startswith(OWNER_TRUST_PROMPT):     # the dialog report already gives its recovery command
+                print(f"@{n} is not ready: {why}", file=sys.stderr)
+                continue
             if n in fixes:
                 fix = fixes[n]
             elif n in starts and not why.startswith(ended):
@@ -5999,14 +6140,18 @@ def _brief_send_locked(cfg, state, hc, me, names):
     code, sent = 0, {}
     for name in names:
         record = view.terminal(name)
+        terminal = record["address"]
+        first = terminal not in briefed
         m = plan(cfg, name, state)
-        if record["address"] in briefed:
+        if not first:
             closing = "No reply needed."
         else:                                        # its first brief: only once it is ready and past its dialogs
-            pending = _pending_brief_line(box, name)
-            if pending:
-                print(f"{pending}; run {factory_command('status')}")
-                code = 1
+            if pending := _pending_brief(box, name):
+                if _busy_brief(box.outcome(pending, name)):
+                    sent[name] = (pending, terminal, True)
+                else:
+                    print(f"{_pending_brief_line(box, name)}; run {factory_command('status')}")
+                    code = 1
                 continue
             # done as well as idle: a replacement that already answered its unconfirmed brief rests in done
             # (Claude Code member case 8 at 97afeec), and a dialog on screen still stops it, as at launch
@@ -6018,15 +6163,14 @@ def _brief_send_locked(cfg, state, hc, me, names):
                 continue
             closing = cancel_closings(operator)[0] if name in held else ready_text
         try:
-            ident, offset, warning = log.add(operator, [name], message_for(cfg, m, roster, operator, closing),
-                                             kind="brief")
+            ident, _, warning = log.add(operator, [name], message_for(cfg, m, roster, operator, closing), kind="brief")
         except (LogDamage, NotStored, OSError) as error:
             print(f"@{name}: brief not stored: {error}")
             code = 1
             continue
         if warning:
             print(f"warning: brief {ident}: {warning}", file=sys.stderr)
-        sent[name] = (ident, offset)
+        sent[name] = (ident, terminal, first)
     wait = SAY_WAIT
     try:
         if ensure_keeper(cfg, state, hc, view) is None:
@@ -6038,14 +6182,14 @@ def _brief_send_locked(cfg, state, hc, me, names):
               file=sys.stderr)
         wait = 0                                     # read each outcome once, without waiting for nobody
     deadline = time.monotonic() + wait
-    for name, (ident, offset) in sent.items():
-        try:
-            outcome = wait_outcomes(log, ident, [name], offset, max(0.0, deadline - time.monotonic()))[name]
-        except (LogDamage, OSError) as error:
-            print(f"@{name}: brief {ident} is stored; its outcome could not be read: {error}")
+    outcomes = wait_briefs(log, box, sent, deadline, deadline)
+    for name, (ident, terminal, _) in sent.items():
+        outcome = outcomes[name]
+        if isinstance(outcome, Exception):
+            print(f"@{name}: brief {ident} is stored; its outcome could not be read: {outcome}")
             code = 1
             continue
-        lines, confirmed = _brief_lines(name, ident, outcome)
+        lines, confirmed = _brief_lines(name, ident, outcome, terminal)
         print("\n".join(lines))
         code = code or (0 if confirmed else 1)
     _warn_unsaved_launches(_settle_current_launches(cfg, state, hc, team, log))

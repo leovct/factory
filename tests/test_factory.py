@@ -1858,6 +1858,17 @@ class ManualClock:
     def time(self):
         return self.start + self.now
 
+    @staticmethod
+    def strftime(*args):
+        return time.strftime(*args)
+
+    def gmtime(self):
+        return time.gmtime(self.time())
+
+    @staticmethod
+    def localtime(seconds):
+        return time.localtime(seconds)
+
     def sleep(self, seconds):
         self.now += seconds
 
@@ -2931,15 +2942,138 @@ class TeamCommandTests(TeamCase):
                                                   "HOME": self.env.env["HOME"],
                                                   "FAKE_MODELS": self.env.env["FAKE_MODELS"]}))
         self.enterContext(patch.object(factory, "ensure_keeper", lambda *args, **kwargs: "keeper"))
-        real = factory.wait_outcomes
-
-        def wait(log, ident, recipients, offset, timeout=factory.SAY_WAIT):
-            self.deliver()
-            return real(log, ident, recipients, offset, 0)
-        self.enterContext(patch.object(factory, "wait_outcomes", wait))
+        self.drive_briefs()
         self.operator = self.fake.add({}, "working")
         for name in self.cfg.members:
             self.fake.on_run(name, status="idle")
+
+    def drive_briefs(self):
+        self.wait_briefs = actual = factory.wait_briefs
+
+        def wait(log, box, briefs, deadline, busy_deadline):
+            if briefs:
+                self.deliver()
+            now = time.monotonic()
+            return actual(log, box, briefs, now, now)
+        self.enterContext(patch.object(factory, "wait_briefs", wait))
+
+    def test_a_busy_first_brief_waits_for_the_original_id_through_a_guard_refusal(self):
+        clock = self.clock
+        first = None
+        states = []
+
+        def wait(log, box, briefs, deadline, busy_deadline):
+            nonlocal first
+            first, terminal, _ = briefs["lead-dev"]
+            states.append(self.hc.get(terminal)["status"]["state"])  # up accepted the first idle
+            self.fake.set_status(terminal, "working", app="codex")
+            states.append("working")
+            self.deliver()
+
+            def sleep(seconds):
+                ManualClock.sleep(clock, seconds)
+                if len(states) == 2:
+                    self.fake.set_status(terminal, "idle", app="codex")
+                    states.append("idle")
+                    self.keeper.tick()                              # claim the original brief
+                elif len(states) == 3:
+                    self.fake.set_status(terminal, "working", app="codex")
+                    states.append("working")
+                    self.run_jobs()                                 # guarded refusal, no input
+                    self.keeper.tick()
+                elif clock.now > factory.SAY_WAIT:
+                    self.fake.set_status(terminal, "idle", app="codex")
+                    self.deliver()
+
+            with patch.object(clock, "sleep", sleep):
+                return self.wait_briefs(log, box, briefs, deadline, busy_deadline)
+
+        with patch.object(factory, "time", clock), patch.object(factory, "wait_briefs", wait):
+            code, out, err = self.cmd(self.operator, "up", "lead-dev", "--timeout", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(states, ["idle", "working", "idle", "working"])
+        self.assertGreater(clock.now, factory.SAY_WAIT)
+        self.assertLess(clock.now, factory.SAY_WAIT + 2)
+        rows = [rec for rec in self.log.read()[0] if rec["id"] == first and rec["t"] == "out"]
+        self.assertEqual([(rec["o"], rec.get("why")) for rec in rows],
+                         [("queued", "busy"), ("sending", None), ("queued", "busy"),
+                          ("sending", None), ("delivered", None)])
+        term = self.member_terms()["lead-dev"]
+        self.assertEqual(rows[-1]["term"], term)
+        self.assertEqual(len(self.fake.sent(term)), 1)
+        self.assertEqual([msg["id"] for msg in self.log.read_box()[1].msgs.values() if msg["kind"] == "brief"], [first])
+
+    def test_busy_first_briefs_share_one_deadline_and_keep_the_latest_reason(self):
+        def wait(log, box, briefs, deadline, busy_deadline):
+            for _, terminal, _ in briefs.values():
+                self.fake.set_status(terminal, "working", app="codex")
+            self.deliver()
+            return self.wait_briefs(log, box, briefs, deadline, busy_deadline)
+
+        with patch.object(factory, "time", self.clock), patch.object(factory, "wait_briefs", wait):
+            code, out, err = self.cmd(self.operator, "up", "lead-dev", "reviewer", "--timeout", "2")
+        self.assertEqual(code, 3, out + err)
+        self.assertAlmostEqual(self.clock.now, 2 + factory.SAY_WAIT)
+        self.assertEqual((out + err).count(CMD("status")), 2)
+        self.assertNotIn("brief --send", out + err)
+        briefs = [msg for msg in self.log.read_box()[1].msgs.values() if msg["kind"] == "brief"]
+        self.assertEqual(len(briefs), 2)
+        for msg in briefs:
+            name, = msg["to"]
+            self.assertIn(f"@{name}: brief {msg['id']} is still queued (busy)", out)
+            self.assertEqual(self.outcome(msg["id"], name)["why"], "busy")
+        self.assertFalse(self.fake.calls("terminal.send"))
+
+    def test_first_brief_wait_stops_on_gone_for_one_member_and_delivery_for_the_other(self):
+        clock = self.clock
+
+        def wait(log, box, briefs, deadline, busy_deadline):
+            for _, terminal, _ in briefs.values():
+                self.fake.set_status(terminal, "working", app="codex")
+            self.deliver()
+            dead, ready = briefs["lead-dev"][1], briefs["reviewer"][1]
+
+            def sleep(seconds):
+                ManualClock.sleep(clock, seconds)
+                if clock.now <= 0.2:
+                    self.fake.finish(dead, exit_code=1)
+                else:
+                    self.fake.set_status(ready, "idle", app="codex")
+                self.deliver()
+
+            with patch.object(clock, "sleep", sleep):
+                return self.wait_briefs(log, box, briefs, deadline, busy_deadline)
+
+        with patch.object(factory, "time", clock), patch.object(factory, "wait_briefs", wait):
+            code, out, err = self.cmd(self.operator, "up", "lead-dev", "reviewer", "--timeout", "2")
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("@lead-dev: brief 1 is still queued (gone)", out)
+        self.assertIn("@reviewer: brief 2 delivered", out)
+        self.assertAlmostEqual(clock.now, 0.4)
+
+    def test_manual_first_brief_wait_reuses_an_existing_busy_id(self):
+        self.assertEqual(self.cmd(self.operator, "up", "reviewer")[0], 0)
+        terminal, _ = self.terminal("lead-dev", status="working")
+        self.fake.set_status(terminal, "working", app="codex")
+        ident = self.log.add("operator", ["lead-dev"], "original brief", kind="brief")[0]
+        self.deliver()
+        self.assertEqual(self.outcome(ident)["why"], "busy")
+        clock = self.clock
+
+        def sleep(seconds):
+            ManualClock.sleep(clock, seconds)
+            self.fake.set_status(terminal, "idle", app="codex")
+            self.deliver()
+
+        with (patch.object(factory, "time", clock), patch.object(clock, "sleep", sleep),
+              patch.object(factory, "wait_briefs", self.wait_briefs)):
+            code, out, err = self.cmd(self.operator, "brief", "--send", "lead-dev")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(f"@lead-dev: brief {ident} delivered", out)
+        briefs = [msg["id"] for msg in self.log.read_box()[1].msgs.values()
+                  if msg["kind"] == "brief" and "lead-dev" in msg["to"]]
+        self.assertEqual(briefs, [ident])
+        self.assertEqual(len(self.fake.sent(terminal)), 1)
 
     def deliver(self):
         for _ in range(2):
@@ -3263,14 +3397,12 @@ class TeamCommandTests(TeamCase):
         self.assertIn("starts in a new conversation: none was recorded for it", out)
 
     def test_a_brief_still_in_flight_points_to_status_not_a_second_send(self):
-        with patch.object(factory, "wait_outcomes",
-                          lambda log, ident, recipients, offset, timeout=0: {recipients[0]: {"o": "queued",
-                                                                                           "why": "waiting"}}):
+        with patch.object(factory, "wait_briefs", return_value={"lead-dev": {"o": "queued", "why": "waiting"}}):
             code, out, err = self.cmd(self.operator, "up", "lead-dev")
         self.assertEqual(code, 3)
         self.assertIn("is still queued (waiting); the keeper delivers it when it can. Run " + CMD("status") + ".", out)
-        self.assertIn("Then run: " + CMD("status"), err)
-        self.assertNotIn("brief --send", err)
+        self.assertEqual((out + err).count(CMD("status")), 1)
+        self.assertNotIn("brief --send", out + err)
 
     def test_up_with_everyone_running_still_starts_the_keeper(self):
         self.cmd(self.operator, "up", "lead-dev")
@@ -3286,7 +3418,7 @@ class TeamCommandTests(TeamCase):
         self.assertEqual(code, 3)
         self.assertIn("its brief may be stored: disk gone", err)
         self.assertNotIn("brief --send", err)
-        with patch.object(factory, "wait_outcomes", side_effect=OSError("cannot read")):
+        with patch.object(factory, "wait_briefs", return_value={"reviewer": OSError("cannot read")}):
             code, _, err = self.cmd(self.operator, "up", "reviewer")
         self.assertEqual(code, 3)
         self.assertIn("is stored; its outcome could not be read (cannot read). Then run: " + CMD("status"), err)
@@ -3341,9 +3473,7 @@ class TeamCommandTests(TeamCase):
         old = self.terminal("lead-dev")[0]
         factory.record_session(self.cfg, self.state_dir, "lead-dev", old, {"CODEX_THREAD_ID": "old-conversation"})
         self.fake.finish(old)
-        def in_flight(log, ident, recipients, offset, timeout=0):
-            return {recipients[0]: {"o": "queued", "why": "waiting"}}
-        with patch.object(factory, "wait_outcomes", in_flight):
+        with patch.object(factory, "wait_briefs", return_value={"lead-dev": {"o": "queued", "why": "waiting"}}):
             code, out, _ = self.cmd(self.operator, "up", "lead-dev", "--fresh")
         self.assertEqual(code, 3)                                      # its brief is still in flight
         self.assertIn("ready or pickup report before assigning them work", out)
@@ -3394,13 +3524,12 @@ class TeamCommandTests(TeamCase):
     def test_brief_send_does_not_wait_for_a_missing_keeper(self):
         self.cmd(self.operator, "up", "lead-dev")
         with patch.object(factory, "ensure_keeper", side_effect=factory.Problem("no keeper", "fix")), \
-                patch.object(factory, "wait_outcomes", wraps=lambda log, i, r, o, timeout: {r[0]: {"o": "queued",
-                                                                                                  "why": "waiting"}}
-                             ) as waited:
+                patch.object(factory, "wait_briefs", wraps=self.wait_briefs) as waited:
             code, _, err = self.cmd(self.operator, "brief", "--send", "lead-dev")
         self.assertEqual(code, 1)
         self.assertIn("the keeper is not running (no keeper)", err)
-        self.assertEqual(waited.call_args.args[4], 0.0)
+        self.assertEqual(waited.call_args.args[3], waited.call_args.args[4])
+        self.assertLessEqual(waited.call_args.args[3], time.monotonic())
 
     def test_a_trust_dialog_without_keys_is_left_to_the_owner(self):
         self.assertEqual(factory.TABLE["agy"]["dialogs"], [["Do you trust the contents of this project?", []]])
@@ -3408,10 +3537,57 @@ class TeamCommandTests(TeamCase):
         self.fake.on_run("pm", status="idle", screen="Do you trust the contents of this project?")
         code, out, err = self.cmd(self.operator, "up")
         self.assertEqual(code, 3)
-        self.assertIn("waits on its trust dialog: accept it in its pane, then run: " + CMD("brief", "--send", "pm"),
-                      err)
+        term = self.member_terms()["pm"]
+        self.assertIn(f"ask the owner to answer the trust prompt in {term}. Do not press keys there. "
+                      "After the owner answers, run " + CMD("brief", "--send", "pm"), err)
         self.assertFalse(self.fake.calls("terminal.keys"))
         self.assertFalse([m for m in self.log.read_box()[1].msgs.values() if m["kind"] == "brief"])
+
+    def test_a_codex_trust_prompt_waits_for_the_owner_even_during_brief_retry(self):
+        self.assertEqual(factory.TABLE["codex"]["dialogs"], [["Trust and continue", []]])
+        self.fake.on_run("lead-dev", status=None, screen="Folder access\n1. Trust and continue")
+        with patch.dict(os.environ, CODEX_HOME=str(self.env.home / ".codex")):
+            code, _, err = self.cmd(self.operator, "up", "lead-dev")
+        self.assertEqual(code, 3, err)
+        term = self.member_terms()["lead-dev"]
+        brief = CMD("brief", "--send", "lead-dev")
+        handoff = (f"ask the owner to answer the trust prompt in {term}. Do not press keys there. "
+                   f"After the owner answers, run {brief}")
+        self.assertIn(handoff, err)
+        self.assertEqual(err.count(brief), 1)
+        code, out, _ = self.cmd(self.operator, "brief", "--send", "lead-dev")
+        self.assertEqual(code, 1, out)
+        self.assertIn(handoff, out)
+        self.assertFalse(self.fake.calls("terminal.keys"))
+        self.assertFalse(self.log.read_box()[1].msgs)
+
+    def test_codex_launch_trust_survives_down_up_and_fresh_transitions(self):
+        subprocess.run([GIT, "-C", str(self.root), "init", "-q"], capture_output=True, check=True)
+        with patch.dict(os.environ, CODEX_HOME=str(self.env.home / ".codex")), \
+                patch.object(factory, "CODEX_SYSTEM_DIR", self.env.root / "system"):
+            for permission in ("guarded", "full"):
+                self.env.write_brief(formation({
+                    "lead-dev": {"harness": "codex", "model": self.cfg.members["lead-dev"]["model"],
+                                 "permissions": permission}}))
+                for options, resume in (([], False), ([], True), (["--fresh"], False)):
+                    with self.subTest(permission=permission, options=options, resume=resume):
+                        code, out, err = self.cmd(self.operator, "up", "lead-dev", *options)
+                        self.assertEqual(code, 0, out + err)
+                        request = self.fake.calls("terminal.run")[-1]["params"]
+                        argv = request["argv"]
+                        self.assertEqual(argv[1:3] == ["resume", "thread-a"], resume)
+                        self.assertIn("--approve-for-me" if permission == "guarded"
+                                      else "--dangerously-bypass-approvals-and-sandbox", argv)
+                        self.assertEqual(request["env"]["CODEX_HOME"], str(self.env.home / ".codex"))
+                        value, = [arg for arg in argv if arg.startswith("projects=")]
+                        self.assertEqual(tomllib.loads(value), {
+                            "projects": {str(self.root): {"trust_level": "trusted"}}})
+                        term = self.member_terms()["lead-dev"]
+                        factory.record_session(self.cfg, self.state_dir, "lead-dev", term,
+                                               {"CODEX_THREAD_ID": "thread-a"})
+                        code, out, err = self.cmd(self.operator, "down", "lead-dev")
+                        self.assertEqual(code, 0, out + err)
+                (self.state_dir / factory.SESSIONS).unlink()
 
     def test_a_resume_that_exits_is_retried_fresh_once(self):
         old = self.terminal("lead-dev")[0]
@@ -3449,7 +3625,7 @@ class TeamCommandTests(TeamCase):
     def test_late_briefed_member_that_exited_keeps_its_conversation(self):
         folder = factory.session_folder(self.state_dir, {"name": "pm", "harness": "pi"})
         with patch.dict(factory.TABLE["pi"], session="dir"):
-            with patch.object(factory, "wait_outcomes", return_value={"pm": {"o": "queued", "why": "waiting"}}):
+            with patch.object(factory, "wait_briefs", return_value={"pm": {"o": "queued", "why": "waiting"}}):
                 self.assertEqual(self.cmd(self.operator, "up", "pm")[0], 3)
             old = self.member_terms()["pm"]
             self.assertEqual(factory.saved_sessions(self.state_dir)[0]["pm"]["how"], "new")
@@ -3745,8 +3921,9 @@ class TeamCommandTests(TeamCase):
                          {"x": None})
         hc.read = lambda a: "Do you trust the contents of this project?"
         dialog = [["Do you trust the contents of this project?", []]]
-        self.assertIn("trust dialog", factory.await_ready(hc, {"x": (record, dialog)}, timeout=1, clock=clock,
-                                                          ready=("idle", "done"))["x"])
+        self.assertIn(f"ask the owner to answer the trust prompt in {term}",
+                      factory.await_ready(hc, {"x": (record, dialog)}, timeout=1, clock=clock,
+                                          ready=("idle", "done"))["x"])
 
     def test_brief_send_closes_by_whether_the_terminal_was_briefed(self):
         self.cmd(self.operator, "up", "lead-dev")
@@ -5763,6 +5940,7 @@ class CancelTests(TeamCase):
     """cancel, down --cancel, up and brief --send for a held member, and release (#244, plan B §§5.3-5.5)."""
 
     deliver = TeamCommandTests.deliver
+    drive_briefs = TeamCommandTests.drive_briefs
     cmd = TeamCommandTests.cmd
     member_terms = TeamCommandTests.member_terms
 
@@ -5779,6 +5957,7 @@ class CancelTests(TeamCase):
             self.deliver()
             return real(log, ident, recipients, offset, 0)
         self.enterContext(patch.object(factory, "wait_outcomes", wait))
+        self.drive_briefs()
         self.operator = self.fake.add({}, "working")
         for name in self.cfg.members:
             self.fake.on_run(name, status="idle")
@@ -8420,6 +8599,114 @@ class InboxReaderTests(unittest.TestCase):
         self.assertEqual(after, before)
 
 
+class CodexTrustTests(unittest.TestCase):
+    def setUp(self):
+        env = self.enterContext(Env(git=True))
+        self.repo, self.home, self.system = env.repo, env.root / "codex home", env.root / "system"
+        self.home.mkdir()
+        self.system.mkdir()
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(self.home)))
+        self.enterContext(patch.object(factory, "CODEX_SYSTEM_DIR", self.system))
+        self.configs = [self.home / "config.toml", self.system / "config.toml"]
+        self.worktree = env.root / 'linked. tree "\\雪🌲'
+        subprocess.run([GIT, "-C", str(self.repo), "worktree", "add", "-qb", "member", str(self.worktree)],
+                       check=True, capture_output=True)
+        self.member = dict(name="lead-dev", role="lead-dev", harness="codex", model="gpt-6.2-astra", thinking="high",
+                           dir=str(self.worktree), state_dir=env.root, permissions="full", args=[])
+
+    def launch(self, args=()):
+        return factory.launch_argv(dict(self.member, args=list(args)), self.home / "prompt.md")
+
+    def check_generated(self):
+        argv, env = self.launch()
+        self.assertEqual(env, {"CODEX_HOME": str(self.home)})
+        self.assertEqual(argv[argv.index("-C") + 1], str(self.worktree))
+        at, = [i for i, value in enumerate(argv) if value.startswith("projects=")]
+        self.assertEqual(argv[at - 1], "-c")
+        self.assertEqual(tomllib.loads(argv[at]), {"projects": {str(self.worktree): {"trust_level": "trusted"}}})
+
+    def check_suppressed(self, args=()):
+        argv, _ = self.launch(args)
+        self.assertFalse(any(value.startswith("projects=") for value in argv[:len(argv) - len(args)]))
+        if args:
+            self.assertEqual(argv[-len(args):], list(args))
+
+    def test_absent_configs_allow_one_correctly_quoted_cwd_key(self):
+        self.check_generated()
+        self.assertTrue(all(not path.exists() for path in self.configs))
+
+    def test_unrelated_distrust_and_profile_declarations_do_not_block_generation(self):
+        for path in self.configs:
+            original = '[projects."/unrelated"]\ntrust_level="untrusted"\n[profiles.example]\nmodel="unused"\n'
+            path.write_text(original)
+            self.check_generated()
+            self.assertEqual(path.read_text(), original)
+
+    def test_local_distrust_wins_for_the_cwd_linked_root_and_ancestor(self):
+        cwd = self.worktree / "sub"
+        cwd.mkdir(exist_ok=True)
+        self.member["dir"] = str(cwd)
+        for path in self.configs:
+            for folder in (cwd, self.worktree, self.repo, self.repo.parent):
+                with self.subTest(config=path, folder=folder):
+                    original = f'[projects.{json.dumps(str(folder), ensure_ascii=False)}]\ntrust_level="untrusted"\n'
+                    path.write_text(original)
+                    self.check_suppressed()
+                    self.assertEqual(path.read_text(), original)
+            path.unlink()
+
+    def test_each_local_config_must_be_readable_and_unambiguous_when_present(self):
+        for path in self.configs:
+            with self.subTest(config=path, failure="dangling link"):
+                path.symlink_to(path.parent / "missing")
+                self.check_suppressed()
+                path.unlink()
+            for content in ("projects = {", "projects = 1",
+                            f'[projects]\n{json.dumps(str(self.worktree), ensure_ascii=False)} = true',
+                            'profile = "selected"'):
+                with self.subTest(config=path, content=content):
+                    path.write_text(content)
+                    self.check_suppressed()
+            path.write_text("")
+            real_open = pathlib.Path.open
+            for number in (errno.EACCES, errno.EIO):
+                with self.subTest(config=path, errno=number):
+                    def open_config(candidate, *args, **kwargs):
+                        if candidate == path:
+                            raise OSError(number, os.strerror(number))
+                        return real_open(candidate, *args, **kwargs)
+                    with patch.object(pathlib.Path, "open", open_config):
+                        self.check_suppressed()
+            path.unlink()
+
+    def test_managed_file_presence_or_uncertainty_suppresses_without_reading_it(self):
+        managed = self.system / "managed_config.toml"
+        managed.symlink_to(self.system / "missing")
+        with patch.object(pathlib.Path, "open", side_effect=AssertionError("no config should be opened")):
+            self.check_suppressed()
+        managed.unlink()
+        stat = pathlib.Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == managed:
+                raise PermissionError(errno.EACCES, "denied")
+            return stat(path, *args, **kwargs)
+
+        with patch.object(pathlib.Path, "lstat", lstat):
+            self.check_suppressed()
+
+    def test_owner_projects_profile_and_directory_arguments_take_precedence(self):
+        for args in (["-c", "projects={}"], ["--config", 'projects."/path".trust_level="untrusted"'],
+                     ["--config=projects={}"], ["-cprojects={}"], ["-c", "'projects'={}"],
+                     ["--profile", "mine"], ["-pmine"], ["-c", 'profile="mine"'],
+                     ["--cd=/chosen"], ["-C", "/chosen"], ["--worktree"], ["--remote", "chosen"]):
+            with self.subTest(args=args):
+                self.check_suppressed(args)
+        argv, _ = self.launch(["-c", "features.shell_tool=true"])
+        self.assertTrue(any(value.startswith("projects=") for value in argv))
+        self.assertEqual(argv[-2:], ["-c", "features.shell_tool=true"])
+
+
 class SessionTests(unittest.TestCase):
     """sessions.jsonl and session_plan (launch_layout.md §3)."""
 
@@ -8812,7 +9099,8 @@ class ReadyTests(unittest.TestCase):
 
     def test_a_dialog_without_keys_is_left_to_the_owner(self):
         out, hc = self.ready({"a": [("live", "blocked", self.TRUST)]}, [[self.TRUST, []]])
-        self.assertEqual(out, {"a": "waits on its trust dialog: accept it in its pane, then run: "
+        self.assertEqual(out, {"a": "ask the owner to answer the trust prompt in a. Do not press keys there. "
+                                    "After the owner answers, run "
                                     + CMD("brief", "--send", "a")})
         self.assertEqual(hc.keys_sent, [])
 
@@ -9357,6 +9645,19 @@ class QualifyJudgeTests(unittest.TestCase):
         self.assertEqual(live.judge_dialog(owner, None, True, suppressed=True)[0], "pass")   # agy's argument, verified
         self.assertEqual(live.judge_dialog(owner, None, True)[0], "not_run")      # no prompt alone proves nothing
         self.assertEqual(live.judge_dialog(owner, None, False, suppressed=True)[0], "not_run")
+
+    def test_codex_dialog_avoidance_requires_exact_launch_trust(self):
+        cwd = "/scratch/linked work"
+        value = f'projects={{"{cwd}"={{trust_level="trusted"}}}}'
+        argv = ["codex", "-C", cwd, "-c", value]
+        self.assertTrue(live.codex_launch_trust({"cwd": cwd, "argv": argv}, "/scratch"))
+        for wrong in (argv[:-2], [*argv, "-c", value], [*argv[:-1], value.replace(cwd, "/other")],
+                      ["codex", "-C", "/other", "-c", value]):
+            self.assertFalse(live.codex_launch_trust({"cwd": cwd, "argv": wrong}, "/scratch"))
+        self.assertFalse(live.codex_launch_trust({"cwd": cwd, "argv": argv}, "/elsewhere"))
+        self.assertEqual(live.Harness.attach(None, "codex", "t3").dialogs, [["Trust and continue", []]])
+        self.assertEqual(live.Harness.attach(None, "codex", "t1", operator=True).dialogs,
+                         [["Trust and continue", ["enter"]]])
 
     def test_blocked(self):
         note = {"about": "lead-dev", "term": "t3", "outcome": "delivered"}

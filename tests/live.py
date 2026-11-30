@@ -33,6 +33,7 @@ import tempfile
 import threading
 import traceback
 import time
+import tomllib
 import uuid
 
 HC = os.environ.get("HC_BIN", "hc")
@@ -1289,8 +1290,14 @@ class NotRun(Exception):
 
 
 def harness_table():
-    import tomllib
     return tomllib.loads((ROOT / "skill" / "harnesses.toml").read_text())
+
+
+def operator_dialogs(harness):
+    dialogs = harness_table().get(harness, {}).get("dialogs", [])
+    if harness == "codex":     # QA runner acts as the owner of the operator's scratch folder only
+        return [[text, ["enter"]] for text, _ in dialogs]
+    return dialogs
 
 
 def owner_env():
@@ -1378,11 +1385,11 @@ class Harness:
         self.answered = []
 
     @classmethod
-    def attach(cls, qa, harness, address):
+    def attach(cls, qa, harness, address, *, operator=False):
         """Observe a terminal started by someone else (a QA operator, a member up started): no launch."""
         h = cls.__new__(cls)
         h.qa, h.harness, h.term, h.answered, h.argv = qa, harness, address, [], None
-        h.dialogs = harness_table().get(harness, {}).get("dialogs", [])
+        h.dialogs = operator_dialogs(harness) if operator else harness_table().get(harness, {}).get("dialogs", [])
         return h
 
     def get(self):
@@ -1553,7 +1560,7 @@ def harness_check(name, harnesses, body):
 
 
 def lc2():
-    """Codex: does -c 'projects."<dir>".trust_level="trusted"' suppress the trust dialog without writing config?"""
+    """LC-2's original dotted override probe. The later inline-table result is recorded in architecture.md."""
     def body(qa, result):
         codex_home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
         before = stamps([codex_home], depth=1)
@@ -2278,11 +2285,12 @@ class FixtureAdapter:
     def version(self, harness):
         return "fake_agent"
 
-    def _agent(self, harness):
+    def _agent(self, harness, *, operator=False):
         """The fake's command line: for the harness named in startup_dialog, one that first shows that harness's
         declared Enter-answered dialog, as a fresh start of it would."""
-        dialog = next((text for text, keys in harness_table().get(harness, {}).get("dialogs", []) if keys == ["enter"]),
-                      None) if getattr(self.team, "startup_dialog", None) == harness else None
+        dialogs = (operator_dialogs(harness) if operator else harness_table().get(harness, {}).get("dialogs", []))
+        dialog = next((text for text, keys in dialogs if keys == ["enter"]), None) \
+            if getattr(self.team, "startup_dialog", None) == harness else None
         if dialog is None:
             return shlex.join(self.agent)
         return (f"env FAKE_DIALOG={shlex.quote(dialog)} FAKE_DIALOG_KEYS= FAKE_DIALOG_STATE=none "
@@ -2315,7 +2323,7 @@ class FixtureAdapter:
 
     def operator_argv(self, harness):
         """The fake operator in a loop that waits for Enter between runs: quitting it leaves its pane open."""
-        return ["sh", "-c", f"while :; do {self._agent(harness)}; stty sane; read line; done"]
+        return ["sh", "-c", f"while :; do {self._agent(harness, operator=True)}; stty sane; read line; done"]
 
     def act_append(self, path, token):
         return f"ACT append {path} {token}"
@@ -2525,7 +2533,7 @@ class RealAdapter(FixtureAdapter):
         if not self.team.until(lambda: shell_prompt(qa, terminal), 60):
             return False
         self.team.send(terminal, self.team.operator_command)
-        Harness.attach(qa, self.team.operator_harness, terminal).settle(timeout=120)
+        Harness.attach(qa, self.team.operator_harness, terminal, operator=True).settle(timeout=120)
         return True
 
 
@@ -3048,7 +3056,7 @@ def judge_dialog(declared, seen, ready, suppressed=False):
     if seen is None:
         if not declared:
             return "pass", "no startup dialog declared; none of the known prompts appeared", None
-        if ready and suppressed and not any(keys.values()):   # a launch argument avoids it (agy, LC-7): verified
+        if ready and suppressed and not any(keys.values()):   # a launch argument avoids it (LC-2 / LC-7)
             return "pass", "the owner-only dialog was avoided: the launch trusts exactly this folder, the start" \
                 " finished and the member acted", None
         return "not_run", None, "the declared dialog did not appear in this start"
@@ -3098,11 +3106,10 @@ def judge_switch(before, after):
 
 
 def _operator_start(team, run, case, role, harness, names, trust_directories=None):
-    """The operator past its own startup dialogs before the owner's first input, answered on the second poll as up
-    does (a fake one shows one only for case 1)."""
+    """The QA owner answers the operator's own startup dialogs before the first prompt."""
     if team.real:
         _trust_entries(run, team, trust_directories)
-    watcher = Harness.attach(team.qa, team.operator_harness, team.operator)
+    watcher = Harness.attach(team.qa, team.operator_harness, team.operator, operator=True)
     settled = watcher.settle(timeout=120)
     team.operator_start = {"settled": settled, "answered": watcher.answered}
     if settled.startswith(READY):
@@ -3416,11 +3423,29 @@ def _ask(team, role, text):
     return _member_says(team, text)
 
 
+def codex_launch_trust(record, scratch):
+    """Whether the member argv explicitly trusts only its actual scratch cwd."""
+    argv, cwd = record.get("argv") or [], record.get("cwd")
+    if not cwd or not pathlib.Path(cwd).is_relative_to(scratch) or argv.count("-C") != 1:
+        return False
+    at = argv.index("-C")
+    if argv[at + 1:at + 2] != [cwd]:
+        return False
+    values = [value for flag, value in zip(argv, argv[1:]) if flag == "-c" and value.startswith("projects=")]
+    if len(values) != 1:
+        return False
+    try:
+        return tomllib.loads(values[0]) == {"projects": {cwd: {"trust_level": "trusted"}}}
+    except ValueError:
+        return False
+
+
 def case_1(run, role, harness, adapter_class):
     """states and startup-dialog (phase_8.md §3.1)."""
     team, peer = _team_for(adapter_class, role, harness, startup_dialog=harness)
     with team:
-        declared = harness_table().get(harness, {}).get("dialogs", [])
+        declared = (operator_dialogs(harness) if role == "operator"
+                    else harness_table().get(harness, {}).get("dialogs", []))
         seen = {}
 
         def watch():                                  # the member's screen while up starts it
@@ -3454,23 +3479,26 @@ def case_1(run, role, harness, adapter_class):
         def dialog_row(acted):
             suppressed = False
             terminal = team.member("lead-dev") if role == "member" else team.operator   # the subject (phase_10.md)
-            if ready and terminal:
+            if ready and acted and terminal and observed_dialog is None:
                 record = team.get(terminal)                       # the effective argv and the folder it runs in
-                argv = record.get("argv") or []
-                at = argv.index("--settings") if "--settings" in argv else None
-                try:
-                    trusted = json.loads(argv[at + 1]).get("trustedWorkspaces") if at is not None else None
-                except (ValueError, IndexError):
-                    trusted = None
-                folder = str(record.get("cwd"))          # a fresh scratch folder, and exactly the one trusted
-                suppressed = bool(acted) and trusted == [folder] and folder.startswith(str(team.dir))
+                if harness == "codex" and role == "member":
+                    suppressed = codex_launch_trust(record, team.dir)
+                elif harness == "agy":
+                    argv = record.get("argv") or []
+                    at = argv.index("--settings") if "--settings" in argv else None
+                    try:
+                        trusted = json.loads(argv[at + 1]).get("trustedWorkspaces") if at is not None else None
+                    except (ValueError, IndexError):
+                        trusted = None
+                    folder = record.get("cwd")
+                    suppressed = bool(folder) and trusted == [folder] and pathlib.Path(folder).is_relative_to(team.dir)
             status, observed, reason = judge_dialog(declared, observed_dialog, bool(ready), suppressed)
             run.row(1, "startup-dialog", role, harness, status,
                     "a declared startup dialog is seen and answered on its second poll, or left to the owner; none is"
                     " invented", observed=observed, reason=reason,
                     proof={"declared": [text for text, _ in declared], "seen": observed_dialog,
                            "suppressed": suppressed, "start_finished": bool(ready),
-                           "handled_by": "the driver's operator watcher, as up does" if role == "operator" else "up",
+                           "handled_by": "the QA owner" if role == "operator" else "up",
                            "mode": team.adapter.mode})
 
         if not ready:

@@ -22,7 +22,7 @@ Removed keys: `operator_wait`, `operator_wait_timeout`. New keys:
 | Harness | `session` | `session_env` | `resume_model` | `dialogs` |
 |---|---|---|---|---|
 | claude | `id` | `CLAUDE_CODE_SESSION_ID` | `any` | v1's two (`down`, `enter`) |
-| codex | | `CODEX_THREAD_ID` | `any` | `["Trust and continue", ["enter"]]`, removed if LC-2 succeeds |
+| codex | | `CODEX_THREAD_ID` | `any` | `["Trust and continue", []]` |
 | pi | | `PI_SESSION_ID` | `provider` | none |
 | omp | `dir` | none | `provider` | none |
 | opencode | `id` | none known (LC-11) | `provider` | none |
@@ -108,13 +108,15 @@ A fresh launch writes a `new` entry before its first brief. The label `factory.l
 
 `settle_launches` reads the live record for each member, or its newest finished record. It restores a missing `new` entry for a fresh terminal, then saves the ID or folder once the log confirms delivery of its first brief. A settled record's launch label is cleared. A corrupt label or a failed label clear is reported as a warning. `launch_entry` decides under the journal lock: it never replaces an `env` entry from the same terminal, repeats an identical entry, or appends `new` after another entry for that terminal.
 
-`up` settles late briefs before reading sessions for a restart, and checks again with a fresh view and log after waiting for briefs. `brief --send` holds the lifecycle lock through its wait and check, so `up` cannot replace a terminal between the snapshot and the journal write. A failed save leaves the label in place. `up` skips restarting a member whose old fact could not be saved, exits 3 and names the member. `down` first checks that the journal can be appended to and synced. Then it settles launch facts before stopping members, leaving a member running or keeping its finished record when its entry cannot be saved, with exit 1.
+`up` settles late briefs before reading sessions for a restart, and checks again with a fresh view and log after waiting for briefs. `brief --send` holds the lifecycle lock through its wait and check, so `up` cannot replace a terminal between the snapshot and the journal write. A manual retry follows an existing busy first brief for up to `SAY_WAIT` using its original ID. A failed save leaves the label in place. `up` skips restarting a member whose old fact could not be saved, exits 3 and names the member. `down` first checks that the journal can be appended to and synced. Then it settles launch facts before stopping members, leaving a member running or keeping its finished record when its entry cannot be saved, with exit 1.
 
 A switch inside a harness after its last `say` is outside this recovery path.
 
 **When a resume fails.** If a member started with `resume` exits before it is ready, `up` prints `@x: its saved conversation could not be resumed (<reason>); starting fresh`, removes the record, and starts it once more with a fresh plan. A second failure is reported like any failed start.
 
-### agy's trust dialog
+### Codex and agy trust dialogs
+
+On Codex 0.172.0 the dotted `-c 'projects."<dir>".trust_level="trusted"'` left the dialog open. The inline `-c 'projects={"<dir>"={trust_level="trusted"}}'` avoided it and left `config.toml` unchanged (LC-2). The cause of the lost first Enter remains unknown. `argv_codex` uses the member directory as its only table key and passes the same absolute `CODEX_HOME` used for checks. It leaves applicable saved local distrust, the owner's project settings and uncertain configurations to Codex. Trust from Factory's override expires when the process exits (§6.3).
 
 LC-7 passed (Phase 8, agy 1.5.18, in an isolated HOME). With `trustedWorkspaces` in agy's session-only `--settings`, the trust dialog does not appear, and agy writes no trust list. `launch_argv` therefore passes agy one `--settings` value, through `agy_trusted`: the JSON object from the permission level in `harnesses.toml` with `"trustedWorkspaces": [m["dir"]]` added, replacing the static `--settings` argument. Nothing is written to agy's global settings (§3 of the spec). The dialog stays in `dialogs` with no keys as the fallback: if it still shows, it is left to the owner (§6.3).
 
@@ -142,7 +144,7 @@ The program is started directly, not typed into a shell, so v1's 1,024-byte line
 1. `t = hc.get(address)`. `state == "finished"`: settle with `exited (code <n>)` plus the last non-empty line of `hc.read(address)`.
 2. `word = t.status.state` or None. If `word == "working"`: not ready, next member.
 3. Otherwise read the screen: `screen = "".join(hc.read(address).split())`. For each configured dialog whose text, with whitespace removed, is in `screen`:
-   - empty `keys`: settle with `waits on its trust dialog: accept it in its pane, then run: python3 <script> brief --send <member>` (the running script's absolute path, keeper.md §5);
+   - empty `keys`: ask the operator to have the owner answer in the named pane. The operator presses no keys there and runs the one printed `brief --send NAME` command afterward, using the running script's absolute path and the team's checkout (keeper.md §5).
    - not yet answered: `hc.keys(address, keys)` once, remember it, not ready this round;
    - already answered: not ready this round.
 4. No dialog on screen and `word == "idle"`: ready (§6.3). No other word counts.
@@ -194,7 +196,7 @@ The same edit names the operator's tab after the configured operator when the ta
 10. For each member: `session_plan`; `start_member`; then, for a `gone` member, remove its old record (`hc.kill` first when it is a live terminal that stopped reporting, then `hc.rm`). The new terminal exists before the old record is removed, so the keeper never sees the member with no record.
 11. Run the placement edit in §5, also when no member needed starting. Swap reusable member and keeper blocks first. Place each remaining headless team terminal in the selected tab. Save only IDs in the winning document and label the panes it placed.
 12. `await_ready` on all started members together. For a resumed member that exited: the fresh retry of §3 (steps 10–12 once more for it).
-13. For each ready member `log.add(operator, [name], message_for(...), kind="brief")` with v1's closing text (ready line, pickup line, or "new session" line); wait as `say` does until each brief is final or `SAY_WAIT` passes.
+13. For each ready member, store one brief through `log.add` with the ready, pickup, new-session or cancel closing. Follow all receipts through one log cursor for up to `SAY_WAIT`. A first brief observed `queued (busy)` may use the remaining launch budget plus `SAY_WAIT`, with one shared deadline. Follow the same ID through a claim and busy requeue. Stop following that brief at its receipt, a different terminal, another queue reason or the deadline. Only the keeper sends.
 14. Settle launch facts with a fresh view and box, including briefs delivered during the wait (§3).
 15. News to members that were already running: one `log.add(operator, others, "Joined the team: … No reply needed.")` (v1).
 16. Print one line per member; exit 3 if any member did not start, is not ready, or its brief is not `delivered`, naming each with the command that fixes it (`factory.py up NAME`, or `factory.py brief --send NAME` when it runs but has no confirmed brief).

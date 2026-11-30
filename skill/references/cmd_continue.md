@@ -14,6 +14,7 @@ factory.py inbox
 After an `hc` restart, `status` can report interrupted members as `gone`. Run `factory.py up NAME` for the members you want back. Members intentionally stopped with `down` stay stopped until selected by `up`.
 
 - Exit 2 reports a refusal or failed preflight. Exit 3 names the members it could not start, ready or brief. Follow the printed recovery command.
+- If a trust prompt remains, ask the owner to answer it in the member's pane. Do not press keys there. Then run the printed `brief --send NAME` command.
 - A pending first brief delivers when it can. For a live member with no confirmed or pending first brief, run `factory.py brief --send NAME`.
 - Messages survive `down` and a core restart. `factory.py inbox [N]` rereads yours. `factory.py status` shows pending recipients.
 - A cold `up` lists message files that were never delivered to everyone. Check their outcomes before resending or discarding them.

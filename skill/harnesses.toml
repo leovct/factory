@@ -52,7 +52,7 @@ prompt = "pointer"
 session_env = "CODEX_THREAD_ID"
 deliver = "idle"   # keeper.md §9, both roles: a working Codex ignored a report typed into its turn (#173)
 session_follow = false   # LC-12 not shown yet
-dialogs = [["Trust and continue", ["enter"]]]   # asked once per new folder, a worktree included
+dialogs = [["Trust and continue", []]]   # owner only if per-launch trust does not avoid it
 
 # guarded: workspace-write sandbox with automatic review. Network access lets the member reach the hc socket.
 [codex.permissions]
