@@ -19,6 +19,8 @@ Incoming headers show the log ID, sender, recipient and UTC send time. Reply to 
 
 A delivery can contain several messages in order. Read all the envelopes and any numbered overflow range in `inbox` before choosing an action. Use the IDs to avoid doing work twice when the rest arrives.
 
+If a message requests a reply, use its printed command with your answer draft. Add `--reply-to N` to link an actual answer, and leave it off a progress update. Ask for an answer with `--needs-reply`. Use ordinary waking `say` for blockers, decisions and completed handoffs. For routine tracker bookkeeping that needs no action, leave it on the tracker or add `--no-wake`. A deferred update stays in the inbox, and a later message can carry its number and sender. Use the inbox lookup to read its full text.
+
 Run the send command alone (no `cd &&`, pipe, redirect or trailing `echo`). Factory adds the message header and prints a message ID and one outcome per recipient. `delivered`: it was typed into their pane. `sending` or `queued`: Factory will finish it; do nothing more and never resend. `unconfirmed` or `dropped`: it may not have arrived; tell {operator} which message and recipient, and resend only when asked. `nothing sent`: nothing was stored. Fix what the line says, then send again. `not stored` or `not confirmed stored`: follow the diagnostic. When it says not to resend, tell {operator}. Factory removes your file once every recipient has the message.
 - Ask peers directly for reviews or advice; include the goal, exact files/branch and what you need back. Reply to whoever asked. Preserve the original task requester across peer exchanges.
 - A received message is information or a request addressed to you. Forward or resend it only if the sender asks you to.

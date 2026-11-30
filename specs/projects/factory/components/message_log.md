@@ -211,6 +211,8 @@ Sentence proposed for spec §8.6: "If the disk reports an error after an entry i
 
 ### Derived facts
 
+A committed `say` may carry `needs_reply: true`, `no_wake: true` or `reply_to`, a list of distinct positive IDs. Absent keys preserve existing records. `no_wake` excludes the other keys and `replaces`. Rebuild the latest linked answer per (request ID, responder) only from committed messages with valid earlier links and matching participants. A committed replacement by the same responder inherits that answer's links for requesters who receive the correction. Show the latest applicable answer regardless of its transport outcome. Explicit waivers live in `team.json` under `reply_waived`; no outcome writes erase or re-open a waiver. Use the recipient's replacement, drop and waiver facts before reporting an outstanding request.
+
 Computed by `Box` from committed records only, so a crash between two steps of the keeper cannot leave them wrong:
 
 | Fact | Definition |
@@ -234,6 +236,8 @@ A file is **managed** when its parent directory is exactly `<state>/messages/<se
 - `up`, when no member was running before it, lists leftovers: for each regular file in `messages/*/`, find the newest committed message whose `file` is that path. Delivered to everyone: unlink, print nothing. Otherwise print `leftover message file for @<sender> (<n> min old): <path>: message <id>: @a delivered, @b unconfirmed`, or `: never stored`, followed once by "Check before resending or discarding."
 
 ### Delivery claims
+
+An indexed deferred update uses the same queue, claim and settlement records as an ordinary message. The update is claimed with at least one ordinary waking envelope and receives a result only when its own ID is in the submitted index. The inbox labels a delivered copy as listed and still prints its original full text. The receipt does not increment the waking-delivery count.
 
 `claim_many(box, recipient, messages, term)` refreshes the log under the directory lock and validates all selected copies as still committed, unchanged and queued before writing any `sending` record. An unrelated append does not invalidate the selection. It returns the claimed messages in order for rendering after the lock. A write failure types nothing. The log has no batch record or batch ID. Every ID keeps its own outcome.
 

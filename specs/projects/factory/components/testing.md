@@ -136,6 +136,8 @@ A harness is supported when all ten rows pass in both roles (§10). A case 4 res
 
 ### The rodeo driver
 
+Cases 15 and 16 exercise linked replies and deferred updates on the six member harnesses. Case 16 also runs on Claude Code and Codex as operator. Assert committed links, the named missing recipient, and durable closure after restart. Compare deferred input and turn before the wake, a single indexed input and its per-ID receipt turns afterward, and an attributable action using the inbox lookup. Cover one quiet and overflow trial without allowing an update by itself to start a turn.
+
 rodeo is the client the owner uses, so the tests that need "the owner at a client" use rodeo itself, without tmux: rodeo runs as a terminal of a second `hc` core, and the tests press keys in that terminal and read its screen through `hc`.
 
 ```python

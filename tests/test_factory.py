@@ -1863,6 +1863,17 @@ class ManualClock:
 
 
 class MessageEnvelopeTests(unittest.TestCase):
+    def test_linked_answer_can_also_request_a_reply(self):
+        msg = {"id": 8, "kind": "say", "from": "operator", "to": ["reviewer"], "reply_to": [2, 4],
+               "needs_reply": True, "at": "2026-11-28T23:59:59Z", "text": "Literal `@scope/pkg`.\n\n"}
+        state = pathlib.Path("/tmp/a team with spaces")
+        lead = factory.reply_lead(msg, "reviewer", state)
+        self.assertEqual(lead[0], "Reply to messages 2, 4.")
+        line = lead[1].split(" and run ", 1)[1].split(". Use your draft", 1)[0]
+        self.assertEqual(shlex.split(line), ["python3", str(factory.SCRIPT), "say", "operator", "--reply-to", "8",
+                                          "--file", str(state / "messages/reviewer/reply-8.md")])
+        self.assertTrue(factory.pane_message(msg, "reviewer", lead).endswith("Literal `@scope/pkg`.\n\n"))
+
     def test_recipient_and_send_time_stay_bound_to_the_committed_message(self):
         msg = {"id": 358, "kind": "say", "from": "keeper", "to": ["reviewer", "boss"],
                "at": "2026-11-28T23:59:59Z", "text": "Use `@scope/pkg` and email a@example.org.\n\n"}
@@ -1946,18 +1957,260 @@ class TeamCase(HcBackend, unittest.TestCase):
         for job in reversed(jobs) if reverse else jobs:
             job()
 
-    def say(self, terminal, *argv):
-        out, err = io.StringIO(), io.StringIO()
-        code = 0
+    def cmd(self, terminal, *argv):
+        out, err, code = io.StringIO(), io.StringIO(), 0
         hc_bin = self.hc.bin or factory.HC
-        with (patch.dict(os.environ, {"HC_TERMINAL_ID": terminal, "HC_BIN": hc_bin}),
-              patch.object(factory, "HC", hc_bin),
+        env = {"HC_BIN": hc_bin, **({"HC_TERMINAL_ID": terminal} if terminal else {})}
+        with (patch.dict(os.environ, env), patch.object(factory, "HC", hc_bin),
               contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+            if not terminal:
+                os.environ.pop("HC_TERMINAL_ID", None)
             try:
-                factory.main(["say", *argv])
+                factory.main([*argv, "--cwd", str(self.root)] if argv[0] != "say" else list(argv))
             except SystemExit as error:
-                code = error.code
+                code = error.code or 0
         return code, out.getvalue(), err.getvalue()
+
+    def say(self, terminal, *argv):
+        return self.cmd(terminal, "say", *argv)
+
+
+@fake_only
+class ReplyIntentTests(TeamCase):
+    def setUp(self):
+        super().setUp()
+        self.operator, _ = self.terminal("operator", kind="operator")
+        self.lead, _ = self.terminal("lead-dev")
+        self.reviewer, _ = self.terminal("reviewer")
+        self.briefed("lead-dev", self.lead)
+        self.briefed("reviewer", self.reviewer)
+        self.original_ensure_keeper = factory.ensure_keeper
+        self.beat = (1, factory.VERSION, "keeper", 0.0)
+        self.enterContext(patch.object(factory, "read_beat", lambda state: self.beat))
+        self.enterContext(patch.object(factory, "ensure_keeper", side_effect=self.serve))
+        self.enterContext(patch.object(factory, "SAY_WAIT", 0))
+
+    def serve(self, *args, **kwargs):
+        self.keeper.tick()
+        self.run_jobs()
+        self.keeper.tick()
+        return "keeper"
+
+    def send(self, caller, *argv):
+        code, out, err = self.say(caller, *argv)
+        self.assertEqual(code, 0, out + err)
+        return int(out.splitlines()[0].split()[-1]), out
+
+    def draft(self, body):
+        path = self.root / "response.md"
+        path.write_text(body)
+        return str(path)
+
+    def test_reply_tracks_each_recipient_and_keeps_answer_transport_visible(self):
+        question, _ = self.send(self.operator, "lead-dev", "reviewer", "please reply", "--needs-reply")
+        self.fake.set_status(self.operator, "working", app="codex")
+        answer, _ = self.send(self.lead, "operator", "--file", self.draft("answered"), "--reply-to", str(question))
+        self.send(self.reviewer, "operator", "--file", self.draft("still working"))
+        self.assertEqual(self.outcome(answer, "operator")["o"], "queued")
+        status = self.cmd(self.operator, "status")[1]
+        self.assertIn(f"lead-dev answered #{question} in #{answer}. To operator: queued", status)
+        self.assertIn(f"reviewer has not sent a linked reply to #{question}", status)
+        self.assertNotIn("lead-dev has not sent a linked reply", status)
+
+        box = self.log.read_box()[1]
+        note = factory.quiet_text(factory.team_view(self.hc, self.team), box, self.cfg, self.clock.time(), 120)
+        self.assertIn("As of ", note)
+        self.assertIn(f"reviewer has not sent a linked reply to #{question}", note)
+        self.assertIn("Before chasing anyone, check ", note)
+
+        code, _, err = self.cmd(self.reviewer, "waive-reply", str(question))
+        self.assertEqual(code, 2, err)
+        code, out, err = self.cmd(self.operator, "waive-reply", str(question), "--for", "reviewer")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"Reply no longer requested from reviewer for #{question}", out)
+        self.assertEqual(factory.read_team(self.state_dir)["reply_waived"], {"reviewer": [question]})
+        self.assertNotIn("reviewer has not sent a linked reply", self.cmd(self.operator, "status")[1])
+        self.assertIn("Reply no longer requested", self.cmd(self.reviewer, "inbox")[1])
+
+    def test_invalid_reply_link_stores_nothing(self):
+        question, _ = self.send(self.operator, "reviewer", "my question", "--needs-reply")
+        before = self.log.path.read_bytes()
+        file = self.draft("not addressed to me")
+        code, out, err = self.say(self.lead, "operator", "--file", file, "--reply-to", str(question))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("was not addressed to you", err)
+        code, out, err = self.say(self.reviewer, "lead-dev", "--file", file, "--reply-to", str(question))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("include operator", err)
+        self.assertEqual(self.log.path.read_bytes(), before)
+
+    def test_reply_status_shows_a_queued_correction_to_a_delivered_answer(self):
+        question, _ = self.send(self.operator, "reviewer", "please reply", "--needs-reply")
+        instruction = f"--reply-to {question} --file"
+        self.assertIn(instruction, self.cmd(self.reviewer, "inbox")[1])
+        answer, _ = self.send(self.reviewer, "operator", "--file", self.draft("answer"), "--reply-to", str(question))
+        self.assertEqual(self.outcome(answer, "operator")["o"], "delivered")
+        answered = self.cmd(self.reviewer, "inbox")[1]
+        self.assertIn(f"reviewer answered #{question} in #{answer}. To operator: delivered", answered)
+        self.assertNotIn(instruction, answered)
+        self.fake.set_status(self.operator, "working", app="codex")
+        correction, _ = self.send(self.reviewer, "operator", "--file", self.draft("correction"),
+                                  "--replaces", str(answer))
+        for argv in (("status",), ("inbox", "--for", "reviewer")):
+            code, out, err = self.cmd(self.operator, *argv)
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"reviewer answered #{question} in #{correction}. To operator: queued", out)
+            self.assertNotIn(f"reviewer answered #{question} in #{answer}", out)
+            self.assertNotIn(instruction, out)
+
+    def test_inbox_preserves_closed_requests_without_an_instruction_to_reply(self):
+        replaced, _ = self.send(self.operator, "reviewer", "lead-dev", "shared question", "--needs-reply")
+        self.send(self.operator, "reviewer", "correction with no question", "--replaces", str(replaced))
+        self.fake.set_status(self.reviewer, "working", app="codex")
+        dropped, _ = self.send(self.operator, "reviewer", "question to drop", "--needs-reply")
+        self.assertEqual(self.cmd(self.operator, "drop", str(dropped))[0], 0)
+
+        code, out, err = self.cmd(self.reviewer, "inbox")
+        self.assertEqual(code, 0, err)
+        for question in (replaced, dropped):
+            self.assertIn(f"Reply no longer requested from reviewer for #{question}", out)
+            self.assertNotIn(f"--reply-to {question} --file", out)
+        self.assertIn("shared question", out)
+        self.assertIn("question to drop", out)
+        self.assertIn("Outcome: dropped (dropped by @operator)", out)
+        self.assertIn(f"--reply-to {replaced} --file", self.cmd(self.lead, "inbox")[1])
+
+    def test_answer_can_link_unflagged_say_and_ask_a_new_question(self):
+        question, _ = self.send(self.operator, "lead-dev", "question", "--needs-reply")
+        context, _ = self.send(self.operator, "lead-dev", "unflagged context")
+        answer, _ = self.send(self.lead, "operator", "--file", self.draft("answer and follow-up"),
+                              "--reply-to", str(question), "--reply-to", str(context), "--needs-reply")
+        box = self.log.read_box()[1]
+        self.assertEqual(box.msgs[answer]["reply_to"], [question, context])
+        self.assertEqual(box.replies, {(question, "lead-dev"): answer})
+        status = self.cmd(self.operator, "status")[1]
+        self.assertNotIn(f"lead-dev has not sent a linked reply to #{question}", status)
+        self.assertIn(f"operator has not sent a linked reply to #{answer} (from lead-dev)", status)
+
+    def test_deferred_update_defers_outcome_wait_and_refuses_an_old_keeper(self):
+        old = self.beat
+        self.beat = (1, "old-version", "keeper", 0.0)
+        before = self.log.path.read_bytes()
+        code, out, err = self.say(self.operator, "lead-dev", "update", "--no-wake")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("old-version", err)
+        self.assertEqual(self.log.path.read_bytes(), before)
+        self.beat = old
+        with patch.object(factory, "wait_outcomes", wraps=factory.wait_outcomes) as wait:
+            update, out = self.send(self.operator, "lead-dev", "update", "--no-wake")
+        self.assertEqual(wait.call_args.args[-1], 0)
+        self.assertIn("deferred until a normal message", out)
+        self.assertEqual(self.log.read_box()[1].msgs[update]["text"], "update")
+        self.serve()
+        self.assertEqual(self.inputs(self.lead, None), [])
+
+    def test_new_hold_waives_only_requests_that_reached_or_may_reach_this_member(self):
+        delivered, _ = self.send(self.operator, "lead-dev", "reviewer", "first question", "--needs-reply")
+        claimed = self.log.add("operator", ["lead-dev"], "claimed question", needs_reply=True)[0]
+        queued = self.log.add("operator", ["lead-dev"], "still waiting", needs_reply=True)[0]
+        box = self.log.read_box()[1]
+        self.log.out(box, claimed, "lead-dev", "sending", term=self.lead)
+        closed = []
+        with patch.object(factory, "_write_team_file", wraps=factory._write_team_file) as write:
+            factory.set_held(self.state_dir, ["lead-dev"], True, closed=closed)
+        write.assert_called_once()
+        self.assertEqual(closed, [(delivered, "lead-dev"), (claimed, "lead-dev")])
+        self.assertEqual(factory.read_team(self.state_dir)["reply_waived"], {"lead-dev": [delivered, claimed]})
+        self.log.out(box, claimed, "lead-dev", "delivered", term=self.lead, started=True, turn=3)
+        self.assertEqual(self.outcome(queued)["o"], "queued")
+        self.assertIn(f"reviewer has not sent a linked reply to #{delivered}", self.cmd(self.operator, "status")[1])
+        again = []
+        factory.set_held(self.state_dir, ["lead-dev"], True, closed=again)
+        self.assertEqual(again, [])
+        factory.set_held(self.state_dir, ["lead-dev"], False)
+        self.serve()
+        self.assertIn(f"lead-dev has not sent a linked reply to #{queued}", self.cmd(self.operator, "status")[1])
+
+    def test_mixed_unstarted_receipts_only_name_the_original_envelope(self):
+        self.fake.set_status(self.operator, "idle", app="omp")
+        self.fake.set_status(self.lead, "idle", app="omp")
+        stamped = {}
+        for name, sender, term in (("lead-dev", "operator", self.lead), ("operator", "lead-dev", self.operator)):
+            update = self.log.add(sender, [name], "indexed update", no_wake=True)[0]
+            wake = self.log.add(sender, [name], "ordinary body in composer")[0]
+            box = self.log.read_box()[1]
+            self.log.claim_many(box, name, [box.msgs[update], box.msgs[wake]], term)
+            for ident in (update, wake):
+                self.log.out(box, ident, name, "delivered", term=term, started=False, turn=self.hc.get(term)["turn"])
+            stamped[name] = update, wake
+        self.keeper.box = self.log.read_box()[1]
+        self.keeper.cfg = self.cfg
+        view = factory.team_view(self.hc, self.team)
+        self.keeper._unstarted_notes(view)
+        self.clock.now += factory.UNSTARTED_GRACE + 1
+        self.keeper._unstarted_notes(view)
+        notes = [m["meta"]["id"] for m in self.log.read_box()[1].msgs.values()
+                 if (m.get("meta") or {}).get("what") == "unstarted"]
+        self.assertEqual(notes, [stamped["lead-dev"][1]])
+        lines = factory.operator_unstarted(self.hc.get(self.operator), self.keeper.box, self.cfg)
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"unstarted message #{stamped['operator'][1]}", lines[0])
+
+    def test_waiver_between_selection_and_claim_changes_only_that_copys_lead(self):
+        question = self.log.add("operator", ["lead-dev", "reviewer"], "Keep this authored body.", needs_reply=True)[0]
+        claim = self.keeper.log.claim_many
+
+        def waive_before_claim(box, name, *args, **kwargs):
+            if name == "lead-dev":
+                self.assertEqual(self.cmd(self.operator, "waive-reply", str(question), "--for", name)[0], 0)
+            return claim(box, name, *args, **kwargs)
+
+        with patch.object(self.keeper.log, "claim_many", side_effect=waive_before_claim):
+            self.keeper.tick()
+        self.assertEqual(self.outcome(question)["o"], "queued")
+        self.run_jobs()
+        self.serve()
+        for name, term in (("lead-dev", self.lead), ("reviewer", self.reviewer)):
+            wire, = self.inputs(term, None)
+            inbox = self.cmd(term, "inbox")[1]
+            self.assertIn("Keep this authored body.", wire)
+            self.assertEqual("Reply requested by operator" in wire, name == "reviewer")
+            self.assertEqual("Reply requested by operator" in inbox, name == "reviewer")
+
+    def test_stopped_team_rejects_deferred_update_until_its_old_keeper_leaves(self):
+        factory.update_team(self.state_dir, up=False)
+        old, _ = self.terminal("keeper", kind="keeper")
+        self.beat = (1, "old-version", old, 0.0)
+        draft = self.draft("routine update")
+        before = self.log.path.read_bytes()
+        runs = self.fake.calls("terminal.run")
+        with patch.object(factory, "ensure_keeper", self.original_ensure_keeper):
+            code, out, err = self.say(self.lead, "operator", "--file", draft, "--no-wake")
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("old-version", err)
+            self.assertEqual(self.log.path.read_bytes(), before)
+            self.fake.finish(old)
+            ident, _ = self.send(self.lead, "operator", "--file", draft, "--no-wake")
+        self.assertEqual(self.outcome(ident, "operator")["o"], "queued")
+        self.assertEqual(self.fake.calls("terminal.run"), runs)
+
+    def test_down_reconciles_a_concurrent_drop_and_retains_held_updates(self):
+        first = self.add("lead-dev", "drop this", no_wake=True)
+        second = self.add("reviewer", "keep this", no_wake=True)
+        factory.set_held(self.state_dir, ["reviewer"], True)
+        mark = factory.mark_stopped
+
+        def mark_then_tick(*args):
+            mark(*args)
+            self.serve()
+
+        with patch.object(factory, "mark_stopped", side_effect=mark_then_tick):
+            code, out, err = self.cmd(self.operator, "down", "lead-dev", "reviewer")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.count(f"dropped deferred update #{first} for lead-dev"), 1)
+        self.assertIn(f"deferred update #{second} for reviewer: queued (held)", out)
+        self.assertEqual(self.outcome(first)["o"], "dropped")
+        self.assertEqual(self.outcome(second, "reviewer")["o"], "queued")
 
 
 @fake_only
@@ -2693,20 +2946,6 @@ class TeamCommandTests(TeamCase):
             self.keeper.tick()
             self.run_jobs()
         self.keeper.tick()
-
-    def cmd(self, terminal, *argv):
-        out, err, code = io.StringIO(), io.StringIO(), 0
-        hc_bin = self.hc.bin or factory.HC
-        env = {"HC_BIN": hc_bin, **({"HC_TERMINAL_ID": terminal} if terminal else {})}
-        with (patch.dict(os.environ, env), patch.object(factory, "HC", hc_bin),
-              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
-            if not terminal:
-                os.environ.pop("HC_TERMINAL_ID", None)
-            try:
-                factory.main([*argv, "--cwd", str(self.root)] if argv[0] != "say" else list(argv))
-            except SystemExit as error:
-                code = error.code or 0
-        return code, out.getvalue(), err.getvalue()
 
     def member_terms(self):
         return {r["labels"]["factory.member"]: r["address"] for r in self.hc.list(self.team)
@@ -4067,10 +4306,30 @@ class QuietTests(TeamCase):
         self.assertTrue(text.startswith("team quiet for 2m: nobody is working and nothing is waiting"))
         self.assertIn("lead-dev idle", text)
         self.assertIn("Last received #1 from operator.", text)
-        self.assertTrue(text.endswith("may owe a reply."))
+        self.assertNotIn("may owe a reply", text)                      # a startup brief is outside reply tracking
         self.assertEqual(self.outcome(notes[0]["id"], "operator")["o"], "delivered")
         self.run_for(15 * 60, step=30)                                    # no loop while nothing happens
         self.assertEqual(len(self.quiet_notes()), 1)
+
+    def test_unflagged_ordinary_say_keeps_a_tentative_hint(self):
+        self.log.add("operator", ["lead-dev"], "an ordinary question")
+        self.run_for(160)
+        text = self.quiet_notes()[-1]["text"]
+        self.assertIn("may owe a reply.", text)
+        self.assertNotIn("has not sent a linked reply", text)
+
+    def test_deferred_arrivals_do_not_restart_the_grace_or_repeat_a_quiet_note(self):
+        self.keeper.tick()
+        self.run_for(110)
+        first = self.log.add("pm", ["operator"], "routine update", no_wake=True)[0]
+        self.run_for(20)
+        note, = self.quiet_notes()
+        self.assertEqual(self.outcome(note["id"], "operator")["o"], "delivered")
+        second = self.log.add("pm", ["operator"], "another update", no_wake=True)[0]
+        self.run_for(600, step=30)
+        self.assertEqual([n["id"] for n in self.quiet_notes()], [note["id"]])
+        for ident in (first, second):
+            self.assertEqual(self.outcome(ident, "operator")["o"], "queued")
 
     def test_stall_operator_ended_early_or_mutual_wait(self):
         self.run_for(130)
@@ -4489,6 +4748,106 @@ class KeeperTests(TeamCase):
         if briefed:
             self.briefed("lead-dev", term)
         return term, agent_log
+
+    @fake_only
+    def test_deferred_updates_share_one_ordinary_send_after_restart(self):
+        term, agent_log = self.member()
+        self.fake.set_status(term, "idle", app="omp")
+        first = self.log.add("pm", ["lead-dev"], "deferred private body", no_wake=True)[0]
+        second = self.log.add("reviewer", ["lead-dev"], "another deferred body", no_wake=True)[0]
+        self.deliver()
+        self.assertEqual(self.inputs(term, agent_log), [])
+        self.assertEqual(self.outcome(first)["o"], "queued")
+        self.assertFalse(self.keeper.inflight)
+        self.keeper.box = self.log.read_box()[1]  # rebuild the delivery view from durable records
+        deliveries_before = self.keeper.box.deliveries
+        wake = self.log.add("operator", ["lead-dev"], "ordinary waking task")[0]
+        self.deliver()
+        wire, = self.inputs(term, agent_log)
+        self.assertIn("ordinary waking task\n", wire)
+        self.assertIn(f"Updates that did not need a turn: #{first} from pm, #{second} from reviewer.", wire)
+        self.assertNotIn("deferred private body", wire)
+        for ident in (first, second, wake):
+            outcome = self.outcome(ident)
+            self.assertEqual((outcome["o"], outcome["term"], outcome["turn"]),
+                             ("delivered", term, self.outcome(wake)["turn"]))
+        rows = {m['id']: o for m, o in factory.inbox_rows(self.log, "lead-dev")}
+        self.assertEqual(factory.inbox_outcome(rows[first]), "delivered (update listed; full text in inbox)")
+        self.assertEqual(self.log.read_box()[1].deliveries, deliveries_before + 1)
+        self.deliver()
+        self.assertEqual(self.inputs(term, agent_log), [wire])
+
+    @fake_only
+    def test_deferred_index_never_claims_an_update_after_the_selected_wake(self):
+        term, agent_log = self.member()
+        first = self.log.add("pm", ["lead-dev"], "old update", no_wake=True)[0]
+        wake = self.log.add("operator", ["lead-dev"], "one wake")[0]
+        last = self.log.add("pm", ["lead-dev"], "new update", no_wake=True)[0]
+        self.deliver()
+        wire, = self.inputs(term, agent_log)
+        self.assertIn(f"#{first} from pm", wire)
+        self.assertNotIn(f"#{last} from pm", wire)
+        self.assertEqual(self.outcome(wake)["o"], "delivered")
+        self.assertEqual(self.outcome(last)["o"], "queued")
+
+    @fake_only
+    def test_hold_at_claim_prevents_the_update_and_its_anchor_from_being_typed(self):
+        term, agent_log = self.member()
+        update = self.add("lead-dev", "deferred update", no_wake=True)
+        wake = self.add("lead-dev", "ordinary wake")
+        claim = self.keeper.log.claim_many
+
+        def held_before_claim(*args, **kwargs):
+            factory.set_held(self.state_dir, ["lead-dev"], True)
+            return claim(*args, **kwargs)
+
+        with patch.object(self.keeper.log, "claim_many", side_effect=held_before_claim):
+            self.deliver()
+        self.assertEqual(self.inputs(term, agent_log), [])
+        self.assertEqual([self.outcome(ident)["o"] for ident in (update, wake)], ["queued", "queued"])
+        self.assertFalse(self.keeper.inflight)
+        factory.set_held(self.state_dir, ["lead-dev"], False)
+        self.deliver()
+        wire, = self.inputs(term, agent_log)
+        self.assertIn(f"#{update} from pm", wire)
+        self.assertEqual([self.outcome(ident)["o"] for ident in (update, wake)], ["delivered", "delivered"])
+
+    @fake_only
+    def test_mixed_send_with_a_lost_result_becomes_unconfirmed_once(self):
+        term, agent_log = self.member()
+        update = self.add("lead-dev", "indexed update", no_wake=True)
+        wake = self.add("lead-dev", "waking message")
+        original = self.keeper.hc.send
+
+        def send_then_lose_reply(*args, **kwargs):
+            original(*args, **kwargs)
+            raise factory.HcDown(True, "send result lost")
+
+        with patch.object(self.keeper.hc, "send", side_effect=send_then_lose_reply):
+            self.deliver()
+        self.assertEqual([self.outcome(ident)["o"] for ident in (update, wake)], ["unconfirmed", "unconfirmed"])
+        self.add("lead-dev", "another ordinary wake")
+        self.deliver()
+        first, second = self.inputs(term, agent_log)
+        self.assertIn(f"#{update} from pm", first)
+        self.assertNotIn(f"#{update} from pm", second)
+
+    @fake_only
+    def test_a_dropped_anchor_cannot_leave_an_update_only_claim(self):
+        term, agent_log = self.member()
+        update = self.add("lead-dev", "indexed update", no_wake=True)
+        anchor = self.add("lead-dev", "waking message")
+        claim = self.keeper.log.claim_many
+
+        def drop_before_claim(*args, **kwargs):
+            self.log.drop_queued(self.log.read_box()[1], ["lead-dev"], "dropped by operator", ids={anchor})
+            return claim(*args, **kwargs)
+
+        with patch.object(self.keeper.log, "claim_many", side_effect=drop_before_claim):
+            self.deliver()
+        self.assertEqual(self.inputs(term, agent_log), [])
+        self.assertEqual(self.outcome(anchor)["o"], "dropped")
+        self.assertEqual(self.outcome(update)["o"], "queued")
 
     def test_queued_jobs_keep_their_own_recipient_and_text(self):
         lead, lead_log = self.member()
@@ -5438,6 +5797,33 @@ class CancelTests(TeamCase):
     def notices(self):
         return [m for m in self.log.read()[0] if m["t"] == "msg" and m.get("meta") == {"what": "cancel"}]
 
+    def test_cancel_and_down_cancel_list_the_scoped_reply_waiver(self):
+        first = self.log.add("operator", ["lead-dev"], "question during first task", needs_reply=True)[0]
+        self.deliver()
+        self.assertEqual(self.outcome(first)["o"], "delivered")
+        code, out, err = self.cmd(self.operator, "cancel", "lead-dev")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(f"Reply no longer requested from lead-dev for #{first}.", out)
+        self.assertEqual(self.cmd(self.operator, "release", "lead-dev")[0], 0)
+        second = self.log.add("operator", ["lead-dev"], "question on the next task", needs_reply=True)[0]
+        self.deliver()
+        waiting = self.log.add("operator", ["lead-dev"], "unclaimed question", needs_reply=True)[0]
+        code, out, err = self.cmd(self.operator, "down", "lead-dev", "--cancel")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(f"Reply no longer requested from lead-dev for #{second}.", out)
+        self.assertNotIn(f"Reply no longer requested from lead-dev for #{waiting}", out)
+        self.assertEqual(factory.read_team(self.state_dir)["reply_waived"], {"lead-dev": [first, second]})
+        self.assertEqual(self.outcome(waiting)["o"], "queued")
+
+    def test_release_with_only_a_deferred_update_does_not_promise_a_send(self):
+        factory.set_held(self.state_dir, ["lead-dev"], True)
+        update = self.log.add("operator", ["lead-dev"], "routine update", no_wake=True)[0]
+        code, out, err = self.cmd(self.operator, "release", "lead-dev")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(f"Deferred updates (#{update}) wait for a later ordinary message with room for their IDs.", out)
+        self.deliver()
+        self.assertEqual(self.outcome(update)["o"], "queued")
+
     def test_cancel_working_member_ends_turn_holds_and_notifies(self):
         self.fake.set_status(self.term, "working", app="claude-code")
         turn = self.hc.get(self.term)["turn"]
@@ -5737,8 +6123,8 @@ class CancelTests(TeamCase):
         jobs, self.jobs[:] = list(self.jobs), []
         set_held = factory.set_held
 
-        def land_after(state, names, on, guard=None):
-            held = set_held(state, names, on, guard)
+        def land_after(state, names, on, guard=None, **kwargs):
+            held = set_held(state, names, on, guard, **kwargs)
             for job in jobs:                                         # delivered before cancel reads the box again
                 job()
             self.keeper.tick()
@@ -5776,11 +6162,27 @@ class CancelTests(TeamCase):
         self.assertIn("lead-dev", self.held())                        # the fault cleared: the hold is kept
         self.assertNotIn("cannot vouch", err)
 
+    def test_up_keeps_a_valid_waiver_when_rebuilding_malformed_hold_metadata(self):
+        question = self.log.add("operator", ["lead-dev"], "question before cancellation", needs_reply=True)[0]
+        self.deliver()
+        self.assertEqual(self.outcome(question)["o"], "delivered")
+        self.assertEqual(self.cmd(self.operator, "down", "lead-dev", "--cancel")[0], 0)
+        team = factory.read_team(self.state_dir)
+        self.assertEqual(team["reply_waived"], {"lead-dev": [question]})
+        team["held"] = []
+        (self.state_dir / "team.json").write_text(json.dumps(team))
+
+        code, out, err = self.cmd(self.operator, "up", "lead-dev")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("team.json could not be read and was rebuilt", err)
+        self.assertEqual(self.held(), {})
+        self.assertEqual(factory.read_team(self.state_dir)["reply_waived"], {"lead-dev": [question]})
+
     def test_cancel_of_a_member_with_no_status_yet_says_so(self):
         set_held = factory.set_held
 
-        def no_status_after(state, names, on, guard=None):       # it reports no status when cancel reads it
-            held = set_held(state, names, on, guard)
+        def no_status_after(state, names, on, guard=None, **kwargs):  # it reports no status when cancel reads it
+            held = set_held(state, names, on, guard, **kwargs)
             self.fake.set_status(self.term, None)
             return held
 
@@ -5795,8 +6197,8 @@ class CancelTests(TeamCase):
         self.fake.set_status(self.term, "working", app="claude-code")
         set_held = factory.set_held
 
-        def idle_after(state, names, on, guard=None):
-            held = set_held(state, names, on, guard)
+        def idle_after(state, names, on, guard=None, **kwargs):
+            held = set_held(state, names, on, guard, **kwargs)
             self.fake.set_status(self.term, "idle", app="claude-code")
             return held
 
@@ -6528,6 +6930,48 @@ class LogTests(unittest.TestCase):
         self.assertEqual(self.log.path.read_bytes(), before)
 
     # ids, content, files
+
+    def test_optional_reply_flags_and_invalid_combinations(self):
+        self.log.add("operator", ["reviewer"], "ordinary")
+        self.log.add("operator", ["reviewer"], "question", needs_reply=True)
+        self.log.add("reviewer", ["operator"], "answer", reply_to=[1, 2, 2], needs_reply=True)
+        self.log.add("reviewer", ["operator"], "update", no_wake=True)
+        ordinary, question, answer, update = self.box().msgs.values()
+        self.assertFalse(ordinary.keys() & {"needs_reply", "no_wake", "reply_to"})
+        self.assertIs(question["needs_reply"], True)
+        self.assertEqual(answer["reply_to"], [1, 2])
+        self.assertIs(answer["needs_reply"], True)
+        self.assertIs(update["no_wake"], True)
+        before = self.lines()
+        for flags in ({"no_wake": True, "needs_reply": True}, {"no_wake": True, "reply_to": [1]},
+                      {"reply_to": [{}]}, {"reply_to": [True]}, {"reply_to": [0]}, {"reply_to": []},
+                      {"needs_reply": 1}, {"no_wake": 1}, {"needs_reply": True, "kind": "brief"}):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                self.log.add("reviewer", ["operator"], "invalid", **flags)
+        self.assertEqual(self.lines(), before)
+
+    def test_reply_replay_follows_committed_links_per_responder(self):
+        question = self.log.add("operator", ["reviewer", "pm"], "question", needs_reply=True)[0]
+        answer = self.log.add("reviewer", ["operator"], "answer", reply_to=[question])[0]
+        self.log.add("pm", ["operator"], "unlinked progress")
+        self.log.add("lead-dev", ["operator"], "unaddressed responder", reply_to=[question])
+        self.log.add("reviewer", ["pm"], "wrong destination", reply_to=[question])
+        self.log.add("reviewer", ["operator"], "future target", reply_to=[200])
+        self.write_raw({"t": "msg", "id": 200, "at": "2026-11-28T23:59:59Z", "kind": "say",
+                        "from": "pm", "to": ["operator"], "text": "uncommitted reply", "reply_to": [question]})
+        self.assertEqual(self.box().replies, {(question, "reviewer"): answer})
+
+    def test_reply_replay_follows_correction_chains_only_for_matching_participants(self):
+        op_question = self.log.add("operator", ["reviewer"], "question one", needs_reply=True)[0]
+        pm_question = self.log.add("pm", ["reviewer"], "question two", needs_reply=True)[0]
+        answer = self.log.add("reviewer", ["operator", "pm"], "initial answer", reply_to=[op_question, pm_question])[0]
+        op_answer = self.log.add("reviewer", ["operator"], "separate answer", reply_to=[op_question])[0]
+        correction = self.log.add("reviewer", ["operator"], "correction of initial answer", replaces=[answer])[0]
+        last = self.log.add("reviewer", ["operator", "pm"], "follow-up correction", replaces=[correction])[0]
+        self.log.add("operator", ["pm"], "someone else's correction", replaces=[answer])
+        self.log.add("reviewer", ["pm"], "unrelated to operator", replaces=[op_answer])
+        self.assertEqual(self.box().replies, {(op_question, "reviewer"): last, (pm_question, "reviewer"): answer})
+        self.assertNotIn("reply_to", self.box().msgs[last])
 
     def test_first_id_is_one_and_ids_increase_across_reopen(self):
         self.assertEqual(self.log.add("lead-dev", ["operator"], "one")[0], 1)
@@ -8440,10 +8884,13 @@ class StartMemberTests(unittest.TestCase):
         say = shlex.join(["python3", str(factory.SCRIPT), "say"]) + " *"
         self.assertIn(say, values["sandbox"]["excludedCommands"])
         drop = shlex.join(["python3", str(factory.SCRIPT), "drop"]) + " *"      # a member drops its own (#243)
+        waive = shlex.join(["python3", str(factory.SCRIPT), "waive-reply"]) + " *"
         self.assertEqual(values["sandbox"]["excludedCommands"],
-                         [shlex.join(["python3", str(factory.SCRIPT), c]) + " *" for c in ("say", "inbox", "drop")])
+                         [shlex.join(["python3", str(factory.SCRIPT), c]) + " *"
+                          for c in ("say", "inbox", "drop", "waive-reply")])
         self.assertIn(f"Bash({drop})", values["permissions"]["allow"])
         self.assertIn(f"Bash({say})", values["permissions"]["allow"])
+        self.assertIn(f"Bash({waive})", values["permissions"]["allow"])
         self.assertEqual(values["permissions"]["additionalDirectories"], [str(self.state / "messages" / name)])
 
     def test_a_symbolic_link_for_a_message_folder_is_refused_before_anything_starts(self):
@@ -9081,6 +9528,52 @@ class QualifyReportTests(unittest.TestCase):
 
 
 class QualifyFrameworkTests(unittest.TestCase):
+    def test_startup_miss_keeps_the_cutoff_sample_and_the_later_ready_state(self):
+        import live
+
+        clock = ManualClock()
+
+        def until(check, timeout):
+            if timeout == 180:
+                clock.sleep(timeout)
+                return None
+            return True
+
+        team = types.SimpleNamespace(operator="t1", members={"lead-dev": "codex"}, member=lambda name: "t3",
+                                     call=lambda *args, **kwargs: (0, "brief delivered"), until=until,
+                                     get=lambda term: {"status": {"state": "working"}, "turn": 1},
+                                     state=lambda term: "done")
+        run = live.Qualification("fixture")
+        with (patch.object(live, "_operator_start", return_value=True),
+              patch.object(live.time, "monotonic", clock.monotonic),
+              patch.object(live, "_team_quiet", return_value=8.0)):
+            self.assertFalse(live._up(team, run, 15, "member", "codex", ["linked-replies"]))
+        row, = run.data["rows"]
+        ready = row["proof"]["ready_after_up"]
+        self.assertEqual(row["status"], "not_run")
+        self.assertEqual(ready["lead-dev"], "done")
+        self.assertEqual(ready["member_waits"]["lead-dev"],
+                         {"ready_within_wait": False, "wait_s": 180, "after_up_s": 180,
+                          "state_at_sample": "working", "turn_at_sample": 1})
+
+    def test_reply_lead_uses_the_active_candidate_after_an_earlier_team_closes(self):
+        import live
+
+        msg = {"id": 4, "from": "operator", "needs_reply": True}
+        scripts, leads = [], []
+        with patch.dict(sys.modules, {"factory_under_test": None}):
+            for _ in range(2):
+                with tempfile.TemporaryDirectory(prefix="factory-qa-reply-") as directory:
+                    skill = pathlib.Path(directory) / "skill"
+                    shutil.copytree(factory.SKILL, skill, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                    script = skill / "scripts" / "factory.py"
+                    module = live.factory_module(script)
+                    scripts.append(str(script.resolve()))
+                    leads.extend(module.reply_lead(msg, "lead-dev", pathlib.Path(directory)))
+        self.assertIn(scripts[0], leads[0])
+        self.assertIn(scripts[1], leads[1])
+        self.assertNotIn(scripts[0], leads[1])
+
     """phase_8.md §1 and §5.1: selection, rows, the case rule, exit precedence and checkpoints, with no login."""
 
     def test_qa_environment_drops_every_herdr_variable(self):
@@ -9497,7 +9990,7 @@ class QualifyFrameworkTests(unittest.TestCase):
 
     def test_bad_choices_are_refused_before_any_core(self):
         with patch.object(live, "Core", side_effect=AssertionError("no core may start")):
-            for args, why in ((("vim", "operator", None), "is not one of"), (("codex", None, [15]), "1 to 14"),
+            for args, why in ((("vim", "operator", None), "is not one of"), (("codex", None, [17]), "1 to 16"),
                               (("cross", "member", None), "no --role")):
                 with self.subTest(args=args), self.assertRaisesRegex(ValueError, why):
                     live.qualify(*args)

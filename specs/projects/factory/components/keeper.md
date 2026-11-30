@@ -98,6 +98,8 @@ action = decide(name, messages[0], view, box, cfg, now, op_null_since, held=held
 
 `eligible_messages` returns queued copies in committed order and a list of drops with reasons. An unbriefed member gets only the newest pending brief. Older pending briefs are superseded. With no pending brief, ordinary work stays not ready. For recipients that accept steering the keeper considers just the first eligible copy. Before a hand-off with conditional notes, it refreshes the view and the log, drops stale notes throughout the selection, and defers if the route changed.
 
+Select ordinary envelopes and their overflow notice before considering deferred updates. Only an eligible ordinary say can carry updates. Add a trailing index of the oldest eligible update numbers and senders up to the last waking ID using the remaining byte budget. Use one inbox lookup counted back to the oldest listed ID in the selection snapshot. Claim the ordered union under the existing lock. A vanished ordinary anchor, a hold or a stale conditional note prevents the mixed claim. Do not send an update-only paste. Only named entries get the paste's receipts. An unstarted omp paste uses the ordinary envelope for the human composer check. Deferred-only copies neither prevent quiet nor re-arm it. The quiet note dates its missing-reply snapshot and asks the operator to check current status before chasing.
+
 `decide` is a pure function of its arguments. The first matching row wins.
 
 | # | Recipient | Condition | Action |

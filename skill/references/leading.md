@@ -32,6 +32,10 @@ Claude Code can suggest a native session when an authored message contains a lit
 
 When an instruction you sent is out of date, send its correction with `factory.py say NAME --replaces N` instead of a separate follow-up. A copy of N still waiting is never delivered; one that already arrived stays, and the correction starts with `This replaces message N.` `say` lists, per recipient, which happened. To withdraw a waiting message without a replacement, run `factory.py drop N` (`--for NAME` for one recipient's copy). Neither stops a copy that is being delivered or recalls one already read; use only exact message numbers. A member's own messages can be replaced or dropped by that member or by you.
 
+Ask a question with `factory.py say reviewer --needs-reply --file /tmp/question.md`. If the request is message 436, the reviewer answers with `factory.py say operator --reply-to 436 --file /tmp/answer.md`, using its own draft path. Each recipient owes its own reply. Use `factory.py waive-reply 436 --for reviewer` to end that copy's request. `status` distinguishes a missing linked reply from a sent answer whose delivery is still pending or uncertain. Check current status before chasing a reply named in a quiet note.
+
+Use ordinary messages for blockers, decisions, handoffs and requests. A routine tracker update can stay on the tracker or be sent with `factory.py say operator --no-wake --file /tmp/update.md`. A deferred update is readable in the inbox. Its number and sender may be listed with the next ordinary delivery. Use the printed lookup for the full text.
+
 Check the reported tests before accepting work. `say` prints a message ID and one outcome per recipient.
 
 | Outcome | Action |

@@ -2794,6 +2794,8 @@ CASES = {   # case -> its subcases: (name, roles it is required for, measurement
          ("cancel-resume", "member", False), ("plain-resume", "member", False)),
     13: (("envelope", "member", False), ("claude-mentions", "member", False)),
     14: (("batch", "member", False), ("overflow", "member", False), ("steering", "member", False)),
+    15: (("linked-replies", "member", False),),
+    16: (("deferred-update", "both", False), ("deferred-overflow", "member", False)),
 }
 BOUND = 300   # characters kept of any observed or expected text
 READY = ("idle", "done")       # hc's two waiting states: done is idle with a turn the owner has not seen
@@ -2808,6 +2810,11 @@ def subcases(case, role, harness=None):
         if harness not in ("claude", "codex", "omp"):
             return []
         excluded = ("batch", "overflow") if harness == "claude" else ("steering",)
+    if case == 16:
+        if role == "operator" and harness not in ("claude", "codex"):
+            return []
+        if harness != "codex":
+            excluded = ("deferred-overflow",)
     return [(name, measured) for name, roles, measured in CASES[case] if roles in ("both", role)
             and name not in excluded]
 
@@ -2908,23 +2915,35 @@ def _up(team, run, case, role, harness, names, *, settle_team=True):
             run.row(case, name, role, harness, "not_run", f"case {case} {name}", observed=out[-BOUND:],
                     reason=f"up exited {code}")
         return False
+    after_up = time.monotonic()
     if settle_team and not team.until(lambda: team.state(team.operator) in READY, 120):
         for name in names:
             run.row(case, name, role, harness, "not_run", f"case {case} {name}", reason="the operator never idled")
         return False
-    waiting = [name for name in team.members                 # members past their startup before any case sends
-               if not team.until(lambda: team.member(name) and team.state(team.member(name)) in READY, 180)]
+    waiting, member_waits = [], {}
+    for name in team.members:                             # members past startup before any case sends
+        started = time.monotonic()
+        ready = bool(team.until(lambda: (term := team.member(name)) and team.state(term) in READY, 180))
+        elapsed = time.monotonic()
+        term = team.member(name)
+        record = team.get(term) if term else {}
+        member_waits[name] = {"ready_within_wait": ready, "wait_s": round(elapsed - started, 3),
+                              "after_up_s": round(elapsed - after_up, 3),
+                              "state_at_sample": (record.get("status") or {}).get("state"),
+                              "turn_at_sample": record.get("turn")}
+        if not ready:
+            waiting.append(name)
     # A recipient-only trial checks the member's ready state. An unrelated operator's turn on a ready report
     # can run for minutes and says nothing about that delivery.
     quiet = _team_quiet(team, hold=8, timeout=600) if settle_team else None
-    team.ready_states = {"operator": team.state(team.operator), "quiet_after_up": quiet,
+    team.ready_states = {"operator": team.state(team.operator), "quiet_after_up": quiet, "member_waits": member_waits,
                          **{name: team.state(team.member(name)) for name in team.members if team.member(name)}}
     if settle_team and quiet is None:
         waiting = waiting or ["the team (not quiet for 8 s within 600 s)"]
     if waiting:
         for name in names:
             run.row(case, name, role, harness, "not_run", f"case {case} {name}",
-                    reason=f"never idle after up: {', '.join(waiting)}")
+                    reason=f"never idle after up: {', '.join(waiting)}", proof={"ready_after_up": team.ready_states})
         return False
     return True
 
@@ -3934,10 +3953,11 @@ def case_5(run, role, harness, adapter_class):
 
 
 def factory_module(script):
-    """The private copy of Factory as a module, loaded once (phase_8.md §1)."""
+    """Load the active private copy of Factory, whose printed commands name its own script."""
     import importlib.util
+    script = pathlib.Path(script).resolve()
     module = sys.modules.get("factory_under_test")
-    if module is None:
+    if module is None or module.SCRIPT != script:
         spec = importlib.util.spec_from_file_location("factory_under_test", script)
         module = importlib.util.module_from_spec(spec)
         sys.modules["factory_under_test"] = module
@@ -5657,6 +5677,203 @@ def _overflow_lookup(calls, script, header, receipt, markers):
     return None
 
 
+def _restart_reply_keeper(team):
+    old = team.keeper()
+    if not old:
+        return None
+    team.qa.rpc("terminal.kill", {"terminal": old})
+    if not team.until(lambda: team.get(old)["state"] == "finished", 30):
+        return None
+    team.call("status")
+    new = team.until(lambda: (t := team.keeper()) and t != old and t, 60)
+    return [old, new] if new else None
+
+
+def case_15(run, role, harness, adapter_class):
+    subcase = "linked-replies"
+    real = adapter_class is RealAdapter
+    peer = _peer(role, harness)
+    team = QATeam(adapter_class, peer, {"lead-dev": harness if real else "codex", "reviewer": "codex"}, quiet_grace=30)
+    with team:
+        if not _up(team, run, 15, role, harness, [subcase]):
+            return
+        view = _pane_view(team)
+        log, module = factory_log(team), factory_module(team.script)
+        marker = token()
+        request = (f"Reply qualification {marker}. If you are lead-dev, save exactly {marker} in a new draft and "
+                   "send that answer with the standalone linked-reply command above. If you are reviewer, end "
+                   "your turn with a local progress line only. Do not send a linked answer yet. This is a test.")
+        question, _ = _said(team, "lead-dev", "reviewer", request, "--needs-reply")
+        member = team.member("lead-dev")
+        msg = log.read_box()[1].msgs[question]
+        lead = [module.message_header(msg, "lead-dev"), *module.reply_lead(msg, "lead-dev", log.state)]
+        early_prompt, _ = _saw_lines(team, view, member, harness, lead, marker)
+        if not real:
+            draft = _note(team, marker)
+            team.call("say", "operator", "--file", str(draft), "--reply-to", str(question), terminal=member)
+
+        def answer_ids():
+            records, box = log.read_box()
+            return [row["id"] for row in records if row["t"] == "msg" and row["id"] in box.msgs
+                    and row["from"] == "lead-dev" and "operator" in row["to"]
+                    and question in row.get("reply_to", ()) and row["text"].strip() == marker]
+
+        answers = team.until(answer_ids, 300) or []
+        missing = f"reviewer has not sent a linked reply to #{question} (from operator)."
+        wrong = f"lead-dev has not sent a linked reply to #{question}"
+        cutoff = max([question, *answers])
+        note = team.until(lambda: next((m for m in log.read_box()[0] if m["t"] == "msg" and m["kind"] == "note"
+                                       and m["id"] > cutoff
+                                       and (m.get("meta") or {}).get("what") == "quiet" and missing in m["text"]), None),
+                          180)
+        note_delivered = bool(note and team.until(lambda: _outcome(log, note["id"], "operator")[0] == "delivered", 60))
+        box = log.read_box()[1]
+        prompt, _ = _saw_lines(team, view, member, harness, lead, marker)
+        prompt = prompt or early_prompt
+        outcomes = {name: box.outcome(question, name) for name in ("lead-dev", "reviewer")}
+        code, _ = team.call("waive-reply", str(question), "--for", "reviewer")
+        restart = _restart_reply_keeper(team)
+        _, status = team.call("status")
+        _, inbox = team.call("inbox", "--for", "reviewer", "20")
+        closed = missing not in status and f"Reply no longer requested from reviewer for #{question}." in inbox
+        proof = {"peer": peer, "question": question, "deliveries": outcomes, "answers": answer_ids(),
+                 "ready_after_up": team.ready_states,
+                 "seen": prompt, "note": note["id"] if note else None, "quiet_delivered": note_delivered,
+                 "quiet_only_missing_reviewer": bool(note and wrong not in note["text"]), "waive_exit": code,
+                 "keeper_restart": restart, "closed_after_restart": closed}
+        ok = (len(proof["answers"]) == 1 and note_delivered and proof["quiet_only_missing_reviewer"]
+              and code == 0 and restart and closed and all(o["o"] == "delivered" for o in outcomes.values()))
+        if not ok or (prompt and prompt["count"] != 1):
+            status, reason = "fail", "the linked answer, named quiet snapshot or durable waiver failed"
+        elif not prompt:
+            status, reason = "not_run", "unproved: no exact reply instruction visible in the input or screen"
+        else:
+            status, reason = "pass", None
+        run.row(15, subcase, role, harness, status,
+                "a linked member answer closes only its copy and a scoped waiver survives restart", proof=proof,
+                reason=reason)
+
+
+def _deferred_send(team, recipient, terminal, text, *, quiet=False):
+    body = _note(team, text)
+    flags = ["--no-wake"] if quiet else []
+    code, out = team.call("say", recipient, "--file", str(body), *flags, terminal=terminal)
+    found = _say_id(out)
+    if code not in (0, 1) or not found:
+        raise NotRun(f"say did not store the qualification message: {out[-BOUND:]}")
+    return int(found[1])
+
+
+def _deferred_overflow(team, run, role, harness, subject, recipient, log):
+    label = "deferred-overflow"
+    if not team.until(lambda: team.state(subject) in READY, 180):
+        raise NotRun("recipient did not settle before deferred overflow")
+    before = log.read_box()[1].highest
+    update = _deferred_send(team, recipient, None, f"Quiet-only update {token()}", quiet=True)
+    note = team.until(lambda: next((m for m in log.read_box()[1].msgs.values() if m["id"] > before
+                                    and (m.get("meta") or {}).get("what") == "quiet"), None), 120)
+    quiet_delivered = bool(note and team.until(lambda: _outcome(log, note["id"], "operator")[0] == "delivered", 60))
+    outcome_before = log.read_box()[1].outcome(update, recipient)
+    receipt, marker = team.receipt("deferred-overflow"), token()
+    filler = "\n" + "\n".join(["Harmless padding for the delivery size check." * 4] * 55)
+    wake = _deferred_send(team, recipient, None, team.adapter.act_append(receipt, marker) + filler)
+    team.until(lambda: marker in _lines(receipt), 300)
+    team.until(lambda: team.state(subject) in READY, 180)
+    box = log.read_box()[1]
+    outcome_after = box.outcome(update, recipient)
+    wake_receipt = box.outcome(wake, recipient)
+    inputs = _session_inputs(team, harness, marker)
+    unlisted = len(inputs) == 1 and f"#{update} from operator" not in inputs[0]
+    ok = (quiet_delivered and outcome_before["o"] == outcome_after["o"] == "queued" and wake_receipt["o"] == "delivered"
+          and _lines(receipt).count(marker) == 1 and unlisted)
+    run.row(16, label, role, harness, "pass" if ok else "fail", "deferred-only quiet and overflow preserve the update",
+            proof={"update": update, "waking_id": wake, "quiet_note": note["id"] if note else None,
+                   "quiet_delivered": quiet_delivered,
+                   "before": outcome_before, "after": outcome_after, "waking_receipt": wake_receipt,
+                   "unlisted": unlisted, "action_count": _lines(receipt).count(marker)},
+            reason=None if ok else "quiet, update retention or the ordinary waking action was unproved")
+
+
+def case_16(run, role, harness, adapter_class):
+    subcase = "deferred-update"
+    labels = [name for name, _ in subcases(16, role, harness)]
+    team, peer = _team_for(adapter_class, role, harness, quiet_grace=30 if len(labels) > 1 else 600)
+    with team:
+        if role == "operator":
+            _operator_tab(team)
+        if not _up(team, run, 16, role, harness, labels):
+            return
+        view = _pane_view(team) if role == "member" else _rodeo(team, ["operator", "team"])
+        log, module = factory_log(team), factory_module(team.script)
+        subject = _subject(team, role)
+        recipient = "lead-dev" if role == "member" else "operator"
+        sender = "operator" if role == "member" else "lead-dev"
+        caller = None if role == "member" else team.member(sender)
+        before = team.get(subject)
+        markers = [token(), token()]
+        updates = [_deferred_send(team, recipient, caller, f"Deferred receipt token {m}", quiet=True) for m in markers]
+        restart = _restart_reply_keeper(team)
+        queued = {i: _outcome(log, i, recipient) for i in updates}
+        _, inbox = team.call("inbox", "--for", recipient, "20")
+        before_wake = team.get(subject)
+        screen = _read_pane(team, subject, 160)
+        entries = [f"#{i} from {sender}" for i in updates]
+        absent = all(m not in screen and not _session_inputs(team, harness, m) for m in [*markers, *entries])
+        unchanged = (before["turn"] == before_wake["turn"]
+                     and all((record.get("status") or {}).get("state") in READY for record in (before, before_wake)))
+        receipt, task = team.receipt("updates"), token()
+        inbox_command = shlex.join(["python3", str(team.script), "inbox", "--for", recipient, "20", "--cwd", str(team.work)])
+        if team.real:
+            wake_text = (f"Qualification task {task}. In this delivery, use the exact inbox command in the trailing "
+                         f"update index to read both numbered messages. In the file {receipt}, append the tokens "
+                         "following 'Deferred receipt token' from those two messages only, one per line, in ID order.")
+        else:
+            wake_text = team.adapter.act_alone(f"{inbox_command} | tee {shlex.quote(str(receipt))}") + f"\n{task}"
+        wake = _deferred_send(team, recipient, caller, wake_text)
+        header = module.message_header(log.read_box()[1].msgs[wake], recipient)
+        index = "Updates that did not need a turn: " + ", ".join(entries)
+        wanted = f"{header}\n{wake_text}\n\n{index}."
+        early_input, _ = _saw_lines(team, view, subject, harness, [wanted], task)
+        team.until(lambda: all(m in "\n".join(_lines(receipt)) for m in markers), 300)
+        settled = team.until(lambda: team.state(subject) in READY, 180)
+        after = team.get(subject)
+        box = log.read_box()[1]
+        deliveries = [box.outcome(i, recipient) for i in [*updates, wake]]
+        native = _session_inputs(team, harness, task)
+        seen, _ = _saw_lines(team, view, subject, harness, [wanted], task)
+        seen = seen or early_input
+        exact = (len(native) == 1 and native[0].startswith(wanted)
+                 and all(m not in native[0] for m in markers))
+        if not native and seen:
+            exact = seen["count"] == 1
+        turns = {out.get("turn") for out in deliveries}
+        received = all(out["o"] == "delivered" and out.get("term") == subject and out.get("started") is True
+                       for out in deliveries)
+        lines = [line.strip() for line in _lines(receipt)]
+        actions = lines if team.real else [m for line in lines for m in markers if line == f"Deferred receipt token {m}"]
+        inbox_proved = all(f"Deferred receipt token {m}" in inbox for m in markers)
+        ok = (restart and absent and unchanged and inbox_proved and all(o[0] == "queued" for o in queued.values())
+              and received and settled and after["turn"] > before["turn"] and len(turns) == 1
+              and all(type(t) is int and t >= before["turn"] for t in turns) and actions == markers)
+        if not ok or ((native or seen) and not exact):
+            status, reason = "fail", "the deferred queue, one indexed input or both retrieved tokens failed"
+        elif not exact:
+            status, reason = "not_run", "unproved: no exact indexed input visible in a transcript or screen"
+        else:
+            status, reason = "pass", None
+        run.row(16, subcase, role, harness, status,
+                "one waking message indexes both updates after restart, and the recipient reads their full contents",
+                proof={"peer": peer, "updates": updates, "wake": wake, "keeper_restart": restart,
+                       "ready_after_up": team.ready_states,
+                       "before_turn": before["turn"], "pre_wake_turn": before_wake["turn"], "after_turn": after["turn"],
+                       "absent": absent,
+                       "queued": queued, "inbox_proved": inbox_proved, "input_seen": seen, "exact_input": bool(exact),
+                       "deliveries": deliveries, "actions": actions},
+                reason=reason)
+        if "deferred-overflow" in labels:
+            _deferred_overflow(team, run, role, harness, subject, recipient, log)
+
+
 def _held_member(team, view, member, harness):
     """Keep lead-dev from taking messages (qa1_b_replace_cancel.md §8): a long turn for a between-turns harness, a
     blocked prompt for one that steers. -> (the queue reason Factory should record, release). NotRun when the hold
@@ -6001,7 +6218,7 @@ CROSS_FUNCTIONS = {"two-teams": cross_two_teams, "multi-down": cross_multi_down,
 
 
 CASE_FUNCTIONS = {1: case_1, 2: case_2, 3: case_3, 4: case_4, 5: case_5, 6: case_6, 7: case_7, 8: case_8, 9: case_9,
-                  10: case_10, 11: case_11, 12: case_12, 13: case_13, 14: case_14}
+                  10: case_10, 11: case_11, 12: case_12, 13: case_13, 14: case_14, 15: case_15, 16: case_16}
 
 
 def _file_evidence(run, first_row):
@@ -6055,7 +6272,7 @@ def qualify(target, role=None, cases=None, json_path=None, fixture=False):
         cases = cases or list(range(1, 11))
         bad = [c for c in cases if c not in CASES]
         if bad:
-            raise ValueError(f"cases are 1 to 14, not {bad}")
+            raise ValueError(f"cases are 1 to 16, not {bad}")
         selected = [(r, h, c) for r, h in select_profiles(target, role) for c in cases if subcases(c, r, h)]
         mode = "fixture" if fixture else "real"
     run = Qualification(mode, json_path, _versions())
@@ -6363,7 +6580,7 @@ def main(argv=None):
     qual = sub.add_parser("qualify", help="the live qualification of phase_8.md: a harness, or cross")
     qual.add_argument("target", help=f"one of {', '.join(QUALIFY_HARNESSES)}, or cross")
     qual.add_argument("--role", choices=["operator", "member"])
-    qual.add_argument("--case", type=int, action="append", dest="cases", help="1 to 14; repeat for several")
+    qual.add_argument("--case", type=int, action="append", dest="cases", help="1 to 16; repeat for several")
     qual.add_argument("--json", help="checkpoint the evidence to this file after each case")
     qual.add_argument("--fixture", action="store_true", help="fake agents only: never a qualification")
     rep = sub.add_parser("report", help="write docs/qualification/<harness>.md from qualify --json evidence")
