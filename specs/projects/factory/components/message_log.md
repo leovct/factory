@@ -222,6 +222,10 @@ A file is **managed** when its parent directory is exactly `<state>/messages/<se
 - The keeper unlinks a managed file when the last recipient of its message becomes `delivered`. A failed unlink is one pane line; the message is still delivered.
 - `up`, when no member was running before it, lists leftovers: for each regular file in `messages/*/`, find the newest committed message whose `file` is that path. Delivered to everyone: unlink, print nothing. Otherwise print `leftover message file for @<sender> (<n> min old): <path>: message <id>: @a delivered, @b unconfirmed`, or `: never stored`, followed once by "Check before resending or discarding."
 
+### Delivery claims
+
+`claim_many(box, recipient, messages, term)` refreshes the log under the directory lock and validates all selected copies as still committed, unchanged and queued before writing any `sending` record. An unrelated append does not invalidate the selection. It returns the claimed messages in order for rendering after the lock. A write failure types nothing. The log has no batch record or batch ID. Every ID keeps its own outcome.
+
 ### `inbox` output
 
 `inbox_rows(log, name, count)` selects the rows from one validated snapshot, keeping each message's original text after its outcomes are final.
@@ -229,7 +233,8 @@ A file is **managed** when its parent directory is exactly `<state>/messages/<se
 `inbox [N] [--for NAME]` reads the whole log and prints the last N committed messages whose `to` contains the name, oldest first:
 
 ```
-[Message 42 from @lead-dev at 2026-11-26T17:00:00Z: delivered]
+[message 42 | from lead-dev | to operator | sent 2026-11-26T17:00:00Z]
+Outcome: delivered
     status: done …
 ```
 

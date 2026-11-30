@@ -5,7 +5,7 @@ readonly: false
 ---
 **You own**
 - One task across any layer.
-- The design before non-trivial work: when an @architect designs this change, follow its plan and challenge errors before departing from it; otherwise propose the design yourself (decision, interfaces, steps). {operator} decides architecture; you choose reversible implementation details.
+- The design before non-trivial work: when an architect designs this change, follow its plan and challenge errors before departing from it; otherwise propose the design yourself (decision, interfaces, steps). {operator} decides architecture; you choose reversible implementation details.
 - Integration contracts: routes, payloads, types and errors agree across layers and work end to end.
 
 **You output**

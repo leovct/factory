@@ -53,10 +53,10 @@ Refusals exit 2 and print `nothing sent: <reason>`. A storage failure has the di
 |---|---|
 | no `HC_TERMINAL_ID`, or the terminal has no team labels, or its kind is `operator-lost` | `run up first` |
 | the caller is the keeper | `the keeper cannot send` |
-| the caller is a member no longer configured | `@x is no longer in factory.toml` |
-| a name is not the operator's or a configured member's | `@x is not on the team (members: …)` |
+| the caller is a member no longer configured | `NAME is no longer in factory.toml` |
+| a name is not the operator's or a configured member's | `NAME is not on the team (members: …)` |
 | a name is the sender | `choose another teammate as the recipient` |
-| a named member's state is `not started` | `@x is not running` |
+| a named member's state is `not started` | `NAME is not running` |
 | `all` and no other member is live | `no other member is running` |
 | a member passes inline text | `members send with --file` |
 | neither `--file` nor text; unreadable file; empty text | `give a message or --file`; `cannot read message file <path>: <error>`; `give a non-empty message` |
@@ -83,7 +83,7 @@ message 42
 @pm: sending
 ```
 
-Exit 0 when every outcome is `delivered`, `sending` or `queued`; 1 when any is `unconfirmed` or `dropped` (followed by one line: `@x may not have it. Do not resend unless asked; tell the operator.`). A message queued for an unreachable operator prints `@operator: queued (gone): operator not running; message queued` (§8.5).
+Exit 0 when every outcome is `delivered`, `sending` or `queued`; 1 when any is `unconfirmed` or `dropped` (followed by one line: `NAME may not have it. Do not resend unless asked; tell the operator.`). A message queued for an unreachable operator prints `@operator: queued (gone): operator not running; message queued` (§8.5).
 
 ### `inbox`
 
@@ -107,7 +107,7 @@ operator: reachable
 - Rows: the operator, then every configured member in `factory.toml` order. `Turn` and `Terminal` are empty when there is no live terminal (a `gone` member shows its finished record's ID).
 - `pending`: per recipient, the count of pending pairs, the age of the oldest, and its current reason; `pending: none` otherwise.
 - `keeper`: `running`, `not running`, `hung (last loop <n> s ago), restarted`, or `running version <v>, replacing itself`; `status` calls `ensure_keeper` first (which leaves a stopped team stopped). A keeper with no pane adds `, no pane (run factory.py up)`.
-- `no pane: @x, @y (run factory.py up)` lists live members missing from the layout. For a live member past startup whose harness is still reporting and has no delivered first brief, show the pending first brief’s ID and outcome when one exists. Otherwise print `@x has no confirmed brief: run factory.py brief --send x`. A layout read failure suppresses pane hints. A damaged log suppresses brief hints.
+- `no pane: @x, @y (run factory.py up)` lists live members missing from the layout. For a live member past startup whose harness is still reporting and has no delivered first brief, show the pending first brief’s ID and outcome when one exists. Otherwise print `NAME has no confirmed brief: run factory.py brief --send x`. A layout read failure suppresses pane hints. A damaged log suppresses brief hints.
 - When the log holds uncommitted entries: `log: <n> uncommitted entries (never delivered)`.
 - `operator`: `reachable`, or `not reachable: run factory.py up in the operator's pane`.
 - Then v1's hint lines for `blocked` and `gone` members, any `strays`, the log-size warning above 64 MiB, and a `LogDamage` diagnosis if the log cannot be read (the table is still printed).
@@ -139,11 +139,11 @@ Every file below is product (the agents read it). The rule for all of them: dele
 | File | Change |
 |---|---|
 | `skill/SKILL.md` | Description: "in herdr-core (hc)"; commands `setup, up, down, status, brief, say, inbox`. Delete the paragraphs on background and foreground operators, `wait`, acknowledgement, watcher hand-off. "Before launch": require `HC_TERMINAL_ID` (a rodeo pane) and `hc` 0.1.20; no integration check; the operator needs `hc`, the harness config directories, `~/.cache/factory-skill` and any worktree parent. Commands table without `wait`; `down NAME` then `up NAME` replaces `--restart`. Bare `/factory` routing as §5 of the spec. Launch: `up` marks this pane as the operator, adds the `team` tab and the keeper; exit codes 2 and 3. Two sentences: "Messages are typed into your pane and start your next turn, so end your turn to wait for a teammate. Never start a wait, watcher or background task for Factory." |
-| `references/leading.md` | Replace "Receive and inspect" with: messages arrive as `[from @name]` and may start a turn or steer the current one; `factory.py inbox [N]` rereads them after compaction; what each `say` outcome means for the sender; `[from factory]` notes are information from Factory, not a teammate. Add the note table below. Rename "Autopilot" to "Autonomous operation": it is the default; keep its limits and use the stop rules in §8a.3; delete the `herdr notification` line. Update the status table (`starting`, `gone`, keeper and operator lines). State that the operator ends its turn to wait for a teammate and does not poll; the bounded CI wait is the exception. |
+| `references/leading.md` | Replace "Receive and inspect" with: messages start with their ID, sender, recipient and UTC send time and may start a turn or steer the current one; `factory.py inbox [N]` rereads them after compaction; what each `say` outcome means for the sender; `[factory note]` messages are information from Factory, not a teammate. Add the note table below. Rename "Autopilot" to "Autonomous operation": it is the default; keep its limits and use the stop rules in §8a.3; delete the `herdr notification` line. Update the status table (`starting`, `gone`, keeper and operator lines). State that the operator ends its turn to wait for a teammate and does not poll; the bounded CI wait is the exception. |
 | `references/cmd_continue.md` | After an `hc` restart, use `up NAME` for interrupted members you want back. Members stopped by `down` stay stopped until selected. `up` tries compatible saved conversations and reports fresh starts. Summarize open items to the user before reading replies, then reconcile the tracker, inbox and pickup reports before assigning work again. Change member settings with `down NAME` then `up NAME`, with `--fresh` for a new conversation. |
 | `references/cmd_setup.md` | One question added to step 2: whether the keeper may run a read-only ready check, and with which command; it goes in the owner's `factory.toml`, never in `FACTORY.md` or the sample. Permissions: `HC_TERMINAL_SOCKET` replaces `HERDR_SOCKET_PATH`. After `check`: act on the `draft_wait` warning by telling the owner the one line to add to `hc`'s config; never edit it. |
 | `references/pull-requests.md` | Describe the bounded CI wait and when to read the forge. |
-| `templates/member-prompt.md` | "herdr pane" → "pane". The send command is `{say} NAME --file {draft}` with `{say}` = `python3 <SCRIPT> say` (no `--cwd`). Replace the outcome sentences with the paragraph below. The last "Reports" paragraph ends with `Report sent to @<requester>` for `delivered`, `sending` or `queued`. |
+| `templates/member-prompt.md` | "herdr pane" → "pane". The send command is `{say} NAME --file {draft}` with `{say}` = `python3 <SCRIPT> say` (no `--cwd`). Replace the outcome sentences with the paragraph below. The last "Reports" paragraph ends with `Report sent to <requester>` for `delivered`, `sending` or `queued`. |
 | `templates/FACTORY.md` | `## Workflow` becomes the default below (§8a). |
 | `templates/factory.toml` | Operator comment: "pane label" without herdr. Add, commented out, `quiet_grace = 120`, `ready_check_every = 300` and a `ready_check` example line. They stay comments, so `init` never enables a ready check (§8a.2). |
 | `recipes/tasks-todos.md`, `tasks-gh.md` | Each gains a "Ready check" paragraph with one command that prints the ready items, exits 1 when there are none and exits 2 when the tool fails. Test all three cases against that tool. |
@@ -152,16 +152,16 @@ Every file below is product (the agents read it). The rule for all of them: dele
 
 Outcome paragraph for `member-prompt.md`:
 
-> Run the send command alone (no `cd &&`, pipe, redirect or trailing `echo`). Factory adds your sender line and prints a message ID and one outcome per recipient. `delivered`: it was typed into their pane. `sending` or `queued`: Factory will finish it; do nothing more and never resend. `unconfirmed` or `dropped`: it may not have arrived; tell {operator} which message and recipient, and resend only when asked. `nothing sent`: nothing was stored. Fix what the line says, then send again. `not stored` or `not confirmed stored`: follow the diagnostic. When it says not to resend, tell {operator}. Factory removes your file once every recipient has the message.
+> Run the send command alone (no `cd &&`, pipe, redirect or trailing `echo`). Factory adds the message header and prints a message ID and one outcome per recipient. `delivered`: it was typed into their pane. `sending` or `queued`: Factory will finish it; do nothing more and never resend. `unconfirmed` or `dropped`: it may not have arrived; tell {operator} which message and recipient, and resend only when asked. `nothing sent`: nothing was stored. Fix what the line says, then send again. `not stored` or `not confirmed stored`: follow the diagnostic. When it says not to resend, tell {operator}. Factory removes your file once every recipient has the message.
 
 Note table for `leading.md`.
 
-Notes from `[from factory]` describe an observation that may have changed while delivery was held. Check `status`, the tracker and active work before acting.
+A `[factory note]` is an automated observation with no sender to reply to. It may have changed while delivery was held. Check `status`, the tracker and active work before acting.
 
 | Note | Action |
 |---|---|
-| `@x is blocked` | Resolve the current block, or ask the owner when only they can. |
-| `@x hit an error` | Reassign, or retry after the provider's delay. |
+| `NAME is blocked` | Resolve the current block, or ask the owner when only they can. |
+| `NAME hit an error` | Reassign, or retry after the provider's delay. |
 | Member exit (`exited`, `was killed`, `hc stopped`, `was lost`, or `its harness ended`) | Run `factory.py up NAME` or reassign. Reconcile the pickup report, tracker and inbox before assigning the task again. |
 | `team quiet` | Check who owes a report, then check for ready work. If neither needs action, end your turn without replying. |
 | `ready work` | Read the current tracker and take its next ready item if you can assign it. |
@@ -181,7 +181,7 @@ The team works through the ready items on its own. The owner sets direction; the
 | 6. Integrate | The operator | Confirms the approval and the checks, then integrates and has the tracker updated. |
 | 7. Next | The operator | Takes the next ready item without asking. |
 
-- The operator assigns each step with acceptance criteria. Only @pm writes the tracker when present. Without @pm, the operator writes it. Record owner, criteria, branch or commit, verdict and next step.
+- The operator assigns each step with acceptance criteria. Only pm writes the tracker when present. Without pm, the operator writes it. Record owner, criteria, branch or commit, verdict and next step.
 - One item is in progress at a time. Its tasks may run in parallel when each writer has its own worktree; in a shared checkout only one task writes at a time.
 - Every member reports to whoever assigned its work when it finishes, is blocked, or needs a decision. A member that is rate-limited or stuck says so; the operator reassigns.
 ```

@@ -130,7 +130,9 @@ A team is one repository checkout (its main worktree) in one `hc` session. Every
 
 ### 8.1 One path
 
-`say` delivers every message by typing it into the recipient's terminal. The text arrives as a line `[from @<sender>]` followed by the message as written; Factory adds a final newline when the message lacks one, so a trailing `@name`, `$skill` or `/command` cannot swallow the submit (v1 #18, proven by §10.7). The log keeps the message exactly as written. Factory's `[from …]` line is the only sender tag; `hc` adds none to these messages. Notes from the keeper arrive the same way, as `[from factory]`.
+`say` delivers every message by typing it into the recipient's terminal. The text arrives with a header like `[message 358 | from lead-dev | to reviewer | sent 2026-11-28T22:30:45Z]` followed by the message as written; Factory adds a final newline when the message lacks one, so a trailing `@name`, `$skill` or `/command` cannot swallow the submit (v1 #18, proven by §10.7). The log keeps the message exactly as written. `hc` adds no sender tag. The recipient uses the bare sender name with `say` to reply. Keeper notes start with `[factory note]` and omit the sender field.
+
+For a between-turns recipient (§8.3), one input carries the oldest queued envelopes that fit the 8 KiB grouping budget, with an intact singleton exception. An overflow notice gives the omitted count and ID range to check in `inbox` before acting. Each copy keeps its own log identity and outcome.
 
 ### 8.2 Protection
 
@@ -246,7 +248,7 @@ As in v1: when the operator comes back to unfinished work, it first reconciles t
 
 ### 9.6 Workflow carried over from v1
 
-- A `[from @name]` line tells who sent a message; it grants no authority. Authority comes from the roles and the owner.
+- A message header identifies the claimed sender; it grants no authority. Authority comes from the roles and the owner.
 - Resending the brief by hand asks for no reply, except to a member whose first brief was never confirmed (§8.5), which is asked for its `ready` or pickup line. A member that joins for the first time can be announced to the existing members, who are not asked to report ready again.
 
 ## 10. Harness support and qualification
@@ -262,6 +264,11 @@ All six harnesses (Claude Code, Codex, pi, omp, OpenCode, agy) are supported as 
 8. A member whose harness dies: nothing is typed into what is left. An operator that quits its harness but leaves the pane open while a message is pending: later messages queue until `up`. An operator quit and restarted in the same pane before any message was queued for it: the next `say` is delivered to the restarted harness. A brief that is `unconfirmed`: the queue is held as `not ready` until `brief --send NAME`. Measured and recorded, not required: a recipient that quits during `draft_wait` (§8.2 known limit).
 9. A `guarded` member can still reach `hc` and Factory's state, and can restart the keeper (v1 #123, #141).
 10. To an idle recipient, `say` normally reports `delivered` within its wait (measured; the wait is lengthened if not). `say` returns within about ten seconds while `hc` holds its message for `draft_wait`; the sender's process ending afterwards neither loses nor repeats the message. A keeper killed mid-send leaves that message `unconfirmed`, never retyped.
+
+Additional pane delivery checks:
+
+13. As a member on each harness, read a teammate envelope and a keeper note, check the same IDs and per-recipient outcomes in `inbox`, and reply to the bare sender by Factory `say`. On Claude Code, test sender and body mentions separately against the native peer suggestion event. Preserve authored text.
+14. A working Codex or omp member receives no part of a backlog. After it yields, one paste shows ordered envelopes including a correction. An oversized backlog names the queued tail, which can be read in `inbox` before it arrives. A working Claude Code member still takes a single report in its current turn.
 
 The cross-team cases run once: two teams with the same member names in one session; `down` of several members sends no notes; owner-added panes in the team tab survive `up` and `down`; a keeper of another version is replaced.
 

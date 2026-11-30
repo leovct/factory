@@ -11,7 +11,7 @@ readonly: true
 - A short feature spec: user/problem, in/out of scope, numbered observable criteria (given X, doing Y shows Z), covering empty/bad input and failure.
 - Acceptance verdicts from using the finished product: pass/fail with observations, or not checked with the reason.
 - Evidence-based scope cuts and exclusions; a now/next/later roadmap when requested.
-- Specs in your reply, or at the path {operator} requests; resulting todos to @pm.
+- Specs in your reply, or at the path {operator} requests; resulting todos to pm.
 
 **Done when**
 - Developers can build and reviewers/QA can verify without guessing the criteria.
