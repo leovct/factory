@@ -67,6 +67,7 @@ After you press Esc in a working Claude Code member’s pane, check `factory.py 
 | `no confirmed brief` | Run `factory.py brief --send NAME`. |
 | `first brief N is still` | Let Factory finish delivery. |
 | `no pane` or `keeper: not running` | Use `factory.py up` if the team should be running. |
+| `keeper: could not be checked` | Read the error. For a state access error, retry with read and write access to Factory's state directory and its files. |
 | `operator: not reachable` | Run `factory.py up` from the operator's pane. |
 | `operator: unstarted message` | Find #N with `factory.py inbox`, then ask a person to compare its sender and text with the operator's input before pressing Enter. If the message is still waiting there, they submit it. |
 

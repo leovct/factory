@@ -4152,7 +4152,7 @@ class TeamCommandTests(TeamCase):
                 patch.object(factory, "wait_briefs", wraps=self.wait_briefs) as waited:
             code, _, err = self.cmd(self.operator, "brief", "--send", "lead-dev")
         self.assertEqual(code, 1)
-        self.assertIn("the keeper is not running (no keeper)", err)
+        self.assertIn("the keeper could not be checked (no keeper)", err)
         self.assertEqual(waited.call_args.args[3], waited.call_args.args[4])
         self.assertLessEqual(waited.call_args.args[3], time.monotonic())
 
@@ -7074,6 +7074,67 @@ class StateAccessTests(TeamCase):
         self.assertNotIn("Traceback", output)
         self.assertNotIn("Check the disk", output)
         self.assertNotIn("30 s", output)
+
+    def test_keeper_start_lock_denial_reports_an_unchecked_keeper(self):
+        keeper, _ = self.terminal("keeper", kind="keeper", status=None)
+        factory.set_held(self.state_dir, ["lead-dev"], True)
+        commands = (
+            (("status",), 0, "keeper: could not be checked"),
+            (("say", "lead-dev", "waiting"), 0, "the keeper could not be checked"),
+            (("brief", "--send", "lead-dev"), 1, "the keeper could not be checked"),
+            (("up", "lead-dev"), 3, "the keeper could not be checked or started"),
+            (("release", "lead-dev"), 0, "The keeper could not be checked"),
+        )
+        for argv, expected_code, diagnostic in commands:
+            with self.subTest(command=argv), self.deny_open("keeper.start"):
+                code, out, err = self.cmd(self.operator, *argv)
+                self.assertEqual(code, expected_code, out + err)
+                self.assertIn(diagnostic, out + err)
+                self.assertNotIn("not running", out + err)
+                self.assert_access(out + err)
+            self.assertEqual(self.hc.get(keeper)["state"], "live")
+        self.assertEqual(self.outcome(1)["o"], "queued")
+        self.assertEqual(self.outcome(2)["o"], "queued")
+        self.assertNotIn("lead-dev", factory.read_team(self.state_dir).get("held", {}))
+
+    def test_status_handles_an_unreadable_heartbeat_at_either_read(self):
+        keeper, _ = self.terminal("keeper", kind="keeper", status=None)
+        (self.state_dir / "keeper.beat").write_text(f"42 {factory.VERSION} {keeper}\n")
+        for after in (0, 1):
+            with self.subTest(after=after), self.deny_open("keeper.beat", read=True, after=after):
+                code, out, err = self.cmd(self.operator, "status")
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertIn("keeper: could not be checked", out)
+                self.assertIn("keeper.beat", out)
+                self.assert_access(out, errno.EACCES)
+        self.assertEqual(self.hc.get(keeper)["state"], "live")
+
+    def test_status_reports_unchecked_keeper_when_team_metadata_cannot_be_read(self):
+        with self.deny_open("team.json", read=True):
+            code, out, err = self.cmd(self.operator, "status")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("keeper: could not be checked", err)
+        self.assertIn("team.json", err)
+        self.assert_access(err, errno.EACCES)
+
+    def test_status_reports_an_hc_error_reply_as_a_refusal(self):
+        refusal = factory.HcError("denied", "terminal list denied")
+        with patch.object(factory.Hc, "list", side_effect=refusal):
+            code, out, err = self.cmd(self.operator, "status")
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("keeper: could not be checked (hc refused the status check: denied: terminal list denied)", err)
+
+    def test_status_distinguishes_a_stopped_team_from_an_absent_keeper(self):
+        factory.update_team(self.state_dir, up=False)
+        keeper, _ = self.terminal("keeper", kind="keeper", status=None)
+        (self.state_dir / "keeper.beat").write_text(f"42 {factory.VERSION} {keeper}\n")
+        code, out, err = self.cmd(self.operator, "status")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("keeper: running", out)
+        self.hc.kill(keeper)
+        code, out, err = self.cmd(self.operator, "status")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("keeper: not running", out)
 
     def test_lifecycle_lock_denial_changes_no_team_state(self):
         factory.set_held(self.state_dir, ["lead-dev"], True)
@@ -12348,7 +12409,7 @@ class SkillTextTests(unittest.TestCase):
         table = leading.split("| Status | Action |", 1)[1].split("\n\n", 1)[0]
         states = {"not started", "starting", "idle", "working", "done", "blocked", "error", "gone"}
         hints = {"first brief N is still", "no confirmed brief", "no pane", "operator: not reachable",
-                 "keeper: not running", "operator: unstarted message"}
+                 "keeper: not running", "keeper: could not be checked", "operator: unstarted message"}
         words = {word for row in table.splitlines() if row.startswith("|")
                  for word in re.findall(r"`([^`]+)`", row.split("|", 2)[1])}
         self.assertEqual(words, states | hints)

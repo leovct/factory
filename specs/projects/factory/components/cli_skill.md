@@ -137,7 +137,7 @@ operator: reachable
 - The first line is the loaded build (§5): `VERSION` and the script's path.
 - Rows: the operator, then every configured member in `factory.toml` order. `Turn` and `Terminal` are empty when there is no live terminal (a `gone` member shows its finished record's ID).
 - `pending`: per recipient, the count of pending pairs, the age of the oldest, and its current reason; `pending: none` otherwise.
-- `keeper`: `running`, `not running`, `hung (last loop <n> s ago), restarted`, or `running version <v>, replacing itself`; `status` calls `ensure_keeper` first (which leaves a stopped team stopped). A keeper with no pane adds `, no pane (run factory.py up)`.
+- `keeper`: `running` (with its version and heartbeat age), `starting`, `not running`, or `could not be checked` with the error. `status` calls `ensure_keeper` first, which leaves a stopped team stopped, and can still report an existing live keeper. A keeper with no pane adds `, no pane (run factory.py up)`. A state permission or read-only error includes the shared read and write access message.
 - `no pane: @x, @y (run factory.py up)` lists live members missing from the layout. For a live member past startup whose harness is still reporting and has no delivered first brief, show the pending first brief’s ID and outcome when one exists. Otherwise print `NAME has no confirmed brief: run factory.py brief --send x`. A layout read failure suppresses pane hints. A damaged log suppresses brief hints.
 - When the log holds uncommitted entries: `log: <n> uncommitted entries (never delivered)`.
 - `operator`: `reachable`, or `not reachable: run factory.py up in the operator's pane`.

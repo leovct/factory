@@ -4058,8 +4058,8 @@ def cmd_say(args):
                       file=sys.stderr)
                 timeout = 0
         except (Problem, HcDown, HcError, LogDamage, OSError) as error:
-            print(f"warning: the keeper is not running ({state_error(state, error)}). Message {ident} is stored and will"
-                  f" be delivered once it runs; run {factory_command('status')}.", file=sys.stderr)
+            print(f"warning: the keeper could not be checked ({state_error(state, error)}). Message {ident} is stored."
+                  f" Run {factory_command('status')} to check delivery.", file=sys.stderr)
             timeout = 0
     try:
         outcomes = wait_outcomes(log, ident, names, offset, timeout)
@@ -5482,8 +5482,8 @@ def _release(cfg, hc, team, state, names, drop):
         try:
             ensure_keeper(cfg, state, hc, view)
         except (Problem, HcDown, HcError, OSError, LogDamage) as error:
-            if access := state_access_error(state, error):
-                print(f"warning: @{name} was released. {access}.", file=sys.stderr)
+            print(f"warning: @{name} was released. The keeper could not be checked ({state_error(state, error)}).",
+                  file=sys.stderr)
         waiting = held_waiting(box, name)
         deferred = [ident for ident in waiting if box.msgs[ident].get("no_wake")]
         if deferred:
@@ -5887,7 +5887,7 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
     try:
         keeper = ensure_keeper(cfg, state, hc, view, force=True)   # also when every member runs: delivery comes back
     except (Problem, HcDown, HcError, OSError, LogDamage) as error:
-        stop_with(f"the keeper could not start: {state_error(state, error)}. No member was started.", 3)
+        stop_with(f"the keeper could not be checked or started ({state_error(state, error)}). No member was started.", 3)
     if not plans:
         _place_team(cfg, state, hc, team, me, keeper, {})
         return
@@ -6249,7 +6249,11 @@ def cmd_status(args):
         records = hc.list(team)
     except HcDown as error:
         stop_with(f"hc is not reachable: {error}")
+    except HcError as error:
+        stop_with(f"keeper: could not be checked (hc refused the status check: {error})")
     except Problem as error:
+        if access := state_access_error(None, error):
+            stop_with(f"keeper: could not be checked ({access})")
         stop_with(f"{error.what}; {error.fix}")
     view, operator = View(records), cfg.operator["name"]
     print(f"factory {VERSION} ({SCRIPT}), hc {'.'.join(map(str, hc.version))}, team {team}")
@@ -6282,9 +6286,12 @@ def cmd_status(args):
             for msg, name in reply_requests(box):
                 if line := reply_status(box, msg, name, waived.get(name, ())):
                     print(line)
-    keeper, keeper_error = None, None
+    keeper_error = None
     try:
         keeper = ensure_keeper(cfg, state, hc, view)
+        if keeper is None and view.keeper is not None:
+            keeper = view.keeper["address"]  # a stopped team can still have a keeper finishing its last tick
+        beat = read_beat(state) if keeper is not None else None
     except (Problem, HcDown, HcError, OSError, LogDamage) as error:
         keeper_error = error
     panes = None
@@ -6292,11 +6299,10 @@ def cmd_status(args):
         doc, _ = hc.doc_get()
         panes = {} if doc is None else blocks(doc)
     if keeper_error is not None:
-        print(f"keeper: not running ({keeper_error})")
+        print(f"keeper: could not be checked ({state_error(state, keeper_error)})")
     elif keeper is None:
         print("keeper: not running")
     else:
-        beat = read_beat(state)
         pane_hint = f", no pane (run {factory_command('up')})" if panes is not None and keeper not in panes else ""
         if beat is None or beat[2] != keeper:
             print(f"keeper: starting ({keeper}){pane_hint}")
@@ -6455,9 +6461,9 @@ def _brief_send_locked(cfg, state, hc, me, names):
                   file=sys.stderr)
             wait = 0
     except (Problem, HcDown, HcError, OSError, LogDamage) as error:
-        print(f"warning: the keeper is not running ({error}); the briefs are stored. Run {factory_command('status')}.",
-              file=sys.stderr)
-        wait = 0                                     # read each outcome once, without waiting for nobody
+        print(f"warning: the keeper could not be checked ({state_error(state, error)}). The briefs are stored."
+              f" Run {factory_command('status')}.", file=sys.stderr)
+        wait = 0                                     # read each outcome once
     deadline = time.monotonic() + wait
     outcomes = wait_briefs(log, box, sent, deadline, deadline)
     for name, (ident, terminal, _) in sent.items():
