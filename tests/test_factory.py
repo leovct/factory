@@ -12029,6 +12029,7 @@ class SkillTextTests(unittest.TestCase):
         self.assertIn("--reply-to", template)
         self.assertIn("at once", template)
         self.assertIn("factory.py drop N", section)
+        self.assertIn("`factory.py waive-reply N --for NAME`", section)           # @reviewer: a replaced reviewer
         role = (factory.SKILL / "roles" / "reviewer.md").read_text()      # @operator on #249: the role agrees
         self.assertIn("separate review, send it only to {operator}", role)
 
