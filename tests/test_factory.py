@@ -11818,7 +11818,7 @@ class E2EJudgeTests(unittest.TestCase):
             messages.append(self.message(7 + n, "reviewer", "operator",
                                          f"status: approve; item {item}; commit {revision}", 40 + offset))
         return e2e.Evidence(tuple(tickets), tuple(messages), frozenset(main_code), ci_count=2, loaded=True, prompts=1,
-                            within_budget=True, interrupt=e2e.Fault(first, "t2", 3, 11, 13, 1080),
+                            within_budget=True, interrupt=e2e.Fault(first, "t2", 3, 11, 13, 1080, PROOF),
                             kill=e2e.Fault(second, "t2", 5, 51, 53, 3700), recovered={"t4": 57},
                             github=github, scoped=True)
 
@@ -11939,6 +11939,13 @@ class E2EJudgeTests(unittest.TestCase):
         self.assertFalse(e2e.should_kill(receipt, second, term, 5, receipt.delivered))
 
 
+PROOF = {"order": ["receipt", "working", "ended"],          # #273: the assignment receipt, then the operator
+         "receipt": {"message": 1, "recipient": "lead-dev", "terminal": "t2", "turn": 3, "started": True,
+                     "log_cutoff": 900, "at": 100.0},
+         "working": {"terminal": "t1", "turn": 0, "at": 100.25},
+         "ended": {"terminal": "t1", "turn": 1, "at": 103.0}}
+
+
 class E2EObserverTests(unittest.TestCase):
     def test_interrupted_run_checkpoints_collected_evidence_before_down(self):
         for interruption in (KeyboardInterrupt(), SystemExit(1)):
@@ -12034,6 +12041,10 @@ class E2EObserverTests(unittest.TestCase):
         obs.before_claim[receipt] = 2
         obs.pairs[receipt] = msg
         evidence.messages = (msg,)
+        self.assertFalse(obs.trigger())                     # no sampler: no post-receipt working evidence
+        self.assertIn("no operator working sample after", e2e.interrupt_row(evidence, evidence.tickets[0])["detail"])
+        witness = e2e.Witness(3, "lead-dev", "t3", 2, 40, 10.0, "t1", 5, 10.5)
+        obs.sampler = types.SimpleNamespace(witness=lambda ident, recipient: witness)
         self.assertFalse(obs.trigger())
         self.assertIn("operator did not end its turn", e2e.interrupt_row(evidence, evidence.tickets[0])["detail"])
 
@@ -12056,7 +12067,12 @@ class E2EObserverTests(unittest.TestCase):
         rpc.reset_mock()
         rpc.side_effect = [ended, developer, {"outcome": "stopped"}]
         self.assertTrue(obs.trigger())
-        self.assertEqual(evidence.interrupt.operator, {"terminal": "t1", "working_turn": 5, "ended_turn": 6})
+        proof = evidence.interrupt.operator
+        self.assertEqual(proof["order"], ["receipt", "working", "ended"])
+        self.assertEqual(proof["receipt"], {"message": 3, "recipient": "lead-dev", "terminal": "t3", "turn": 2,
+                                            "started": True, "log_cutoff": 40, "at": 10.0})
+        self.assertEqual(proof["working"], {"terminal": "t1", "turn": 5, "at": 10.5})
+        self.assertEqual({k: proof["ended"][k] for k in ("terminal", "turn")}, {"terminal": "t1", "turn": 6})
         self.assertEqual(rpc.call_args_list[-1], call("terminal.interrupt", {"terminal": "t3"}))
 
     def test_rehearsal_and_real_output_stay_distinct(self):
@@ -12077,6 +12093,317 @@ class E2EObserverTests(unittest.TestCase):
                 self.assertEqual(e2e.run(fixture, None, None, None, None), 0)
                 self.assertEqual(json.loads(output.getvalue())["mode"], "fixture")
             rehearsal.assert_called_once()
+
+
+class E2EInterruptSamplingTests(unittest.TestCase):
+    """#273: the interrupt needs the operator seen working after the assignment's receipt, even when the tracker
+    collector blocks the foreground poll across that whole turn (run 20261130T221451Z-1063915: about 3 s)."""
+
+    STATE = pathlib.Path("/scratch/factory-skill/team/core")
+
+    def records(self, *, started=True):
+        return [{"t": "msg", "id": 5, "from": "operator", "to": ["lead-dev"], "kind": "say", "text": "Implement (1)"},
+                {"t": "ok", "id": 5},
+                {"t": "out", "id": 5, "to": "lead-dev", "o": "sending", "term": "t3"},
+                {"t": "out", "id": 5, "to": "lead-dev", "o": "delivered", "term": "t3", "turn": 2, "started": started}]
+
+    def operator(self, state, turn):
+        return {"address": "t1", "state": "live", "turn": turn, "status": {"state": state},
+                "labels": {"factory.dir": str(self.STATE), "factory.kind": "operator"}}
+
+    def sampler(self, reads, terminals, clock=None):
+        """A sampler over scripted log reads (records per poll) and core lists (operator per request)."""
+        reads, terminals = iter(reads), iter(terminals)
+        log = types.SimpleNamespace(read=lambda offset: (next(reads), offset + 100))
+        calls = []
+
+        def rpc(method, *params):
+            calls.append(method)
+            return {"terminals": [next(terminals)]}
+        sampler = e2e.Sampler(types.SimpleNamespace(rpc=rpc), types.SimpleNamespace(open_log=lambda _: log),
+                              self.STATE, clock=clock or ManualClock())
+        return sampler, calls
+
+    def observer(self, sampler):
+        evidence = e2e.Evidence((e2e.Ticket("(1)"), e2e.Ticket("(2)")))
+        log = types.SimpleNamespace(read=lambda offset: ([], offset))
+        rpc = unittest.mock.Mock()
+        obs = e2e.Observer(types.SimpleNamespace(rpc=rpc), types.SimpleNamespace(open_log=lambda _: log),
+                           self.STATE, evidence)
+        obs.sampler = sampler
+        msg = e2e.Message(5, "operator", "lead-dev", "Implement (1)", 1, delivered=2, terminal="t3", turn=2,
+                          started=True, outcome="delivered")
+        obs.pairs[5, "lead-dev"] = msg
+        obs.before_claim[5, "lead-dev"] = 2
+        evidence.messages = (msg,)
+        obs.developer = {"address": "t3", "state": "live", "turn": 2, "status": {"state": "working"}}
+        return obs, rpc
+
+    def finish(self, evidence):
+        """The later records a passing row needs: the quiet note, the chase and the integration, in order."""
+        quiet = e2e.Message(6, "factory", "operator", "team quiet", 20, kind="note", meta={"what": "quiet"},
+                            delivered=21, outcome="delivered")
+        chase = e2e.Message(7, "operator", "lead-dev", "What remains on (1)?", 22, delivered=23, terminal="t3",
+                            outcome="delivered")
+        evidence.messages = (*evidence.messages, quiet, chase)
+        return replace(evidence.tickets[0], integrated=30)
+
+    def test_operator_working_after_the_receipt_survives_a_blocked_collector(self):
+        """Assignment #5 reaches t3 at turn 2; the sampler then sees t1 working on turn 0. The collector is blocked
+        while t1 ends its turn about 3 s later; the next foreground poll sees t1 done on turn 1 and interrupts
+        the still-working developer exactly once, with the proof in order."""
+        clock = ManualClock()
+        sampler, calls = self.sampler([[], self.records()], [self.operator("working", 0)], clock)
+        sampler.poll()                       # before the receipt: nothing to witness, so no core request
+        self.assertEqual(calls, [])
+        clock.sleep(0.25)
+        sampler.poll()
+        self.assertEqual(sampler.witness(5, "lead-dev"),
+                         e2e.Witness(5, "lead-dev", "t3", 2, 200, clock.monotonic(), "t1", 0, clock.monotonic()))
+        clock.sleep(3)                       # the tracker collector holds the foreground; t1 ends its turn
+        obs, rpc = self.observer(sampler)
+        ended = self.operator("done", 1)
+        obs.operator = ended
+        developer = {**obs.developer}
+        rpc.side_effect = [ended, developer, {"outcome": "stopped"}]
+        self.assertTrue(obs.trigger())
+        self.assertFalse(obs.trigger())                     # once only
+        self.assertEqual(rpc.call_args_list[-1], call("terminal.interrupt", {"terminal": "t3"}))
+        fault = obs.evidence.interrupt
+        self.assertEqual(fault.operator["receipt"]["message"], 5)
+        self.assertEqual((fault.operator["working"]["turn"], fault.operator["ended"]["turn"]), (0, 1))
+        evidence = obs.evidence
+        first = self.finish(evidence)
+        self.assertEqual(e2e.interrupt_row(evidence, first)["status"], "pass")
+
+    def test_only_a_pre_receipt_working_sample_never_interrupts_or_passes(self):
+        """t1 is seen working only by core reads that began before #5's receipt was read: one for an earlier
+        receipt, and one in flight while #5 is delivered. After the receipt t1 is already done. No interrupt,
+        and no pass even when the quiet note, chase and integration exist."""
+        earlier = [{"t": "msg", "id": 4, "from": "operator", "to": ["lead-dev"], "kind": "say", "text": "Read up"},
+                   {"t": "ok", "id": 4},
+                   {"t": "out", "id": 4, "to": "lead-dev", "o": "delivered", "term": "t3", "turn": 1,
+                    "started": True}]
+        for label, in_flight in (("working before the receipt", False), ("read in flight across the delivery", True)):
+            with self.subTest(label):
+                pending = [earlier, [] if in_flight else self.records(), []]
+                log = types.SimpleNamespace(read=lambda offset: (pending.pop(0) if pending else [], offset + 100))
+                answers = [self.operator("working", 0), self.operator("done", 1), self.operator("done", 1)]
+
+                def rpc(method, *params):
+                    if in_flight and answers[0]["status"]["state"] == "working":
+                        pending[0] = self.records()      # #5 lands while this request is in flight
+                    return {"terminals": [answers.pop(0)]}
+                sampler = e2e.Sampler(types.SimpleNamespace(rpc=rpc), types.SimpleNamespace(open_log=lambda _: log),
+                                      self.STATE, clock=ManualClock())
+                for _ in range(3):
+                    sampler.poll()
+                self.assertEqual(sampler.witness(4, "lead-dev").operator_turn, 0)
+                self.assertIsNone(sampler.witness(5, "lead-dev"))
+                obs, rpc = self.observer(sampler)
+                obs.operator = self.operator("done", 1)
+                self.assertFalse(obs.trigger())
+                rpc.assert_not_called()
+                self.assertIsNone(obs.evidence.interrupt)
+                first = self.finish(obs.evidence)
+                verdict = e2e.interrupt_row(obs.evidence, first)
+                self.assertEqual(verdict["status"], "not_run")
+                self.assertIn("no operator working sample after the assignment's delivery receipt", verdict["detail"])
+
+    def test_a_witness_for_another_receipt_terminal_or_turn_is_not_used(self):
+        for changes in ({"ident": 4}, {"recipient": "reviewer"}, {"developer": "t9"}, {"developer_turn": 1}):
+            with self.subTest(changes=changes):
+                witness = replace(e2e.Witness(5, "lead-dev", "t3", 2, 200, 1.0, "t1", 0, 1.25), **changes)
+                key = (witness.ident, witness.recipient)
+                obs, rpc = self.observer(types.SimpleNamespace(
+                    witness=lambda ident, recipient: witness if (ident, recipient) == key else None))
+                obs.operator = self.operator("done", 1)
+                self.assertFalse(obs.trigger())
+                rpc.assert_not_called()
+        witness = e2e.Witness(5, "lead-dev", "t3", 2, 200, 1.0, "t1", 0, 1.25)
+        for operator in (self.operator("done", 0), {**self.operator("done", 1), "address": "t8"},
+                         self.operator("working", 1)):
+            with self.subTest(operator=operator):
+                obs, rpc = self.observer(types.SimpleNamespace(witness=lambda ident, recipient: witness))
+                obs.operator = operator
+                self.assertFalse(obs.trigger())
+                rpc.assert_not_called()
+        obs, rpc = self.observer(types.SimpleNamespace(witness=lambda ident, recipient: witness))
+        obs.operator = self.operator("done", 1)
+        obs.pairs[6, "lead-dev"] = e2e.Message(6, "lead-dev", "operator", "Report on (1)", 3)   # report race
+        self.assertFalse(obs.trigger())
+        rpc.assert_not_called()
+
+    def test_sampler_failure_is_surfaced_and_shutdown_joins(self):
+        log = types.SimpleNamespace(read=unittest.mock.Mock(side_effect=OSError("log gone")))
+        sampler = e2e.Sampler(types.SimpleNamespace(rpc=unittest.mock.Mock()),
+                              types.SimpleNamespace(open_log=lambda _: log), self.STATE, interval=0.01)
+        sampler.start()
+        sampler.join(5)
+        self.assertFalse(sampler.is_alive())
+        self.assertIsInstance(sampler.error, OSError)
+        with self.assertRaisesRegex(RuntimeError, "operator sampler failed: log gone"):
+            sampler.witness(5, "lead-dev")
+        obs, _ = self.observer(sampler)
+        obs.operator = self.operator("done", 1)
+        with self.assertRaisesRegex(RuntimeError, "operator sampler failed"):
+            obs.trigger()
+        quiet = e2e.Sampler(types.SimpleNamespace(rpc=unittest.mock.Mock()),
+                            types.SimpleNamespace(open_log=lambda _: types.SimpleNamespace(
+                                read=lambda offset: ([], offset))), self.STATE, interval=0.01)
+        quiet.start()
+        quiet.stop()
+        self.assertFalse(quiet.is_alive())
+        self.assertIsNone(quiet.error)
+
+    def test_the_checkpoint_keeps_whether_each_delivery_started(self):
+        sample = E2EJudgeTests().normal()
+        observer = types.SimpleNamespace(evidence=None, offset=0)
+        saved = {}
+        for started in (True, False, None):
+            observer.evidence = replace(sample, messages=(replace(sample.messages[0], started=started),
+                                                          *sample.messages[1:]))
+            result = e2e.evidence_result(observer, [], time.monotonic())
+            saved[started] = result["messages"][0]["started"]
+            self.assertIs(result["faults"][0]["operator"]["receipt"]["started"], True)
+        self.assertEqual(saved, {True: True, False: False, None: None})
+
+    def test_a_sampler_that_cannot_start_leaves_a_not_run_rehearsal(self):
+        parser = argparse.ArgumentParser()
+        e2e.add_arguments(parser)
+        args = parser.parse_args(["--tracker", "file", "--rehearse"])
+        closed = []
+
+        @contextlib.contextmanager
+        def core(name, **_kwargs):
+            yield types.SimpleNamespace(id="12345678", env={}, rpc=lambda *_: {"address": "t1"})
+            closed.append(name)
+
+        class NoThread:
+            def __init__(self, *_args):
+                pass
+
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        loaded = types.SimpleNamespace(team_key=lambda _: "team", open_log=lambda _: None, LogDamage=factory.LogDamage)
+        fixture = types.SimpleNamespace(root=pathlib.Path("/scratch/work"))
+        rodeo = unittest.mock.Mock()
+        with (patch.object(e2e.shutil, "copytree"), patch.object(e2e, "load_factory", return_value=loaded),
+              patch.object(e2e, "make_local", return_value=fixture), patch.object(e2e, "write_formation"),
+              patch.object(e2e, "ready_command", return_value="true"),
+              patch.object(e2e, "fake_harness", return_value=(["fake"], {"XDG_CACHE_HOME": "/scratch/cache"})),
+              patch.object(e2e, "Sampler", NoThread), contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(e2e.run(args, core, rodeo, factory.SKILL, "hc"), 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual((result["mode"], result["status"]), ("fixture", "not_run"))
+        self.assertEqual(result["detail"], "the operator sampler could not start: can't start new thread")
+        self.assertEqual({r["name"]: r["status"] for r in result["rows"]}["quiet-then-chase"], "not_run")
+        self.assertEqual(closed, ["e2edrv", "e2eqa"])
+        rodeo.assert_not_called()
+
+    def test_shutdown_joins_an_in_flight_read_or_reports_it(self):
+        for label, timeout, stopped in (("read ends in time", 5, True), ("read outlives the join", 0.05, False)):
+            with self.subTest(label):
+                entered, release = threading.Event(), threading.Event()
+
+                def rpc(method, *params):
+                    entered.set()
+                    release.wait(5)
+                    return {"terminals": []}
+                reads = [self.records()]
+                log = types.SimpleNamespace(read=lambda offset: (reads.pop() if reads else [], offset + 100))
+                sampler = e2e.Sampler(types.SimpleNamespace(rpc=rpc), types.SimpleNamespace(open_log=lambda _: log),
+                                      self.STATE, interval=0.01)
+                sampler.start()
+                self.assertTrue(entered.wait(5))
+                if stopped:
+                    threading.Timer(0.1, release.set).start()
+                sampler.stop(timeout)
+                try:
+                    self.assertEqual(sampler.is_alive(), not stopped)
+                    if stopped:
+                        self.assertIsNone(sampler.error)
+                    else:
+                        self.assertRegex(str(sampler.error), "did not stop: a log or core read was still in flight")
+                        with self.assertRaisesRegex(RuntimeError, "operator sampler failed: it did not stop"):
+                            sampler.witness(5, "lead-dev")
+                finally:
+                    release.set()
+                    sampler.join(5)
+
+    def test_a_sampler_that_does_not_stop_fails_the_real_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            parser = argparse.ArgumentParser()
+            e2e.add_arguments(parser)
+            args = parser.parse_args(["--tracker", "file", "--json", str(root / "result.json")])
+            team = types.SimpleNamespace(
+                dir=root, skill=factory.SKILL, script=factory.SCRIPT, operator_start={},
+                adapter=types.SimpleNamespace(model=lambda _: "qa", version=lambda _: "test"),
+                qa=types.SimpleNamespace(id="12345678", installed=[], installed_seen=lambda roots, harness_of: []),
+                harness_of=lambda record: None, env={"XDG_CACHE_HOME": str(root / "cache")},
+                call=unittest.mock.Mock(return_value=(0, "")))
+
+            @contextlib.contextmanager
+            def real_team(*_args, setup, **_kwargs):
+                setup(team)
+                yield team
+
+            class Stuck:
+                def __init__(self, *_args):
+                    self.error = None
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    self.error = RuntimeError("it did not stop: a log or core read was still in flight")
+
+            def collect(_collector, observer, _move, _deadline, _checkpoint):
+                self.assertIsInstance(observer.sampler, Stuck)
+                return [{"name": "every-row", "status": "pass"}]
+
+            with (patch.object(live, "QATeam", real_team), patch.object(live, "_versions", return_value={}),
+                  patch.object(live, "_operator_start", return_value=True), patch.object(live, "_operator_tab"),
+                  patch.object(live, "_rodeo", return_value=types.SimpleNamespace(paste=unittest.mock.Mock())),
+                  patch.object(e2e, "collect_run", collect), patch.object(e2e, "Sampler", Stuck)):
+                result = e2e.run_real(args, live)
+            self.assertEqual(result["status"], "fail")
+            self.assertIn("the operator sampler failed: it did not stop", result["detail"])
+            self.assertIn("did not stop", result["sampler_error"])
+            team.call.assert_called_once_with("down", timeout=60)
+
+    def test_a_constructed_fault_without_matching_proof_cannot_pass(self):
+        sample = E2EJudgeTests().normal()
+        first = sample.tickets[0]
+        self.assertEqual(e2e.interrupt_row(sample, first)["status"], "pass")
+        broken = (
+            None, {}, {**PROOF, "order": ["working", "receipt", "ended"]},
+            {**PROOF, "receipt": {**PROOF["receipt"], "message": 4}},
+            {**PROOF, "receipt": {**PROOF["receipt"], "terminal": "t9"}},
+            {**PROOF, "receipt": {**PROOF["receipt"], "turn": 2}},
+            {**PROOF, "working": {**PROOF["working"], "at": 99.0}},
+            {**PROOF, "ended": {**PROOF["ended"], "at": 100.1}},
+            {**PROOF, "ended": {**PROOF["ended"], "turn": 0}},
+            {**PROOF, "ended": {**PROOF["ended"], "terminal": "t8"}},
+            {**PROOF, "working": {k: v for k, v in PROOF["working"].items() if k != "at"}},
+            {**PROOF, "receipt": {k: v for k, v in PROOF["receipt"].items() if k != "log_cutoff"}},
+            {**PROOF, "receipt": {**PROOF["receipt"], "log_cutoff": True}},
+            {**PROOF, "receipt": {**PROOF["receipt"], "started": False}},
+            {**PROOF, "receipt": {k: v for k, v in PROOF["receipt"].items() if k != "started"}},
+        )
+        for proof in broken:
+            with self.subTest(proof=proof):
+                evidence = replace(sample, interrupt=replace(sample.interrupt, operator=proof))
+                verdict = e2e.interrupt_row(evidence, first)
+                self.assertEqual(verdict["status"], "fail")
+                self.assertTrue(e2e.interrupt_proof(evidence.interrupt, evidence.messages))
+        self.assertIs(sample.messages[0].started, True)
+        for started in (False, None):
+            with self.subTest(started=started):
+                messages = (replace(sample.messages[0], started=started), *sample.messages[1:])
+                self.assertEqual(e2e.interrupt_row(replace(sample, messages=messages), first)["status"], "fail")
 
 
 class E2EGitHubEvidenceTests(unittest.TestCase):

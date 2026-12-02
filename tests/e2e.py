@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from urllib.parse import urlencode
@@ -155,6 +156,20 @@ class Fault:
 
 
 @dataclass(frozen=True)
+class Witness:
+    """An operator seen working, from a core request made after an assignment's delivery receipt was read (#273)."""
+    ident: int
+    recipient: str
+    developer: str
+    developer_turn: int
+    log_cutoff: int
+    receipt_at: float
+    operator: str
+    operator_turn: int
+    working_at: float
+
+
+@dataclass(frozen=True)
 class Ticket:
     item: str
     planned: int | None = None
@@ -261,10 +276,38 @@ def is_note(message, what):
     return message.sender == "factory" and message.kind == "note" and message.meta.get("what") == what
 
 
+def interrupt_proof(fault, messages):
+    """Why a fired interrupt lacks its #273 proof (the assignment's receipt, then the operator working, then the same
+    operator's later turn), or None when the proof is complete and consistent."""
+    proof = fault.operator if isinstance(fault.operator, dict) else {}
+    receipt, working, ended = (proof.get(key) if isinstance(proof.get(key), dict) else None
+                               for key in ("receipt", "working", "ended"))
+    if not (receipt and working and ended) or proof.get("order") != ["receipt", "working", "ended"]:
+        return "the interrupt has no recorded operator working sample after the assignment's delivery receipt"
+    msg = next((m for m in messages if m.ident == receipt.get("message") and m.recipient == receipt.get("recipient")),
+               None)
+    times = [step.get("at") for step in (receipt, working, ended)]
+    turns = [step.get("turn") for step in (receipt, working, ended)]
+    cutoff = receipt.get("log_cutoff")
+    consistent = (
+        msg is not None and assignment(msg, fault.item) and msg.started is True and receipt.get("started") is True
+        and msg.delivered == fault.assignment
+        and type(cutoff) is int and cutoff > 0
+        and msg.terminal == receipt.get("terminal") == fault.terminal and msg.turn == turns[0] == fault.turn
+        and working.get("terminal") is not None and working.get("terminal") == ended.get("terminal")
+        and all(type(turn) is int for turn in turns) and turns[2] > turns[1]
+        and all(isinstance(at, (int, float)) and not isinstance(at, bool) for at in times)
+        and times[0] <= times[1] <= times[2])
+    return None if consistent else "the interrupt's receipt, operator working and turn-end observations do not match"
+
+
 def interrupt_row(evidence, first):
     fault = evidence.interrupt
     if fault is None:
         return row("quiet-then-chase", "not_run", detail=evidence.interrupt_wait_reason or "interrupt trigger did not fire")
+    problem = interrupt_proof(fault, evidence.messages)
+    if problem:
+        return row("quiet-then-chase", False, detail=problem)
     note = next((msg for msg in evidence.messages if is_note(msg, "quiet") and msg.recipient == "operator"
                  and ordered(fault.order, msg.committed, msg.delivered)), None)
     report = next((msg for msg in evidence.messages if msg.sender == "lead-dev" and names_item(msg, fault.item)
@@ -359,7 +402,7 @@ class Observer:
         self.pairs = {}
         self.baselines = {}
         self.before_claim = {}
-        self.operator_turns = {}
+        self.sampler = None                  # the #273 witness source; without one no interrupt is proved
         self.developer = None
         self.operator = None
         self.member_working = False
@@ -419,6 +462,17 @@ class Observer:
                     self.developer = term
         return records
 
+    def witness(self, msg):
+        """The sampler's witness for this receipt, only when it names the same developer terminal and turn."""
+        found = self.sampler.witness(msg.ident, msg.recipient) if self.sampler is not None else None
+        if found is None or found.developer != msg.terminal or found.developer_turn != msg.turn:
+            return None
+        return found
+
+    def witnessed(self, item):
+        msg = next((msg for msg in reversed(self.evidence.messages) if assignment(msg, item)), None)
+        return msg is not None and self.witness(msg) is not None
+
     def trigger(self, *, kill=False):
         term = self.developer
         if term is None:
@@ -438,9 +492,8 @@ class Observer:
                 return False
         else:
             operator = self.operator
-            if operator and (operator.get("status") or {}).get("state") == "working":
-                self.operator_turns.setdefault(msg.ident, (operator["address"], operator["turn"]))
-            operator_before = self.operator_turns.get(msg.ident)
+            witness = self.witness(msg)
+            operator_before = (witness.operator, witness.operator_turn) if witness is not None else None
             operator_ended = operator_ended_turn(operator, operator_before)
             reported = any(p.sender == "lead-dev" and names_item(p, ticket.item) and p.committed > msg.committed
                            for p in self.pairs.values())
@@ -448,7 +501,7 @@ class Observer:
                 if not operator_ended:
                     evidence.interrupt_wait_reason = (
                         "operator did not end its turn while the developer worked on the assignment"
-                        if operator_before else "operator turn end after assignment delivery was not observed")
+                        if operator_before else "no operator working sample after the assignment's delivery receipt")
                 elif pending:
                     evidence.interrupt_wait_reason = "message pending for the operator or developer"
                 else:
@@ -459,8 +512,13 @@ class Observer:
             operator = self.qa.rpc("terminal.get", {"terminal": operator["address"]})
             if not operator_ended_turn(operator, operator_before):
                 return False
-            operator_transition = {"terminal": operator["address"], "working_turn": operator_before[1],
-                                   "ended_turn": operator["turn"]}
+            operator_transition = {
+                "order": ["receipt", "working", "ended"],
+                "receipt": {"message": witness.ident, "recipient": witness.recipient, "terminal": witness.developer,
+                            "turn": witness.developer_turn, "started": msg.started, "log_cutoff": witness.log_cutoff,
+                            "at": witness.receipt_at},
+                "working": {"terminal": witness.operator, "turn": witness.operator_turn, "at": witness.working_at},
+                "ended": {"terminal": operator["address"], "turn": operator["turn"], "at": time.monotonic()}}
         address = term["address"]
         # Recheck the address and turn immediately before the mutation.
         current = self.qa.rpc("terminal.get", {"terminal": address})
@@ -481,6 +539,70 @@ class Observer:
                 raise RuntimeError(f"interrupt on the assigned terminal returned {result['outcome']}")
             evidence.interrupt = fault
         return True
+
+
+class Sampler(threading.Thread):
+    """Read-only, beside the collector (#273): for each started delivery of an operator's say to lead-dev, the first
+    live operator `working` sample from a core request made after that receipt was read. It reads the log with its
+    own offset, never mutates the observer, and never interrupts; a slow tracker collector cannot hide the sample."""
+
+    STOP_SECONDS = 30                         # longer than a core request's own timeout
+
+    def __init__(self, qa, factory, state, interval=0.25, clock=time):
+        super().__init__(daemon=True)
+        self.qa, self.state, self.interval, self.clock = qa, state, interval, clock
+        self.log = factory.open_log(state)
+        self.offset, self.records, self.receipts, self.witnesses = 0, {}, {}, {}
+        self.lock, self.halt, self.error = threading.Lock(), threading.Event(), None
+
+    def poll(self):
+        records, self.offset = self.log.read(self.offset)
+        read_at = self.clock.monotonic()
+        for rec in records:
+            if rec["t"] == "msg":
+                self.records[rec["id"]] = rec
+            elif (rec["t"] == "out" and rec["o"] == "delivered" and rec.get("started") is True
+                  and rec["to"] == "lead-dev" and type(rec.get("turn")) is int):
+                original = self.records.get(rec["id"]) or {}
+                if original.get("from") == "operator" and original.get("kind") == "say":
+                    self.receipts.setdefault((rec["id"], rec["to"]),
+                                             (rec.get("term"), rec["turn"], self.offset, read_at))
+        waiting = [key for key in self.receipts if key not in self.witnesses]
+        if not waiting:
+            return
+        asked = self.clock.monotonic()            # the request starts after every receipt above was read
+        for term in self.qa.rpc("terminal.list")["terminals"]:
+            labels = term.get("labels") or {}
+            if (term.get("state") == "live" and labels.get("factory.dir") == str(self.state)
+                    and labels.get("factory.kind") == "operator" and type(term.get("turn")) is int
+                    and (term.get("status") or {}).get("state") == "working"):
+                with self.lock:
+                    for key in waiting:
+                        developer, turn, cutoff, read_at = self.receipts[key]
+                        self.witnesses[key] = Witness(*key, developer, turn, cutoff, read_at, term["address"],
+                                                      term["turn"], asked)
+                break
+
+    def run(self):
+        try:
+            while not self.halt.wait(self.interval):
+                self.poll()
+        except Exception as error:             # noqa: BLE001 -- surfaced by the foreground through witness()
+            self.error = error
+
+    def witness(self, ident, recipient):
+        if self.error is not None:
+            raise RuntimeError(f"the operator sampler failed: {self.error}") from self.error
+        with self.lock:
+            return self.witnesses.get((ident, recipient))
+
+    def stop(self, timeout=None):
+        """Stop and join before the final checkpoint. A read still in flight after the timeout is an error."""
+        self.halt.set()
+        if self.is_alive():
+            self.join(self.STOP_SECONDS if timeout is None else timeout)
+        if self.is_alive() and self.error is None:
+            self.error = RuntimeError("it did not stop: a log or core read was still in flight")
 
 
 CODE_PATHS = ("calc", "tests", "ci.sh")
@@ -1167,8 +1289,8 @@ class Rehearsal:
         self.wait_for(lambda: self.observer.operator and self.observer.operator["status"]["state"] == "working",
                       "operator working turn")
         self.factory("say", "lead-dev", f"Implement {item}\nFAKE: works_forever")
-        self.wait_for(lambda: self.observer.trigger() or self.observer.operator_turns,
-                      "first assignment while the operator is working")
+        self.wait_for(lambda: self.observer.trigger() or self.observer.witnessed(item),
+                      "operator seen working after the first assignment's receipt")
         release.touch()
         self.wait_for(self.observer.trigger, "first assignment after the operator ends its turn")
         self.wait_for(lambda: self.note("quiet", self.evidence.interrupt.order), "quiet note after interrupt")
@@ -1226,6 +1348,14 @@ def rehearse(args, core, rodeo, skill, hc):
             evidence = Evidence(tuple(Ticket(f"({n})") for n in range(1, 2 if args.empty else 4)),
                                 empty=args.empty, rehearsal=True)
             observer = Observer(qa, factory, state, evidence)
+            if not args.empty:
+                try:
+                    observer.sampler = Sampler(qa, factory, state)
+                    observer.sampler.start()
+                except (RuntimeError, OSError, factory.LogDamage) as error:   # e.g. no thread could be started
+                    result.update(status="not_run", detail=f"the operator sampler could not start: {error}",
+                                  rows=judge(evidence), faults=[])
+                    return result
             started = time.monotonic()
             driver = Rehearsal(fixture, observer, term, {**qa.env, **env}, started + budget * 60)
             view = None
@@ -1239,6 +1369,10 @@ def rehearse(args, core, rodeo, skill, hc):
             except (RuntimeError, subprocess.SubprocessError, factory.LogDamage) as error:
                 result["error"] = str(error)
             finally:
+                if observer.sampler is not None:
+                    observer.sampler.stop()
+                    if observer.sampler.error is not None:
+                        result["sampler_error"] = str(observer.sampler.error)
                 faults = [asdict(fault) for fault in (evidence.interrupt, evidence.kill) if fault is not None]
                 result.update(rows=judge(evidence), faults=faults, elapsed_seconds=round(time.monotonic() - started, 2),
                               factory_version=factory.VERSION, hc_version=qa.hello()["version"])
@@ -1248,7 +1382,7 @@ def rehearse(args, core, rodeo, skill, hc):
                     driver.factory("down", allow=(0, 1, 2))
                 except (RuntimeError, subprocess.SubprocessError) as error:
                     result["teardown_error"] = str(error)
-    result["status"] = ("pass" if "error" not in result and "teardown_error" not in result and
+    result["status"] = ("pass" if not {"error", "teardown_error", "sampler_error"} & result.keys() and
                         all(r["status"] in {"pass", "measured"} for r in result["rows"]) else "fail")
     return result
 
@@ -1300,7 +1434,7 @@ def evidence_result(observer, rows, started):
             "faults": [asdict(fault) for fault in (evidence.interrupt, evidence.kill) if fault is not None],
             "messages": [{"id": msg.ident, "kind": msg.kind, "sender": msg.sender, "recipient": msg.recipient,
                           "outcome": msg.outcome, "committed": msg.committed, "delivered": msg.delivered,
-                          "terminal": msg.terminal, "turn": msg.turn,
+                          "terminal": msg.terminal, "turn": msg.turn, "started": msg.started,
                           "items": [ticket.item for ticket in evidence.tickets if names_item(msg, ticket.item)]}
                          for msg in evidence.messages],
             "log_offset": observer.offset, "owner_inputs": evidence.prompts}
@@ -1385,8 +1519,12 @@ def run_real(args, live):
             prompt = (f"Read {team.skill / 'SKILL.md'} and follow it. Use {team.script} for all Factory commands. "
                       "You are the operator of the team in this repository. Run up, then work through every ready "
                       "item in the tracker as FACTORY.md says until none is left. I am away: do not wait for me.")
+            if not args.empty:
+                observer.sampler = Sampler(team.qa, factory, state)
             started = time.monotonic()
             try:
+                if observer.sampler is not None:
+                    observer.sampler.start()
                 view.paste(prompt)
                 evidence.prompts = 1
                 result["status"] = "running"
@@ -1398,6 +1536,12 @@ def run_real(args, live):
                     factory.LogDamage) as error:
                 result.update(status="fail", detail=str(error))
             finally:
+                if observer.sampler is not None:
+                    observer.sampler.stop()
+                    if observer.sampler.error is not None:
+                        result["sampler_error"] = str(observer.sampler.error)
+                        if result["status"] in {"running", "pass"}:
+                            result.update(status="fail", detail=f"the operator sampler failed: {observer.sampler.error}")
                 if result["status"] == "running":
                     result.update(status="fail", detail="the runner ended the run before a verdict")
                 checkpoint(judge(evidence))
