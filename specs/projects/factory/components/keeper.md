@@ -136,7 +136,9 @@ Applying the action:
 
 The keeper uses `pane_message(msg, recipient)` after claiming the selected copies. The header carries the log ID, bare sender name, recipient and original UTC time. Notes start with `[factory note]` and omit the sender. The body is unchanged except for a final newline if it had none (§8.1). `_send` calls `hc.send(term, wire)`, or `hc.send(term, wire, "idle")` for O6 and M7, with no reply timeout, then puts `(name, ids, term, result_or_exception)` on `results`.
 
-The view is at most a few milliseconds old when `hc.send` is called: the "checked right before each send" of §8.2. The known limit (a harness that quits during `draft_wait`) is `hc`'s.
+For tagged review requests (#247), the keeper samples each encountered `refs/heads/<branch>` in the team repository before taking the claim lock. The lookups share a one-second deadline for that attempt. The keeper uses the same sample for the batch budget and the pane text. A different tip adds both full IDs to the envelope, and an unavailable lookup says it couldn't check. The lookup uses local refs with lazy fetching disabled. Each recipient's later attempt samples again. A squash merge can leave the sampled branch unchanged.
+
+Without a ref lookup, the view is at most a few milliseconds old when `hc.send` is called, as described in §8.2. The known limit (a harness that quits during `draft_wait`) is `hc`'s.
 
 ## 4. Handling a send result
 

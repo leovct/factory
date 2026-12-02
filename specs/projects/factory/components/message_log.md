@@ -30,6 +30,7 @@ Durable storage for every message and every per-recipient outcome (§8.5–8.7):
 | `text` | str | Exactly as written by the sender; never changed |
 | `file` | str or absent | Absolute path given with `--file` |
 | `replaces` | list[int] or absent | `say --replaces` (#243): distinct positive message ids this message replaces, each stored once. A number that is not an earlier committed `say` is ignored on replay, never damage, so a stale reference cannot make the log unreadable. See `replaced_by` under Derived facts |
+| `review_branch`, `review_commit` | str or absent | Paired fields on an ordinary `say` (#247). The branch is a short local name and the commit is a full 40- or 64-digit hexadecimal ID, stored in lowercase. Replay validates their format. Git is checked at delivery. |
 | `meta` | object or absent | Notes, and the cancel notice: a `say` with exactly `{"what": "cancel"}` passes a member's hold (#244). For notes see [keeper.md](keeper.md) §5–6; `held` (with `about` and `since`, the hold's time) is the note about a held member left idle. `what` is `blocked:<kind>`, `error`, `exit`, `quiet` or `ready`; `about`, `term` and `since` (the state's `status_ms`) identify a member note; `turns` is a quiet note's snapshot; `digest` a ready note's |
 
 `ok` is the **commit record**: `{"t":"ok","id":N}`, written directly after message N by the same writer in the same lock section. A message exists for delivery, for `inbox` and for every derived fact only once its `ok` record is in the log. A `msg` without one is an *uncommitted entry*: its id is used up, it is never delivered, and `status` counts such entries.
@@ -84,7 +85,9 @@ class Log:
         # LOCK_SH. Refresh a full box from its proven log lineage, or rebuild it when the lineage changed.
     def add(self, sender: str, to: list[str], text: str, kind: str = "say", file: str | None = None,
             meta: dict | None = None, replaces: list[int] | None = None,
-            guard: tuple["Box", Callable[["Box"], str | None]] | None = None) -> tuple[int, int, str | None]
+            guard: tuple["Box", Callable[["Box"], str | None]] | None = None, *,
+            needs_reply: bool = False, no_wake: bool = False, reply_to: list[int] | None = None,
+            review_branch: str | None = None, review_commit: str | None = None) -> tuple[int, int, str | None]
         # LOCK_EX. Validates the prefix, allocates the id, appends msg then ok. Returns (id, offset after the ok record, warning or None).
         # guard (box, check): before anything is written, box is refreshed under the lock and check(box) runs on it; a problem
         # is ValueError and nothing is stored, so a reference judged on an older read cannot slip past a repair or an append.

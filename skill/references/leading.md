@@ -37,6 +37,8 @@ Ask a question with `factory.py say reviewer --needs-reply --file /tmp/question.
 
 Use ordinary messages for blockers, decisions, handoffs and requests. A routine tracker update can stay on the tracker or be sent with `factory.py say operator --no-wake --file /tmp/update.md`. A deferred update is readable in the inbox. Its number and sender may be listed with the next ordinary delivery. Use the printed lookup for the full text.
 
+For a review request, use `factory.py say reviewer --review-branch peter/247 --review-commit "$full_commit" --file review.md`, with the short local branch name and full commit ID. Factory reads the team repository's local branch during delivery. A warning reports both commits if the branch moved, or says it couldn't check. Git reads stay local. A squash merge can leave the branch unchanged, so this check cannot detect it. Ask the reviewer to name the exact commit in their verdict.
+
 Check the reported tests before accepting work. `say` prints a message ID and one outcome per recipient.
 
 | Outcome | Action |

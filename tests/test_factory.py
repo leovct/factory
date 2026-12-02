@@ -1999,6 +1999,8 @@ class MessagingArgumentsTests(unittest.TestCase):
                    (["--replaces", "7", "--replaces", "9"], "replaces", [7, 9]),
                    (["--needs-reply"], "needs_reply", True),
                    (["--reply-to", "4"], "reply_to", [4]),
+                   (["--review-branch", "peter/topic"], "review_branch", "peter/topic"),
+                   (["--review-commit", "b" * 40], "review_commit", "b" * 40),
                    (["--no-wake"], "no_wake", True)]
         for flags, attribute, value in options:
             for argv in ([*flags, *names, message], [*names, *flags, message], [*names, message, *flags]):
@@ -2066,6 +2068,191 @@ class MessagingArgumentsTests(unittest.TestCase):
                     self.assertRegex(output, rf"^usage: .* {command} ")
                     if command == "say" and code:
                         self.assertIn("unrecognized arguments: --cwd", output)
+
+
+@fake_only
+@unittest.skipUnless(GIT, "requires git")
+class ReviewRequestTests(TeamCase):
+    branch = "peter/topic"
+
+    def setUp(self):
+        super().setUp()
+        self.git("init", "-q", "-b", "main")
+        self.base = self.commit("initial")
+        self.git("branch", self.branch)
+        self.operator, _ = self.terminal("operator", kind="operator")
+        self.reviewer, _ = self.terminal("reviewer", status="blocked")
+        self.briefed("reviewer", self.reviewer)
+        self.beat = (1, factory.VERSION, "keeper", 0.0)
+        self.enterContext(patch.object(factory, "read_beat", lambda state: self.beat))
+        self.enterContext(patch.object(factory, "ensure_keeper", return_value="keeper"))
+        self.enterContext(patch.object(factory, "SAY_WAIT", 0))
+
+    def git(self, *args):
+        env = {**self.env.env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        return subprocess.run([GIT, "-C", str(self.root), *args], check=True, capture_output=True,
+                              text=True, env=env).stdout.strip()
+
+    def commit(self, message):
+        self.git("-c", "user.name=QA", "-c", "user.email=qa@example.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "-m", message, "--allow-empty")
+        return self.git("rev-parse", "HEAD")
+
+    def review_flags(self, commit=None):
+        return ["--review-branch", self.branch, "--review-commit", commit or self.base]
+
+    def submit(self, *argv):
+        code, out, err = self.say(self.operator, *argv)
+        self.assertEqual(code, 0, out + err)
+        return int(out.splitlines()[0].split()[-1])
+
+    def deliver(self):
+        self.keeper.tick()
+        self.run_jobs()
+        self.keeper.tick()
+
+    def test_queued_requests_recheck_for_each_recipient_and_keep_the_body(self):
+        lead, _ = self.terminal("lead-dev", status="blocked")
+        self.briefed("lead-dev", lead)
+        body = "Review the original change."
+        ident = self.submit("reviewer,lead-dev", *self.review_flags(self.base.upper()), body)
+        self.deliver()
+        self.assertEqual(self.outcome(ident, "reviewer")["why"], "blocked")
+
+        tip = self.commit("new branch tip")
+        self.git("update-ref", f"refs/heads/{self.branch}", tip)
+        self.fake.set_status(self.reviewer, "idle")
+        self.deliver()
+        wire, = self.inputs(self.reviewer, None)
+        self.assertIn(f"Review warning: local branch {self.branch} now points to {tip} (requested {self.base}).", wire)
+        self.assertTrue(wire.endswith(body + "\n"))
+        self.assertEqual(self.outcome(ident, "reviewer")["o"], "delivered")
+
+        self.git("update-ref", f"refs/heads/{self.branch}", self.base)
+        self.fake.set_status(lead, "idle")
+        self.deliver()
+        wire, = self.inputs(lead, None)
+        self.assertNotIn("Review warning", wire)
+        self.assertEqual(self.outcome(ident, "lead-dev")["o"], "delivered")
+        msg = next(rec for rec in self.log.read()[0] if rec["t"] == "msg" and rec["id"] == ident)
+        self.assertEqual((msg["text"], msg["review_branch"], msg["review_commit"]), (body, self.branch, self.base))
+
+    def test_file_request_stays_current_after_squash_and_missing_branch_ignores_tag(self):
+        self.git("switch", self.branch)
+        (self.root / "change.txt").write_text("ticket work\n")
+        self.git("add", "change.txt")
+        tip = self.commit("ticket commit")
+        self.git("switch", "main")
+        self.git("merge", "--squash", self.branch)
+        self.assertNotEqual(self.commit("squash ticket"), tip)
+        self.git("tag", self.branch, tip)
+
+        draft = self.root / "review.md"
+        draft.write_text("Check the ticket commit.\n")
+        first = self.submit("reviewer", "--file", str(draft), *self.review_flags(tip))
+        self.fake.set_status(self.reviewer, "idle")
+        self.deliver()
+        wire, = self.inputs(self.reviewer, None)
+        self.assertNotIn("Review warning", wire)
+        self.assertEqual(self.outcome(first, "reviewer")["o"], "delivered")
+
+        self.git("branch", "-D", self.branch)
+        second = self.submit("reviewer", "--file", str(draft), *self.review_flags(tip))
+        self.deliver()
+        wire = self.inputs(self.reviewer, None)[-1]
+        self.assertIn(f"Review warning: couldn't check local branch {self.branch} against {tip}.", wire)
+        self.assertEqual(self.outcome(second, "reviewer")["o"], "delivered")
+        self.assertTrue(wire.endswith(draft.read_text()))
+
+    def test_invalid_request_flags_and_old_keeper_leave_the_draft_and_log_unchanged(self):
+        sender, _ = self.terminal("lead-dev")
+        draft = self.state_dir / "messages" / "lead-dev" / "review-request-1.md"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("Review this.\n")
+        before = self.log.path.read_bytes()
+        invalid = [
+            (["--review-branch", self.branch], "given together"),
+            (["--review-commit", self.base], "given together"),
+            ([*self.review_flags(), "--review-branch="], "short local branch name"),
+            ([*self.review_flags(), "--review-branch=refs/heads/main"], "short local branch name"),
+            ([*self.review_flags(), "--review-branch=-main"], "short local branch name"),
+            ([*self.review_flags(), "--review-branch", "bad\nbranch"], "short local branch name"),
+            (self.review_flags("abc"), "full commit ID"),
+            ([*self.review_flags(), "--no-wake"], "--no-wake cannot be combined"),
+        ]
+        for flags, message in invalid:
+            with self.subTest(flags=flags):
+                code, out, err = self.say(sender, "reviewer", "--file", str(draft), *flags)
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertIn(message, err)
+        self.beat = (1, "older", "keeper", 0.0)
+        code, out, err = self.say(sender, "reviewer", "--file", str(draft), *self.review_flags())
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("the keeper still runs Factory older", err)
+        self.assertEqual(draft.read_text(), "Review this.\n")
+        self.assertEqual(self.log.path.read_bytes(), before)
+
+    def test_plain_message_containing_a_commit_never_checks_git(self):
+        body = f"Review {self.branch} at {self.base}"
+        ident = self.submit("reviewer", body)
+        self.fake.set_status(self.reviewer, "idle")
+        with patch.object(factory, "_review_head") as head:
+            self.deliver()
+        head.assert_not_called()
+        self.assertEqual(self.inputs(self.reviewer, None), self.wires(ident, recipient="reviewer"))
+        msg = self.log.read_box()[1].msgs[ident]
+        self.assertFalse({"review_branch", "review_commit"} & msg.keys())
+
+    def test_lookup_ignores_conflicting_git_environment_and_disables_lazy_fetch(self):
+        other = self.enterContext(Env(git=True))
+        other_git = other.repo / ".git"
+        override = {"GIT_DIR": str(other_git), "GIT_COMMON_DIR": str(other_git), "GIT_NO_LAZY_FETCH": "0"}
+        with patch.dict(os.environ, override), patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            self.assertEqual(factory._review_head(self.root, "main", 1), self.base)
+        child_env = run.call_args.kwargs["env"]
+        self.assertEqual({k: v for k, v in child_env.items() if k.startswith("GIT_")}, {"GIT_NO_LAZY_FETCH": "1"})
+
+    def test_git_lookup_failures_and_non_oid_output_are_unavailable(self):
+        for error in (FileNotFoundError("git"), subprocess.TimeoutExpired("git", 1)):
+            with self.subTest(error=error), patch.object(subprocess, "run", side_effect=error):
+                self.assertIsNone(factory._review_head(self.root, self.branch, 1))
+        for output in (b"fake output", b"\xff", b"a" * 40 + b"\n" + b"b" * 40 + b"\n"):
+            with self.subTest(output=output), patch.object(subprocess, "run", return_value=types.SimpleNamespace(stdout=output)):
+                self.assertIsNone(factory._review_head(self.root, self.branch, 1))
+
+    def test_shared_lookup_deadline_and_cached_warning_fit_the_batch_with_update(self):
+        self.fake.set_status(self.reviewer, "idle", app="codex")
+        update = self.add("reviewer", "untouched deferred body", no_wake=True)
+        first = self.add("reviewer", "review this", review_branch=self.branch, review_commit=self.base)
+        second = self.add("reviewer", "also this", review_branch=self.branch, review_commit=self.base)
+        third = self.add("reviewer", "next branch", review_branch="other", review_commit=self.base)
+        box = self.log.read_box()[1]
+        messages = [box.msgs[ident] for ident in (first, second, third)]
+        tip = "a" * 64
+        warnings = {
+            self.branch: [f"Review warning: local branch {self.branch} now points to {tip} (requested {self.base})."],
+            "other": [f"Review warning: couldn't check local branch other against {self.base}."],
+        }
+        _, index = factory.update_prefix(box, "reviewer", [box.msgs[update]], messages, float("inf"))
+        expected = "\n".join(factory.pane_message(msg, "reviewer", warnings[msg["review_branch"]])
+                             for msg in messages) + index
+        original = subprocess.run
+
+        def git_lookup(argv, **kwargs):
+            if argv[:1] != ["git"]:
+                return original(argv, **kwargs)
+            self.assertEqual(kwargs["timeout"], 1)
+            self.clock.sleep(1)
+            return types.SimpleNamespace(stdout=(tip + "\n").encode("ascii"))
+
+        with (patch.object(subprocess, "run", side_effect=git_lookup) as run,
+              patch.object(factory, "BATCH_BYTES", len(expected.encode("utf-8")))):
+            self.deliver()
+        git_calls = [c for c in run.call_args_list if c.args[0][:1] == ["git"]]
+        self.assertEqual(len(git_calls), 1)
+        self.assertEqual(self.inputs(self.reviewer, None), [expected])
+        for ident in (update, first, second, third):
+            self.assertEqual(self.outcome(ident, "reviewer")["o"], "delivered")
 
 
 @fake_only
@@ -7355,6 +7542,21 @@ class LogTests(unittest.TestCase):
 
     def lines(self):
         return self.log.path.read_bytes().splitlines()
+
+    def test_review_metadata_requires_a_pair_on_an_ordinary_say(self):
+        for extra in ({"review_branch": "topic"}, {"review_commit": "a" * 64},
+                      {"review_branch": "", "review_commit": "a" * 64},
+                      {"review_branch": "topic", "review_commit": "a" * 64, "kind": "brief"},
+                      {"review_branch": "topic", "review_commit": "a" * 64, "no_wake": True}):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.log.add("operator", ["reviewer"], "Review this", **extra)
+        self.assertFalse(self.log.path.exists())
+        ident, _, _ = self.log.add("operator", ["reviewer"], "Review this",
+                                  review_branch="topic", review_commit="A" * 64)
+        message = self.box().msgs[ident]
+        self.assertEqual(message["review_commit"], "a" * 64)
+        self.write_raw({**message, "id": ident + 1, "review_branch": ""})
+        self.assert_damage(3, "short local branch name")
 
     def box(self):
         records, end = self.log.read()

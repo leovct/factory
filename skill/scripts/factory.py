@@ -660,6 +660,19 @@ def _utc(value):
     return True
 
 
+REVIEW_OID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
+
+
+def _review_problem(branch, commit):
+    if branch is None or commit is None:
+        return "--review-branch and --review-commit must be given together"
+    if not isinstance(branch, str) or not branch or not branch.isprintable() or branch.startswith(("-", "refs/")):
+        return "--review-branch needs a short local branch name"
+    if not isinstance(commit, str) or not REVIEW_OID.fullmatch(commit):
+        return "--review-commit needs a full commit ID (40 or 64 hexadecimal digits)"
+    return None
+
+
 def _record_problem(rec):
     """Why a decoded line is not a valid record on its own, or None. Unknown extra keys are allowed."""
     if not isinstance(rec, dict):
@@ -704,6 +717,10 @@ def _record_problem(rec):
                 return "expected reply_to to list distinct positive message IDs"
         if rec.get("no_wake") and rec.keys() & {"needs_reply", "reply_to", "replaces"}:
             return "a deferred update cannot request a reply, link an answer or replace a message"
+        if rec.keys() & {"review_branch", "review_commit"}:
+            if rec["kind"] != "say" or rec.get("no_wake"):
+                return "only ordinary say messages can carry a review branch and commit"
+            return _review_problem(rec.get("review_branch"), rec.get("review_commit"))
     elif kind == "out":
         o, why = rec.get("o"), rec.get("why")
         if not (isinstance(rec.get("to"), str) and rec["to"]):
@@ -1316,7 +1333,7 @@ class Log:
         return (json.dumps(rec, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
 
     def add(self, sender, to, text, kind="say", file=None, meta=None, replaces=None, guard=None, *,
-            needs_reply=False, no_wake=False, reply_to=None):
+            needs_reply=False, no_wake=False, reply_to=None, review_branch=None, review_commit=None):
         """Store one message: (id, end offset, warning or None). Raises ValueError, LogDamage, NotStored, OSError.
         replaces: the message ids this one replaces, stored once each. guard: (box, check); under the lock, before
         anything is written, box is refreshed and check(box) returns a problem (ValueError, nothing stored) or None."""
@@ -1336,6 +1353,9 @@ class Log:
         if reply_to is not None:
             ints = isinstance(reply_to, (list, tuple)) and all(type(n) is int for n in reply_to)
             rec["reply_to"] = list(dict.fromkeys(reply_to)) if ints else reply_to
+        if review_branch is not None or review_commit is not None:
+            rec["review_branch"] = review_branch
+            rec["review_commit"] = review_commit.lower() if isinstance(review_commit, str) else review_commit
         problem = _record_problem(rec)
         if problem:
             raise ValueError(problem)
@@ -2186,6 +2206,21 @@ def pane_message(msg, recipient, lead=()):
     return wire if wire.endswith("\n") else wire + "\n"
 
 
+def _review_head(root, branch, timeout):
+    """Read the exact local head in the team repo, without a lazy fetch."""
+    if timeout <= 0:
+        return None
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    try:
+        result = subprocess.run(["git", "-C", str(root), "show-ref", "--verify", "--hash", f"refs/heads/{branch}"],
+                                check=True, capture_output=True, timeout=timeout, env=env)
+        head = result.stdout.removesuffix(b"\n").decode("ascii")
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    return head.lower() if REVIEW_OID.fullmatch(head) else None
+
+
 def eligible_messages(name, box, ready, held=False):
     """Ordered queued copies, plus the copies to drop with their reasons: replaced copies (#243) and superseded
     startup briefs. A held member's candidates are only what passes a hold (#244)."""
@@ -3009,9 +3044,24 @@ class Keeper:
     def _claim(self, messages, name, term, cond=None, *, still_eligible=None, updates=()):
         state = None if name == self.cfg.operator["name"] else self.state
         waived = set(self.team.get("reply_waived", {}).get(name, ()))
+        review_heads, review_deadline = {}, None
 
         def lead(msg):
-            return replace_lead(msg, name, self.box) + reply_lead(msg, name, state, waived)
+            nonlocal review_deadline
+            lines = replace_lead(msg, name, self.box) + reply_lead(msg, name, state, waived)
+            if (branch := msg.get("review_branch")) is None:
+                return lines
+            if branch not in review_heads:
+                now = self.clock.monotonic()
+                if review_deadline is None:
+                    review_deadline = now + 1
+                review_heads[branch] = _review_head(self.cfg.root, branch, review_deadline - now)
+            expected, actual = msg["review_commit"].lower(), review_heads[branch]
+            if actual is None:
+                lines.append(f"Review warning: couldn't check local branch {branch} against {expected}.")
+            elif actual != expected:
+                lines.append(f"Review warning: local branch {branch} now points to {actual} (requested {expected}).")
+            return lines
 
         count, notice = batch_prefix(messages, name, lead)
         waking = messages[:count]
@@ -3941,9 +3991,15 @@ def cmd_say(args):
     links = list(dict.fromkeys(args.reply_to or ()))
     if args.no_wake and (args.needs_reply or links or numbers):
         refuse("--no-wake cannot be combined with --needs-reply, --reply-to or --replaces")
+    review = args.review_branch is not None or args.review_commit is not None
+    if review:
+        if problem := _review_problem(args.review_branch, args.review_commit):
+            refuse(problem)
+        if args.no_wake:
+            refuse("--no-wake cannot be combined with --review-branch and --review-commit")
     if invalid := [ident for ident in (*numbers, *links) if ident < 1]:
         refuse(f"message {min(invalid)} does not exist")
-    if numbers or links or args.needs_reply or args.no_wake:
+    if numbers or links or args.needs_reply or args.no_wake or review:
         try:
             require_current_keeper(cfg, state, hc, view)
         except Problem as error:
@@ -3964,7 +4020,8 @@ def cmd_say(args):
     try:
         ident, offset, warning = log.add(sender, names, text, kind="say", file=recorded,
                                          replaces=numbers or None, guard=guard, needs_reply=args.needs_reply,
-                                         no_wake=args.no_wake, reply_to=links or None)
+                                         no_wake=args.no_wake, reply_to=links or None,
+                                         review_branch=args.review_branch, review_commit=args.review_commit)
     except (LogDamage, ValueError) as error:   # ValueError: a reference was judged on the log under the lock
         refuse(str(error))
     except NotStored as error:
@@ -6362,6 +6419,8 @@ def main(argv=None):
     sy_options.add_argument("--file", help="send this file's contents")
     sy_options.add_argument("--needs-reply", action="store_true", help="ask each recipient for a linked reply")
     sy_options.add_argument("--reply-to", type=int, action="append", metavar="ID", help="link a reply to a message (repeatable)")
+    sy_options.add_argument("--review-branch", metavar="BRANCH", help="check this local branch when delivering a review request")
+    sy_options.add_argument("--review-commit", metavar="OID", help="full commit ID requested for review")
     sy_options.add_argument("--no-wake", action="store_true", help="queue an update for the next ordinary message")
     sy_options.add_argument("--replaces", type=int, action="append", metavar="N",
                             help="this message replaces message N (repeatable): a copy still waiting is never delivered")
