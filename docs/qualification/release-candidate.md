@@ -41,9 +41,10 @@ The candidate SHA was `e7c2f26` for both passes. The five installed copies are u
 ## Cross cases and the autonomy record
 
 - **Cross cases:** `python3 tests/live.py qualify cross` at `e7c2f26` (Factory `7d4b075acdb5`), run `20261128T010300Z-2793607`. two-teams, multi-down, owner-pane and other-version all pass. The earlier record is in [hc-checks.md](hc-checks.md).
-- **Phase 9 autonomy:** the local rerun passed 23/23 and the empty GitHub board 9/9 ([e2e-2026-11-27.md](e2e-2026-11-27.md)).
-  - The normal GitHub board's final run passed 24/24: run `20261127T141356Z-824324`, source `4d0d77c`, Factory `31d3e84d827b`. Its record is local evidence (`github-final-4d0d77c.json`), not yet in the linked report.
-  - The earlier GitHub rerun's 21/24 in that report is history.
+- **Phase 9 autonomy:** the local rerun passed 23/23 ([e2e-2026-11-27.md](e2e-2026-11-27.md)).
+  - **Login source under review.** The empty GitHub board rerun `20261127T124742Z-594153` passed 9/9.
+  - **Login source under review.** The normal GitHub board's final run passed 24/24: run `20261127T141356Z-824324`, source `4d0d77c`, Factory `31d3e84d827b`. Its verdict was recorded separately in `github-final-4d0d77c.json`. That file was found missing at its recorded location after the 2026-12-01 restart.
+  - **Login source under review.** The earlier GitHub rerun `20261127T123234Z-521943` passed 21/24.
 
 ## Owner release notes (proposed)
 
