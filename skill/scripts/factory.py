@@ -4938,7 +4938,12 @@ def await_ready(hc, started, timeout=LAUNCH_TIMEOUT, clock=time, ready=("idle",)
 
 # ================================================================ briefs
 
-def member_prompt(m, operator, cfg):
+PUSH_PRECEDENCE = ("For pushing, an explicit rule in this project's `FACTORY.md` takes precedence over the"
+                   " member's standing instructions. If the project gives no rule for a push, follow the standing"
+                   " instructions. A project-wide push ban includes a developer's own assigned ticket branch.")
+
+
+def member_prompt(m, operator, cfg, *, include_push_precedence=True):
     """Standing instructions for one member: templates/member-prompt.md, filled in with who it is, its role,
     where it works, and the rules that depend on that."""
     architect = m["role"] == "architect"            # #251, the owner: guided, never restricted
@@ -4994,6 +4999,8 @@ def member_prompt(m, operator, cfg):
     if m["readonly"]:
         rules.append("- You are read-only: do not edit the project's files. You may read anything, build and run"
                      f" tests. Write only scratch files outside the repo, or a document {operator} asks you for.")
+    if include_push_precedence:
+        rules.insert(0, f"- {PUSH_PRECEDENCE}")
     text = (SKILL / "templates/member-prompt.md").read_text()
     for key, value in {"role_rules": cfg.roles[m["role"]][1], "name": m["name"], "role": m["role"], "operator": operator,
                        "draft_dir": str(m["message_dir"] or f"<state>/messages/{m['name']}"),
@@ -5014,6 +5021,7 @@ def render_team_brief(cfg, members, operator, closing=None):
     out = ["# Team brief", "",
            f"We are a team of {len(members) + 1} agents, each in its own pane, working on the repo"
            f" `{cfg.root}`. This brief lives in `{BRIEF}` at its root.", "",
+           PUSH_PRECEDENCE, "",
            "## Roles", "",
            "| Name | Agent | Role |" + (" Works in |" if trees else ""), "|---|---|---|" + ("---|" if trees else "")]
     operator_agent = ", ".join(x for x in (TABLE.get(L.get("harness"), {}).get("label", L.get("harness")),
@@ -5054,7 +5062,8 @@ def message_for(cfg, m, members, operator, closing=None):
     brief = render_team_brief(cfg, members, operator, closing)
     if TABLE[m["harness"]]["prompt"] == "file":
         return brief
-    return f"Your standing instructions, then the team brief.\n\n{member_prompt(m, operator, cfg)}\n{brief}"
+    prompt = member_prompt(m, operator, cfg, include_push_precedence=False)
+    return f"Your standing instructions, then the team brief.\n\n{prompt}\n{brief}"
 
 
 # ================================================================ worktrees

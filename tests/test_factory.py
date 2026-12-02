@@ -1762,6 +1762,25 @@ class WorktreeTests(unittest.TestCase):
             self.assertIn("For committed work, name the branch and exact commit in the review request.", brief)
             self.assertIn("For ordinary uncommitted work in the shared checkout, request review of the exact diff.", brief)
 
+    def test_project_push_ban_overrides_worktree_developer_permission(self):
+        members = {"lead-dev": {**CATALOG_MEMBERS["lead-dev"], "worktree": True}}
+        ban = "Do not push any branches."
+        with Env(formation(members)) as e:
+            (e.repo / "FACTORY.md").write_text(f"# Factory\n\n{ban}\n")
+            cfg = factory.Config(e.repo)
+            member = factory.plan(cfg, "lead-dev")
+            prompt = e.run("brief", "lead-dev").stdout
+            brief = e.run("brief").stdout
+            delivery = factory.message_for(cfg, member, [member], "operator")
+            self.assertIn("may push your own assigned ticket branch without force", prompt)
+            self.assertIn(ban, brief)
+            self.assertIn(ban, delivery)
+            self.assertIn("may push your own assigned ticket branch without force", delivery)
+            for text in (prompt, brief, delivery):
+                self.assertEqual(text.count("takes precedence over the member's standing instructions"), 1)
+                self.assertIn("If the project gives no rule for a push, follow the standing instructions.", text)
+                self.assertIn("A project-wide push ban includes a developer's own assigned ticket branch.", text)
+
     def test_ticket_switch_leaves_existing_branch_and_ignored_file_alone(self):
         with Env(self.REUSABLE, git=True) as e:
             _, member, directory = self.checkout(e)
