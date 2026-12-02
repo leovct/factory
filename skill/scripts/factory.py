@@ -4859,19 +4859,29 @@ def await_ready(hc, started, timeout=LAUNCH_TIMEOUT, clock=time, ready=("idle",)
 def member_prompt(m, operator, cfg):
     """Standing instructions for one member: templates/member-prompt.md, filled in with who it is, its role,
     where it works, and the rules that depend on that."""
+    architect = m["role"] == "architect"            # #251, the owner: guided, never restricted
     if m["branch"]:
         where = (f"You work in your own git worktree, `{m['dir']}`, on branch `{m['branch']}`. The main checkout is"
-                 f" `{cfg.root}`, on branch `{cfg.main_branch}`. Stay in your worktree and on your branch.")
-        rules = [f"- Commit your work on `{m['branch']}` as you go, in small commits with clear messages. That is the"
-                 " only branch you commit to. Stage only task files, never `git add -A` or `git add .`;"
-                 " harness sandboxes may expose unrelated placeholders. Never push, and never merge into or check out another branch:"
-                 f" {operator} reviews your branch and merges it. Before a new task, bring your branch up to date"
-                 f" with `git merge {cfg.main_branch}`. If a commit fails (for example your sandbox blocks git),"
-                 f" tell {operator} or the teammate concerned and agree who commits it for you."]
+                 f" `{cfg.root}`, on branch `{cfg.main_branch}`."
+                 + ("" if architect else " Stay in your worktree and on your branch."))
+        if architect:
+            rules = [f"- Commit as you need, on `{m['branch']}` by default. Before a new task, bring it up to date"
+                     f" with `git merge {cfg.main_branch}`. Stage only your own files, never `git add -A` or"
+                     " `git add .`; harness sandboxes may expose unrelated placeholders. If a commit fails (for"
+                     f" example your sandbox blocks git), tell {operator}."]
+        else:
+            rules = [f"- Commit your work on `{m['branch']}` as you go, in small commits with clear messages. That is the"
+                     " only branch you commit to. Stage only task files, never `git add -A` or `git add .`;"
+                     " harness sandboxes may expose unrelated placeholders. Never push, and never merge into or check out another branch:"
+                     f" {operator} reviews your branch and merges it. Before a new task, bring your branch up to date"
+                     f" with `git merge {cfg.main_branch}`. If a commit fails (for example your sandbox blocks git),"
+                     f" tell {operator} or the teammate concerned and agree who commits it for you."]
     else:
         where = f"You work in `{cfg.root}`, the checkout you share with every teammate who has no worktree of their own."
-        rules = ["- Do not stage files. Never run `git commit`, `git merge` or `git push`."
-                 f" {operator} stages only task files and commits."]
+        rules = ([f"- You may commit as you need. Other agents work in this checkout too, so stage only your own files,"
+                  f" never `git add -A` or `git add .`, and tell {operator} what you committed."] if architect
+                 else ["- Do not stage files. Never run `git commit`, `git merge` or `git push`."
+                       f" {operator} stages only task files and commits."])
     if m["readonly"]:
         rules.append("- You are read-only: do not edit the project's files. You may read anything, build and run"
                      f" tests. Write only scratch files outside the repo, or a document {operator} asks you for.")

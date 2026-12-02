@@ -30,7 +30,7 @@ Run `factory.py init`. It writes what is missing (`FACTORY.md`, `factory.toml.sa
 Edit `factory.toml`, your formation:
 
 - Keep the chosen members, each with a harness and project-specific `notes`. Set the model explicitly unless using the agy default. `up` starts every member in it; there are no named rosters.
-- Use `worktree = true` for developers who work in parallel: each gets branch `<user>/<member>` (for example `peter/lead-dev`), so two people's branches do not collide when their `user` differs. `user` is a top-level key above `[operator]` and defaults to the system user name; set it when that name is generic (`root`, `ubuntu`).
+- Use `worktree = true` for an architect, which commits as it needs, and for developers who work in parallel: two agents committing in one checkout get in each other's way. Each gets branch `<user>/<member>` (for example `peter/lead-dev`), so two people's branches do not collide when their `user` differs. `user` is a top-level key above `[operator]` and defaults to the system user name; set it when that name is generic (`root`, `ubuntu`).
 - In `[operator]`, record this pane’s harness and its known model and thinking level. Omit any model or thinking value you cannot verify. The name `factory` is reserved for keeper notes.
 - If the owner wants a ready check, set `ready_check` as a top-level key in their local `factory.toml`, above `[operator]`. Use the command for `TODO.md` in the template, or the [todos](../recipes/tasks-todos.md#ready-check) or [gh](../recipes/tasks-gh.md#ready-check) recipe. The command runs only while the team is quiet. Keep the command in the local formation. Leave the template example commented.
 

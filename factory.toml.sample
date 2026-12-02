@@ -8,7 +8,8 @@ notes = "Decides scope and architecture, assigns tasks, reviews and commits to m
 harness = "claude"
 model = "claude-fable-5-2"
 thinking = "high"
-notes = "Standing design adviser for the skill: keeps skill/scripts/factory.py, the roles, references and templates simple and coherent. Any member may consult it. Writes plans only, never code."
+worktree = true
+notes = "Standing design adviser for the skill: keeps skill/scripts/factory.py, the roles, references and templates simple and coherent. Any member may consult it."
 
 [members.lead-dev]
 harness = "codex"
@@ -42,7 +43,8 @@ role = "architect"
 harness = "codex"
 model = "gpt-6.2-astra"
 thinking = "high"
-notes = "Second architect on Codex (GPT 6.2 Astra high). Plans only, never code; plan partner with @architect and @lead-dev."
+worktree = true
+notes = "Second architect on Codex (GPT 6.2 Astra high). Plan partner with @architect and @lead-dev."
 
 [members.lead-dev-3]
 role = "lead-dev"
@@ -57,4 +59,5 @@ role = "architect"
 harness = "agy"
 model = "gemini-4-neon"
 thinking = "high"
-notes = "Third architect on agy (Gemini 4 Neon high). Plans only, never code; plan partner with the other architects."
+worktree = true
+notes = "Third architect on agy (Gemini 4 Neon high). Plan partner with the other architects."

@@ -1520,6 +1520,54 @@ class WorktreeTests(unittest.TestCase):
                 self.assertIsNone(factory.ensure_worktree(cfg, factory.plan(cfg, "backend-dev")))
             self.assertEqual(again.getvalue(), "")                          # the checkout is kept
 
+    def test_architects_get_commit_guidance_and_developers_keep_their_rules(self):
+        """#251, @operator: an architect, in a worktree or the shared checkout, is guided and never told it may not
+        commit; a worktree lead-dev and a shared reviewer keep their rules. The actual prompts and brief."""
+        brief = '''
+            [members.architect]
+            harness = "claude"
+            model = "claude-opus-5-5"
+            worktree = true
+            [members.architect-2]
+            role = "architect"
+            harness = "codex"
+            model = "gpt-6-astra"
+            [members.lead-dev]
+            harness = "codex"
+            model = "gpt-6-astra"
+            worktree = true
+            [members.reviewer]
+            harness = "codex"
+            model = "gpt-6-luna"
+        '''
+        never = ("Never run `git commit`", "Do not stage files", "only branch you commit to", "Never push",
+                 "Stay in your worktree and on your branch",
+                 "You are read-only", "Edits no code", "write only the plan")
+        with Env(team_brief(brief), git=True) as e:
+            tree, shared = e.run("brief", "architect").stdout, e.run("brief", "architect-2").stdout
+            for prompt in (tree, shared):
+                for rule in never:
+                    self.assertNotIn(rule, prompt)
+                self.assertIn("never `git add -A` or `git add .`", prompt)
+            self.assertIn("- Commit as you need, on `ada/architect` by default.", tree)
+            self.assertIn("You work in your own git worktree,", tree)
+            self.assertIn("`git merge main`", tree)
+            self.assertIn("- You may commit as you need. Other agents work in this checkout too", shared)
+            self.assertIn("tell operator what you committed", shared)
+            lead = e.run("brief", "lead-dev").stdout
+            self.assertIn("That is the only branch you commit to.", lead)
+            self.assertIn("Stay in your worktree and on your branch.", lead)
+            self.assertIn("Never push, and never merge into or check out another branch", lead)
+            reviewer = e.run("brief", "reviewer").stdout
+            self.assertIn("Do not stage files. Never run `git commit`, `git merge` or `git push`.", reviewer)
+            self.assertIn("You are read-only", reviewer)
+            team = e.run("brief").stdout
+            for line in team.splitlines():
+                if line.startswith(("| **architect** |", "| **architect-2** |")):
+                    self.assertIn("Designs boundaries, interfaces and a buildable plan. |", line)
+            for rule in never + ("may not commit", "must not commit", "never commit", "read-only"):
+                self.assertNotIn(rule, team)
+
     def test_new_worktree_branch_passes_no_track(self):
         env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "branch.autoSetupMerge", "GIT_CONFIG_VALUE_0": "always"}
         with Env(team_brief(self.BRIEF), git=True) as e, patch.dict(os.environ, {**e.env, **env}):
@@ -11247,6 +11295,27 @@ class ConfigTests(unittest.TestCase):
             e.run("init", cwd=e.repo / "sub")                  # no repository: where you are
             self.assertTrue((e.repo / "sub/factory.toml").is_file())
 
+    def test_architects_commit_as_they_need(self):
+        """#251, the owner (2026-12-02): architects may commit as they need, guided rather than restricted. Nothing
+        tells one it is read-only or must not commit; the setup guide and templates recommend its own worktree."""
+        with Env() as e:
+            prompt = e.run("brief", "architect").stdout
+        for rule in ("You are read-only", "Edits no code", "write only the plan"):
+            self.assertNotIn(rule, prompt)
+        self.assertIn("Your commits, as you need them", prompt)
+        setup = (factory.SKILL / "references/cmd_setup.md").read_text()
+        self.assertIn("`worktree = true` for an architect", setup)
+        self.assertIn("get in each other's way", setup)
+        template = (factory.SKILL / "templates/factory.toml").read_text()
+        self.assertIn("# [members.architect]", template.split("# [members.frontend-dev]", 1)[0])
+        self.assertIn("get in each other's way", template)
+        sample = tomllib.loads((factory.SKILL.parent / "factory.toml.sample").read_text())
+        architects = [m for name, m in sample["members"].items() if m.get("role", name) == "architect"]
+        self.assertTrue(architects)
+        for member in architects:
+            self.assertIs(member.get("worktree"), True)
+            self.assertNotIn("never code", member.get("notes", ""))
+
     def test_init_seeds_small_and_brief_previews_edited_teams(self):
         with Env(brief=None) as e:
             e.run("init")
@@ -12099,6 +12168,7 @@ class SkillTextTests(unittest.TestCase):
         workflow = brief.split("## Workflow", 1)[1].split("## Notes", 1)[0].strip()
         self.assertEqual(workflow, expected)
         self.assertIn("Only pm writes the tracker when present. Without pm, the operator writes it.", workflow)
+        self.assertIn("an architect may commit its own", workflow)              # #251: matches its instructions
 
     def test_shared_checkout_review_guides_preserve_commit_order(self):
         brief = (factory.SKILL / "templates/FACTORY.md").read_text()

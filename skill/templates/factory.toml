@@ -41,6 +41,14 @@ thinking = "high"
 # model = "deepseek/deepseek-v4.1-flash-1017"
 # thinking = "high"
 
+# Uncomment for Standard or Elite. An architect commits as it needs, so give it its own worktree: two agents
+# committing in one checkout get in each other's way.
+# [members.architect]
+# harness = "claude"
+# model = "claude-opus-5-5"
+# thinking = "high"
+# worktree = true
+
 # Uncomment for a UI project.
 # [members.frontend-dev]
 # harness = "claude"
