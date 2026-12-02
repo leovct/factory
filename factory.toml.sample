@@ -1,3 +1,5 @@
+# This project's chosen team. See the setup guide for Small, Standard and Elite starting points.
+
 [operator]
 name = "operator"
 notes = "Decides scope and architecture, assigns tasks, reviews and commits to master."

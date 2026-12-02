@@ -18,6 +18,8 @@ It's a full autonomous software factory, yet it's just a skill: a few plain file
 
 Factory feels like a big upgrade to a coding agent flow yet with the same tools we're already using. In our experience the results come out more refined and sharper.
 
+Choose a starting point in [setup](skill/references/cmd_setup.md#team-starting-points). **Small** has an operator, developer and reviewer. **Standard** adds an architect. **Elite** has two architects and two developers, with an optional second reviewer. Any team can add a PM for more tracker work. You can tailor any starting point or keep your existing team.
+
 **Mix model families by role.** A favourite setup:
 
 | Role | Model |

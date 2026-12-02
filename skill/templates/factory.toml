@@ -1,10 +1,12 @@
 # Your formation: the operator and the members, each on its own harness and model. The operator is the lead
 # agent; you, the user, are the owner who directs it. This file is yours and is not committed;
 # factory.toml.sample is the project's suggestion. All roles are in the skill's roles/.
+# This is the Small starting point. See the setup guide for Standard, Elite and custom teams.
 # A member needs harness + model; thinking defaults to its role's. Optional per member: role (for numbered
 # names), notes (what it owns here), permissions, args (native flags), worktree (true: its own checkout on
 # branch <user>/<name>; a branch name: that branch). The first member of a role has the role's name; more of
 # that role are -2, -3, ... A name never changes.
+# For a second developer use [members.lead-dev-2] with role = "lead-dev".
 
 # user = "peter"          # the first part of your worktree branches (peter/lead-dev); default: your system user
 #                         # name. A top-level key: it goes here, above [operator]. Leave it out of factory.toml.sample.
@@ -21,7 +23,7 @@
 [operator]
 name = "operator"   # the operator agent's @name and pane title; fixed while the team runs
 # Setup records this session’s harness, model and thinking in your local factory.toml.
-notes = "Owns architecture, assigns tasks and integrates reviewed work."
+notes = "Coordinates the team, assigns tasks and integrates reviewed work. Keeps the tracker when there is no PM."
 
 [members.lead-dev]
 harness = "codex"
@@ -33,10 +35,11 @@ harness = "codex"
 model = "gpt-6-luna"
 thinking = "high"
 
-[members.pm]
-harness = "pi"
-model = "deepseek/deepseek-v4.1-flash-1017"
-thinking = "high"
+# Optional for a larger board or several projects. With a PM, the PM owns tracker writes.
+# [members.pm]
+# harness = "pi"
+# model = "deepseek/deepseek-v4.1-flash-1017"
+# thinking = "high"
 
 # Uncomment for a UI project.
 # [members.frontend-dev]

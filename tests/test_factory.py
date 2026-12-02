@@ -11103,7 +11103,7 @@ class ConfigTests(unittest.TestCase):
             self.assertRegex(example.group(1), r"\n\n- \[ \] \([1-9][0-9]*\) [^\n]+\Z")  # the second example is title-only
             self.assertRegex(example.group(1), r"(?m)^        (?:\* |\d+\. )")
             self.assertNotIn("tracker", cfg.team)
-            self.assertEqual(list(cfg.members), ["lead-dev", "reviewer", "pm"])
+            self.assertEqual(list(cfg.members), ["lead-dev", "reviewer"])
             self.assertEqual(cfg.members["lead-dev"]["model"], "gpt-6-astra")
             self.assertEqual(cfg.members["reviewer"]["model"], "gpt-6-luna")
             self.assertIn("## Project", cfg.body)
@@ -11223,7 +11223,11 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(list(factory.Config(e.repo).members), ["pm"])        # copied from the project's sample
             self.assertEqual((e.repo / "FACTORY.md").read_text(), "# Team\n\nOurs.\n")
             self.assertEqual((e.repo / ".gitignore").read_text(), "factory.toml\n")  # listed once
-            self.assertEqual(e.run("init").stdout.count("wrote"), 0)             # nothing is ever replaced
+            sample, local = e.repo / "factory.toml.sample", e.repo / "factory.toml"
+            local.write_bytes(local.read_bytes() + b"\n# local choice\n")
+            before = (sample.read_bytes(), local.read_bytes())
+            self.assertEqual(e.run("init").stdout.count("wrote"), 0)
+            self.assertEqual((sample.read_bytes(), local.read_bytes()), before)
             self.assertNotIn("sets user", out)
             # the project's sample names a user: whose branches these are is said, not guessed
             (e.repo / "factory.toml.sample").write_text('user = "peter"\n[members.pm]\nharness = "pi"\nmodel = "z-ai/glm-5.3"\n')
@@ -11242,6 +11246,28 @@ class ConfigTests(unittest.TestCase):
         with Env(brief=None) as e:
             e.run("init", cwd=e.repo / "sub")                  # no repository: where you are
             self.assertTrue((e.repo / "sub/factory.toml").is_file())
+
+    def test_init_seeds_small_and_brief_previews_edited_teams(self):
+        with Env(brief=None) as e:
+            e.run("init")
+            local = e.repo / "factory.toml"
+            small = local.read_text()
+            standard = {"architect": CATALOG_MEMBERS["architect"]}
+            elite = {**standard,
+                     "architect-2": {**CATALOG_MEMBERS["architect"], "role": "architect"},
+                     "lead-dev-2": {**CATALOG_MEMBERS["lead-dev"], "role": "lead-dev"}}
+            extra = {**elite, "reviewer-2": {**CATALOG_MEMBERS["reviewer"], "role": "reviewer"},
+                     "pm": CATALOG_MEMBERS["pm"]}
+            for additions in ({}, standard, elite, extra):
+                with self.subTest(members=tuple(additions)):
+                    if additions:
+                        tables = formation(additions).split("\n+++\n", 1)[0].removeprefix("+++\n")
+                        local.write_text(small + "\n" + tables + "\n")
+                    brief = e.run("brief").stdout
+                    roster = re.findall(r"(?m)^\| \*\*([^*]+)\*\* \|", brief)
+                    self.assertEqual(roster, ["operator", "lead-dev", "reviewer", *additions])
+                    self.assertIn("Only pm writes the tracker when present. Without pm, the operator writes it.", brief)
+            self.assertIn("The tracker the team brief names", e.run("brief", "pm").stdout)
 
     def test_brief_preview_and_member_prompt(self):
         with Env() as e:
@@ -12073,6 +12099,23 @@ class SkillTextTests(unittest.TestCase):
         workflow = brief.split("## Workflow", 1)[1].split("## Notes", 1)[0].strip()
         self.assertEqual(workflow, expected)
         self.assertIn("Only pm writes the tracker when present. Without pm, the operator writes it.", workflow)
+
+    def test_shared_checkout_review_guides_preserve_commit_order(self):
+        brief = (factory.SKILL / "templates/FACTORY.md").read_text()
+        leading = (factory.SKILL / "references/leading.md").read_text()
+        prs = (factory.SKILL / "references/pull-requests.md").read_text()
+        self.assertIn("operator commits ordinary changes after review approval", brief)
+        self.assertIn("authorized ticket branch before requesting both reviews", brief)
+        self.assertIn("Integrate only after both reviewers approve that commit", brief)
+        separate = leading.split("- **Separate reviews.**", 1)[1].split("\n- ", 1)[0]
+        self.assertIn("Prepare the commit before requesting both reviews", separate)
+        self.assertIn("commit the developer's task files on an authorized ticket branch", separate)
+        self.assertIn("Integrate only after both reviewers approve that commit", separate)
+        shared = prs.split("- **Shared checkout:**", 1)[1].split("\n- ", 1)[0]
+        self.assertIn("commit on the ticket branch after the reviewer approves the exact diff", shared)
+        self.assertIn("commit the developer's changes on that branch before asking both reviewers", shared)
+        self.assertIn("Give both the same exact commit. After both approve it, follow the push, checks and merge steps",
+                      shared)
 
     def test_team_brief_uses_pane_titles(self):
         with Env() as env:

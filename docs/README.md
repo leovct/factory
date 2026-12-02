@@ -24,13 +24,11 @@ With pull requests enabled, a task flows like this:
 
 | Member | Responsibility |
 |---|---|
-| Operator | Your current agent assigns work, decides scope and integrates reviewed changes. |
-| @lead-dev | Implements changes across layers and tests how they work together. |
+| Operator | Your current agent coordinates, owns the tracker, assigns work and integrates reviewed changes. |
+| @lead-dev | Plans and builds changes across layers and tests how they work together. |
 | @reviewer | Checks the exact change against its criteria and reports findings. |
-| @pm | Keeps the tracker current with ownership, decisions and next steps. |
-| @frontend-dev | Joins for a UI project to implement and test the interface. |
 
-Add @architect, @backend-dev, @designer, @product, @qa-backend or @qa-frontend as the work requires. [Role descriptions](../skill/roles/) · [Default formation](../skill/templates/factory.toml)
+This is the Small starting point. Standard adds an architect to plan. Elite has two architects and two developers, with an optional second reviewer. Add a PM to own tracker writes for a larger board or several projects. Add other roles as the work requires. [Team starting points](../skill/references/cmd_setup.md#team-starting-points) · [Role descriptions](../skill/roles/)
 
 ## Commands
 
