@@ -94,8 +94,23 @@ A `[factory note]` is an automated observation with no sender to reply to. It ma
 - On Linux, while sandboxed Claude Code commands use this checkout, it holds empty read-only files such as `.bashrc`, `.mcp.json`, `.claude/settings.json` and `.git/config.lock`. They are the sandbox's mount points and go when those commands end: never stage them, and do not delete one while a sandboxed command may be running. While the lock exists Git cannot write `.git/config`, so push a new branch with `git push origin <branch>`, which records no upstream.
 - Before committing the tracker, check every touched record: status, verdict and one next-step field must agree. Have the tracker owner correct stale instructions. Include acceptance browser scripts/tests and their documented run command when committing or merging browser work.
 - Try worktree commits inside the sandbox. A read-only path or lock error under `.git/worktrees/` can come from Claude Code's sandbox. Read the error and check `git -C <path> status`, the staged diff and the latest commit before retrying. If the owner and harness allow a one-command exception, request it for the exact Git command. Otherwise give the operator the worktree path, staged files and commit message. Keep signing, hooks and sandbox settings intact.
-- The member merges main into its branch before the next task. Remove worktrees/branches only when cleanup is authorized and reviewed work is merged.
 - When `FACTORY.md` has a `## Pull requests` section, follow [pull-requests.md](pull-requests.md): it replaces your commit to the main branch and your local merge.
+
+### Assign a ticket in a reusable worktree
+
+With `worktree = true`, a developer stays in the same checkout between tickets. Reconcile their previous report, outstanding jobs and waiting or held instructions before assigning another ticket. Give the new branch name and the full commit ID of the verified base. Each checkout has one writer. A string `worktree = "<branch>"` keeps its branch pin.
+
+In the assigned worktree, the developer checks `git status` to confirm no Git operation is in progress. They require a successful, empty `git status --porcelain=v1 --untracked-files=all --ignore-submodules=none`, then run `git switch --no-track --no-overwrite-ignore -c <branch> <base-sha>`. They verify the branch and HEAD before editing. To revisit a ticket, verify its existing branch and expected head and switch with the same clean-tree and ignored-file checks. If any check or switch fails, report the branch, HEAD and status and leave the work in place.
+
+They commit and request review of the exact ticket head. After approval, they may push only their assigned ticket branch without force and open its PR against the project's integration branch. You handle merges and any conflicts that need a merge. The worktree, conversation and inbox continue across the switch.
+
+### Clean up a worktree or ticket branch
+
+On the owner's request, identify the directory, branch and exact head. Read the worktree's head with `git -C <path> rev-parse HEAD`, or read the branch's head with `git rev-parse --verify refs/heads/<branch>`. Use the tracker and team status to confirm that no assignment, agent, shell or job still uses it. Before deleting a branch, confirm with `git worktree list --porcelain` that no checkout has it checked out. Before removing a worktree, inspect staged, unstaged, untracked and ignored files with `git status --porcelain=v1 --untracked-files=all --ignored --ignore-submodules=none` there. Keep it if anything is in use, dirty or uncertain.
+
+With `git for-each-ref --contains <head>`, check that a ref you will keep reaches the exact head. Alternatively, verify that the forge records a merged PR covering that exact reviewed head. `git branch --merged` only checks ancestry and can miss squash merges. To retain the individual commits after a squash, keep their head under a durable ref.
+
+Once the checks pass, use `git worktree remove <path>` without force. Local or remote branch deletion is a separate owner decision. Use normal removal and leave the branch in place if Git refuses it.
 
 ## Autonomous operation
 
@@ -106,7 +121,7 @@ Work through ready items within the owner’s scope and the workflow in `FACTORY
 - Continue with ready items independent of the blocker and any pending owner decision.
 - When the review rounds in `FACTORY.md` are exhausted, decide how to resolve the remaining findings and carry on.
 - Stop taking items when no independent work is ready, the owner's scope or `FACTORY.md` calls for stopping, or the remaining work needs a member you cannot recover or replace.
-- Always the user's, whatever the goal says: pushing, deploying, destructive operations, spending money, and anything sent outside the team. The exception is standing permission in a `## Pull requests` section of `FACTORY.md`: to push ticket branches and open pull requests, and separately to merge.
+- Worktree developers can publish their own assigned ticket branches as above. The user controls other pushes, merges, deployment, destructive operations, spending and other sends outside the team. The `## Pull requests` section of `FACTORY.md` can authorize you to publish ticket branches and separately to merge.
 - Respect the machine and permission limits in [SKILL.md](../SKILL.md).
 - On stopping, take no new items. Say why you stopped and what comes next in your pane. Reports can still arrive from live members.
 - The owner may set a read-only ready check in their local `factory.toml`. It runs while the team is quiet. See [setup](cmd_setup.md) for the tracker recipes.

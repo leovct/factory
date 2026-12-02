@@ -62,6 +62,7 @@ SKILL = SCRIPT.parent.parent
 TABLE = tomllib.loads((SKILL / "harnesses.toml").read_text())  # harness -> its data
 HARNESSES = tuple(TABLE)
 LEVELS = ("full", "guarded")
+DEVELOPER_ROLES = {"lead-dev", "backend-dev", "frontend-dev"}
 PROBE_TIMEOUT = 60
 BRIEF = "FACTORY.md"              # the brief: shared and committed
 CONF = "factory.toml"             # one person's formation: not committed
@@ -429,6 +430,14 @@ def parse_role(path):
     return meta, body.strip()
 
 
+def repo_git(root, *args, timeout=PROBE_TIMEOUT, check=False):
+    """Run Git in the named repository without inherited Git overrides or lazy fetching."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return subprocess.run(["git", "-C", str(root), *args], check=check, capture_output=True,
+                          timeout=timeout, env=env)
+
+
 class Config:
     def __init__(self, cwd, require=True):
         global TEAM_ROOT
@@ -497,9 +506,10 @@ class Config:
     def main_branch(self):
         """The branch checked out in the main checkout: what members' worktree branches are merged into."""
         try:
-            p = subprocess.run(["git", "-C", str(self.root), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
-            return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() != "HEAD" else "main"
-        except OSError:
+            p = repo_git(self.root, "rev-parse", "--abbrev-ref", "HEAD")
+            branch = os.fsdecode(p.stdout.removesuffix(b"\n")) if p.returncode == 0 else ""
+            return branch if branch and branch != "HEAD" else "main"
+        except (OSError, subprocess.SubprocessError):
             return "main"
 
 
@@ -514,13 +524,14 @@ def plan(cfg, name, state=None):
         raise SystemExit(f"@{name}: permissions {permissions!r} must be one of {', '.join(LEVELS)}")
     worktree = m.get("worktree")
     branch = (f"{cfg.user}/{name}" if worktree is True else worktree) or None
+    reusable = worktree is True and (role in DEVELOPER_ROLES or role == "architect")
     where = cfg.worktree_dir / re.sub(r"[^A-Za-z0-9._-]+", "-", branch) if branch else cfg.root
     model, thinking = m.get("model"), str(m.get("thinking") or meta["thinking"])
     if m["harness"] == "agy":
         model, thinking = agy_choice(m)
     return {"name": name, "role": role, "harness": m["harness"], "model": model, "thinking": thinking,
             "readonly": meta["readonly"] == "true", "notes": m.get("notes", ""), "permissions": permissions,
-            "args": [str(a) for a in m.get("args", [])], "branch": branch, "dir": str(where),
+            "args": [str(a) for a in m.get("args", [])], "branch": branch, "reusable": reusable, "dir": str(where),
             "state_dir": state, "message_dir": pathlib.Path(state) / "messages" / name if state else None,
             "instructions": pathlib.Path(state) / f"{name}.md" if state else None}
 
@@ -2210,11 +2221,8 @@ def _review_head(root, branch, timeout):
     """Read the exact local head in the team repo, without a lazy fetch."""
     if timeout <= 0:
         return None
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env["GIT_NO_LAZY_FETCH"] = "1"
     try:
-        result = subprocess.run(["git", "-C", str(root), "show-ref", "--verify", "--hash", f"refs/heads/{branch}"],
-                                check=True, capture_output=True, timeout=timeout, env=env)
+        result = repo_git(root, "show-ref", "--verify", "--hash", f"refs/heads/{branch}", timeout=timeout, check=True)
         head = result.stdout.removesuffix(b"\n").decode("ascii")
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
@@ -4133,56 +4141,130 @@ class Checker:
             raise self.cache[key]
         return self.cache[key]
 
-    def has_commits(self):
+    @staticmethod
+    def git_read(root, *args, codes=(0,)):
+        fix = "Check the repository and its worktree registrations before retrying."
         try:
-            return subprocess.run(["git", "-C", str(self.cfg.root), "rev-parse", "--verify", "--quiet", "HEAD"],
-                                  capture_output=True).returncode == 0
-        except OSError:
-            return False
+            result = repo_git(root, *args)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise Problem(f"could not inspect Git in {root}: {error}", fix) from error
+        if result.returncode not in codes:
+            detail = os.fsdecode(result.stderr).strip() or f"exit {result.returncode}"
+            raise Problem(f"could not run git {args[0]} in {root}: {detail}", fix)
+        return result
+
+    def check_git_head(self):
+        root = self.cfg.root
+        result = self.git_read(root, "rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1, 128))
+        if result.returncode:
+            detail = os.fsdecode(result.stderr).strip()
+            raise Problem(f"a worktree needs a git repository with a commit in {root}" + (f": {detail}" if detail else ""),
+                          "Run `git init` and make a first commit, or remove `worktree` from this member.")
+
+    @staticmethod
+    def canonical_worktree(path):
+        try:
+            return pathlib.Path(path).resolve()
+        except (OSError, RuntimeError) as error:
+            raise Problem(f"could not resolve worktree path {path}: {error}",
+                          "Inspect the path and its registration before retrying.") from error
 
     def worktrees(self):
-        """{path: branch or None} for every checkout of this repository, as git lists them."""
-        out, path = {}, None
-        for line in subprocess.run(["git", "-C", str(self.cfg.root), "worktree", "list", "--porcelain"],
-                                   capture_output=True, text=True).stdout.splitlines():
-            if line.startswith("worktree "):
-                path = line[9:]
-                out[path] = None
-            elif line.startswith("branch refs/heads/"):
-                out[path] = line[18:]
+        """Canonical path to (local branch, prunable), with the primary checkout first."""
+        raw = self.git_read(self.cfg.root, "worktree", "list", "--porcelain", "-z").stdout
+        out = {}
+        for entry in raw.removesuffix(b"\0\0").split(b"\0\0"):
+            header, *fields = entry.split(b"\0")
+            path = pathlib.Path(os.fsdecode(header.removeprefix(b"worktree ")))
+            if not header.startswith(b"worktree ") or not path.is_absolute():
+                raise Problem(f"could not read Git's worktree registrations in {self.cfg.root}",
+                              "Run `git worktree list` in the team checkout and inspect its output.")
+            path = self.canonical_worktree(path)
+            if path in out:
+                raise Problem(f"ambiguous worktree registration for {path}",
+                              "Inspect the worktree registrations and resolve the duplicate before retrying.")
+            prefix = b"branch refs/heads/"
+            branch = next((os.fsdecode(field[len(prefix):]) for field in fields if field.startswith(prefix)), None)
+            prunable = any(field.split(b" ", 1)[0] == b"prunable" for field in fields)
+            out[path] = branch, prunable
         return out
 
-    def git(self, *args):
-        """Exit status of a git command in the repository."""
-        return subprocess.run(["git", "-C", str(self.cfg.root), *args], capture_output=True).returncode
+    def git_path(self, root, option):
+        raw = self.git_read(root, "rev-parse", "--path-format=absolute", option).stdout
+        path = pathlib.Path(os.fsdecode(raw.removesuffix(b"\n")))
+        if not path.is_absolute():
+            raise Problem(f"Git returned an invalid path for {option} in {root}",
+                          "Inspect the repository and its worktree registrations before retrying.")
+        return self.canonical_worktree(path)
 
     def check_worktree(self, p):
-        """A member's worktree is its own branch's checkout and nobody else's. Two branch names can map to
-        one path (`feature/a` and `feature-a`), and a path can hold something else already."""
-        branch, path = p["branch"], p["dir"]
-        if not self.probe("git", self.has_commits):
-            raise Problem(f"a worktree needs a git repository with a commit in {self.cfg.root}",
-                          "Run `git init` and make a first commit, or remove `worktree` from this member.")
-        git = self.git
-        if git("check-ref-format", "--branch", branch):
+        """Validate a planned member checkout and return whether it already exists."""
+        branch, configured = p["branch"], pathlib.Path(p["dir"])
+        root = self.cfg.root
+        self.probe("git", self.check_git_head)
+        ref = self.git_read(root, "check-ref-format", "--branch", branch, codes=(0, 1, 128))
+        if ref.returncode or ref.stdout.removesuffix(b"\n") != os.fsencode(branch):
             raise Problem(f"{branch!r} is not a branch name git accepts",
                           f"Change `user`, or this member's `worktree`, in {CONF}.")
-        change = f"Change `worktree` for one of them in {CONF}."
-        for other in (plan(self.cfg, n) for n in self.cfg.members if n != p["name"]):
-            if other["dir"] == path and other["branch"] != branch:
-                raise Problem(f"its worktree for branch {branch} would be {path}, which is also the worktree of"
-                              f" @{other['name']}'s branch {other['branch']}", change)
+        path = self.canonical_worktree(configured)
         trees = self.probe("worktrees", self.worktrees)
-        if path in trees and trees[path] != branch:
-            raise Problem(f"the worktree {path} is on branch {trees[path] or '(none)'}, not {branch}",
-                          f"Run `git -C {path} switch {branch}`, or change this member's `worktree` in {CONF}.")
-        if path not in trees and pathlib.Path(path).exists():
+        if path == root or path == next(iter(trees)):
+            raise Problem(f"the worktree path {configured} aliases the main checkout",
+                          f"Choose a separate worktree path in {CONF}.")
+        if path != configured:
+            raise Problem(f"the worktree path {configured} is an alias for {path}",
+                          f"Use the registered checkout path or change `worktree_dir` in {CONF}.")
+
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            info = None
+        except OSError as error:
+            raise Problem(f"could not inspect worktree path {path}: {error}",
+                          "Inspect the path and its Git registration before retrying.") from error
+
+        existing, current = path in trees, branch
+        if existing:
+            current, prunable = trees[path]
+            if prunable or info is None or not stat.S_ISDIR(info.st_mode):
+                raise Problem(f"stale worktree registration for {path}",
+                              "Inspect the missing or stale checkout and its registration before retrying.")
+            if current is None:
+                raise Problem(f"the worktree {path} has a detached HEAD",
+                              "Inspect its work and switch to an appropriate local branch before retrying.")
+            if not p["reusable"] and current != branch:
+                switch = shlex.join(["git", "-C", str(path), "switch", branch])
+                raise Problem(f"the worktree {path} is on branch {current}, not {branch}",
+                              f"Run `{switch}`, or change this member's `worktree` in {CONF}.")
+            head = self.git_read(path, "symbolic-ref", "HEAD").stdout.removesuffix(b"\n")
+            common = self.probe("git-common-dir", lambda: self.git_path(root, "--git-common-dir"))
+            if (head != os.fsencode(f"refs/heads/{current}") or self.git_path(path, "--show-toplevel") != path
+                    or self.git_path(path, "--git-common-dir") != common):
+                raise Problem(f"the worktree {path} does not match its registration in {root}",
+                              "Inspect the checkout and its Git registration before retrying.")
+            if self.git_read(path, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", codes=(0, 1)).returncode:
+                raise Problem(f"the worktree {path} has no checked-out commit on {current}",
+                              "Inspect its work and switch to a local branch with a commit before retrying.")
+        elif info is not None:
             raise Problem(f"the worktree path {path} exists but is not a checkout of this repository",
-                          f"Move it away, or set `worktree_dir` in {CONF}.")
-        held = [t for t, b in trees.items() if b == branch and t != path]
-        if held:
-            raise Problem(f"the worktree branch {branch} is already checked out in {held[0]}",
-                          f"Give this member a branch of its own: `worktree = true`, or another branch name, in {CONF}.")
+                          f"Inspect it with the owner, or set `worktree_dir` in {CONF}.")
+
+        pin = self.cfg.members[p["name"]].get("worktree")
+        for name, settings in self.cfg.members.items():
+            if name == p["name"] or not settings.get("worktree"):
+                continue
+            if isinstance(pin, str) and settings["worktree"] == pin:
+                continue                         # two members explicitly share the same pinned checkout
+            other = plan(self.cfg, name)
+            if self.canonical_worktree(other["dir"]) == path or other["branch"] == current:
+                raise Problem(f"worktree {path} on branch {current} conflicts with @{name}'s reserved"
+                              f" worktree {other['dir']} for branch {other['branch']}",
+                              f"Change `worktree` for one of them in {CONF}.")
+        for other_path, (other_branch, _) in trees.items():
+            if other_path != path and other_branch == current:
+                raise Problem(f"the worktree branch {current} is already checked out in {other_path}",
+                              f"Choose a separate branch for this member in {CONF}.")
+        return existing
 
     def check(self, p):
         """-> member dict with a launch-ready model, or raises Problem."""
@@ -4861,15 +4943,42 @@ def member_prompt(m, operator, cfg):
     where it works, and the rules that depend on that."""
     architect = m["role"] == "architect"            # #251, the owner: guided, never restricted
     if m["branch"]:
-        where = (f"You work in your own git worktree, `{m['dir']}`, on branch `{m['branch']}`. The main checkout is"
-                 f" `{cfg.root}`, on branch `{cfg.main_branch}`."
-                 + ("" if architect else " Stay in your worktree and on your branch."))
+        reusable = m.get("reusable", False)
+        worktree = f"You work in your own git worktree, `{m['dir']}`"
+        if not reusable:
+            worktree += f", on branch `{m['branch']}`"
+        where = f"{worktree}. The main checkout is `{cfg.root}`, on branch `{cfg.main_branch}`."
         if architect:
             rules = [f"- Commit as you need, on `{m['branch']}` by default. Before a new task, bring it up to date"
                      f" with `git merge {cfg.main_branch}`. Stage only your own files, never `git add -A` or"
                      " `git add .`; harness sandboxes may expose unrelated placeholders. If a commit fails (for"
                      f" example your sandbox blocks git), tell {operator}."]
+        elif m["role"] in DEVELOPER_ROLES:
+            where += " Stay in your worktree."
+            if reusable:
+                handoff = (f"- For a new ticket, {operator} assigns the branch name and full base commit. In this"
+                           " worktree, use `git status` to confirm no Git operation is in progress. Require successful,"
+                           " empty output from `git status --porcelain=v1 --untracked-files=all --ignore-submodules=none`."
+                           " Then run `git switch --no-track --no-overwrite-ignore -c <branch> <base-sha>` and verify"
+                           " the branch and HEAD before writing. For a revision, verify the existing branch and expected"
+                           " head and switch with the same clean-tree and ignored-file checks. If a check or switch fails,"
+                           f" report the branch, HEAD and status to {operator} and leave the work in place.")
+            else:
+                handoff = (f"- Stay on your configured branch `{m['branch']}`. Tell {operator} if the ticket needs"
+                           " a different branch.")
+            rules = [
+                handoff,
+                ("- Commit small changes on the assigned branch and name the exact branch and head when you ask"
+                 " for review. Stage only task files, never `git add -A` or `git add .`. If the sandbox blocks"
+                 f" a commit, tell {operator} and agree who commits it for you."),
+                ("- After review approval, you may push your own assigned ticket branch without force. If the"
+                 " project uses pull requests, you may open its pull request against the integration branch"
+                 " without asking again. Follow the project's review and check requirements. Never push main,"
+                 f" the integration branch or anyone else's branch. Never force-push or merge. Send conflicts that"
+                 f" need a merge to {operator}."),
+            ]
         else:
+            where += " Stay in your worktree and on your branch."
             rules = [f"- Commit your work on `{m['branch']}` as you go, in small commits with clear messages. That is the"
                      " only branch you commit to. Stage only task files, never `git add -A` or `git add .`;"
                      " harness sandboxes may expose unrelated placeholders. Never push, and never merge into or check out another branch:"
@@ -4913,16 +5022,23 @@ def render_team_brief(cfg, members, operator, closing=None):
                + (" the main checkout |" if trees else ""))
     for m in members:
         meta, _ = cfg.roles[m["role"]]
-        where = f" branch `{m['branch']}` in `{m['dir']}` |" if m["branch"] else " the main checkout |"
+        if m.get("reusable"):
+            where = f" worktree `{m['dir']}` |"
+        elif m["branch"]:
+            where = f" branch `{m['branch']}` in `{m['dir']}` |"
+        else:
+            where = " the main checkout |"
         out.append(f"| **{m['name']}** | {TABLE[m['harness']]['label']}, {m['model']}, {m['thinking']}"
                    f" | {m.get('notes') or meta['description']} |" + (where if trees else ""))
     if cfg.body:  # FACTORY.md without its own title and its notes to whoever edits it
         out += ["", re.sub(r"\A# .*\n+", "", re.sub(r"<!--.*?-->\n?", "", cfg.body, flags=re.S)).strip()]
     if trees:
-        out += ["", "## Worktrees", "",
-                f"To review a teammate's branch: `git diff {cfg.main_branch}...<branch>` shows its commits, from any"
-                " checkout, and `git -C <its path> status` shows what it has not committed yet. When you ask for a"
-                " review, name your branch."]
+        guidance = (f"To review a teammate's branch: `git diff {cfg.main_branch}...<branch>` shows its commits, from any"
+                    " checkout. Run `git -C <its path> branch --show-current` to read the checked-out branch and"
+                    " `git -C <its path> status` to see uncommitted changes. For committed work, name the branch and"
+                    " exact commit in the review request. For ordinary uncommitted work in the shared checkout,"
+                    " request review of the exact diff.")
+        out += ["", "## Worktrees", "", guidance]
     names = ", ".join("`" + m["name"] + "`" for m in members)
     messaging = " Use the send command in your standing instructions to message one or more teammates."
     out += ["", "## Talking to each other", "",
@@ -4945,20 +5061,24 @@ def message_for(cfg, m, members, operator, closing=None):
 
 
 def ensure_worktree(cfg, m):
-    """Create the member's checkout if it is not there (the check made sure an existing one is the right one).
-    -> None, or why git could not."""
+    """Recheck worktree identity at launch, then create the checkout if it is missing."""
     path = pathlib.Path(m["dir"])
-    if path.exists():
-        return None
-    git = ["git", "-C", str(cfg.root)]
-    known = subprocess.run(git + ["rev-parse", "--verify", "--quiet", f"refs/heads/{m['branch']}"],
-                           capture_output=True).returncode == 0
-    add = ["worktree", "add", str(path), m["branch"]] if known else [
-        "worktree", "add", "-b", m["branch"], "--no-track", str(path),
-    ]
-    p = subprocess.run(git + add, capture_output=True, text=True)
+    checker = Checker(cfg)
+    try:
+        if checker.check_worktree(m):
+            return None
+        known = checker.git_read(cfg.root, "rev-parse", "--verify", "--quiet", f"refs/heads/{m['branch']}",
+                                 codes=(0, 1)).returncode == 0
+        add = ["worktree", "add", str(path), m["branch"]] if known else [
+            "worktree", "add", "-b", m["branch"], "--no-track", str(path),
+        ]
+        p = repo_git(cfg.root, *add, timeout=None)
+    except Problem as error:
+        return f"{error.what}. {error.fix}"
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"could not create the worktree {path}: {error}"
     if p.returncode:
-        return f"could not create the worktree {path}: {p.stderr.strip()}"
+        return f"could not create the worktree {path}: {os.fsdecode(p.stderr).strip()}"
     print(f"created worktree {path} on branch {m['branch']}")
 
 

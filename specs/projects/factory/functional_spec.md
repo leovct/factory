@@ -115,6 +115,12 @@ A member may become busy after the readiness check. `up` follows a busy first br
 
 A member gets its standing instructions through its harness's instruction channel (as v1), then the team brief as its first message. A new member answers the operator with a `ready` line; a resumed member answers with what it was doing. The operator assigns no work before that reply. Each reply is delivered on its own; it may start its own operator turn or, if the operator is mid-turn, steer that one. Batching them is not required.
 
+### 6.5 Worktrees for tickets (#253)
+
+`worktree = true` gives developers and architects a stable linked checkout starting on `<user>/<member>`. Typically the operator assigns a fresh branch and full base commit for each developer ticket. Factory verifies the registered path belongs to the team repository and is on a local branch. Relaunch accepts dirty work in that checkout so the member can recover it. A string `worktree = "<branch>"` pins its branch.
+
+Before switching in place, the developer confirms a clean tree and no active Git operation. The worktree path, bootstrap ref, terminal, conversation and message delivery stay in place. A worktree developer can push only their assigned ticket branch without force and open its PR against the integration branch. The operator handles merges. The [leading guide](../../../skill/references/leading.md#clean-up-a-worktree-or-ticket-branch) describes owner-authorized cleanup.
+
 ## 7. Layout and teams
 
 ### 7.1 The team tab

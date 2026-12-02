@@ -191,7 +191,7 @@ The same edit names the operator's tab after the configured operator when the ta
 5. To start: selected members whose state is `not started` or `gone`. Preflight `checked()` on those: exit 2.
 6. `mark_operator`; write `team.json` (`root`, `team`, `core`, `up: true`). Settle launch facts before reading saved sessions, including on a running team.
 7. Print the interrupted line for each `gone` member (§8). If no member was live: list leftover message files and the count of pending pairs for the operator.
-8. `ensure_worktree` for every member to start (v1). A failure fails that member only.
+8. `ensure_worktree` rechecks the path's registration and identity in the team repository before reusing it, or creates the missing checkout. A developer or architect's boolean-true worktree can be on a different local branch. A branch pin must still match. Worktree Git reads and creation clear inherited `GIT_*` overrides and disable lazy fetching. A failure fails that member only.
 9. `keeper = ensure_keeper(…, force=True)`.
 10. For each member: `session_plan`; `start_member`; then, for a `gone` member, remove its old record (`hc.kill` first when it is a live terminal that stopped reporting, then `hc.rm`). The new terminal exists before the old record is removed, so the keeper never sees the member with no record.
 11. Run the placement edit in §5, also when no member needed starting. Swap reusable member and keeper blocks first. Place each remaining headless team terminal in the selected tab. Save only IDs in the winning document and label the panes it placed.

@@ -1460,6 +1460,10 @@ class UpTests(unittest.TestCase):
 
 @unittest.skipUnless(GIT, "git is not installed")
 class WorktreeTests(unittest.TestCase):
+    REUSABLE = formation({"lead-dev": {**CATALOG_MEMBERS["lead-dev"], "worktree": True}})
+    SWITCH = ("switch", "--no-track", "--no-overwrite-ignore", "-c")
+    PORCELAIN = ("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+
     BRIEF = '''
         [members.backend-dev]
         harness = "codex"
@@ -1501,8 +1505,9 @@ class WorktreeTests(unittest.TestCase):
             self.assertEqual(where, {"backend-dev": str(trees / "ada-backend-dev"), "backend-dev-2": str(trees / "feature-login"),
                                      "frontend-dev": str(trees / "feature-login"), "reviewer": str(e.repo)})
             prompt = e.run("brief", "backend-dev").stdout
-            self.assertIn("Commit your work on `ada/backend-dev`", prompt)
-            self.assertIn("`git merge main`", prompt)
+            self.assertIn("Commit small changes on the assigned branch", prompt)
+            self.assertIn("`git switch --no-track --no-overwrite-ignore -c <branch> <base-sha>`", prompt)
+            self.assertNotIn("`git merge main`", prompt)
             self.assertIn("agree who commits it for you", prompt)
             self.assertNotIn("Never run `git commit`", prompt)
             staging = "Stage only task files, never `git add -A` or `git add .`"
@@ -1512,8 +1517,13 @@ class WorktreeTests(unittest.TestCase):
             self.assertIn("Do not stage files. Never run `git commit`, `git merge` or `git push`. "
                           "operator stages only task files and commits.", shared)
             self.assertNotIn(staging, shared)
+            pinned = e.run("brief", "backend-dev-2").stdout
+            self.assertIn("Stay on your configured branch `feature/login`", pinned)
+            self.assertIn("push your own assigned ticket branch without force", pinned)
+            self.assertNotIn("git switch", pinned)
             brief = e.run("brief").stdout
             self.assertIn("| branch `feature/login` in `" + str(trees / "feature-login") + "` |", brief)
+            self.assertIn("| worktree `" + str(trees / "ada-backend-dev") + "` |", brief)
             self.assertIn("`git diff main...<branch>`", brief)
             self.assertIn("| the main checkout |", brief)
             with contextlib.redirect_stdout(io.StringIO()) as again:
@@ -1555,9 +1565,11 @@ class WorktreeTests(unittest.TestCase):
             self.assertIn("- You may commit as you need. Other agents work in this checkout too", shared)
             self.assertIn("tell operator what you committed", shared)
             lead = e.run("brief", "lead-dev").stdout
-            self.assertIn("That is the only branch you commit to.", lead)
-            self.assertIn("Stay in your worktree and on your branch.", lead)
-            self.assertIn("Never push, and never merge into or check out another branch", lead)
+            self.assertIn("Stay in your worktree.", lead)
+            self.assertIn("push your own assigned ticket branch without force", lead)
+            self.assertIn("its pull request against the integration branch without asking again", lead)
+            self.assertIn("Never push main, the integration branch or anyone else's branch.", lead)
+            self.assertIn("Never force-push or merge.", lead)
             reviewer = e.run("brief", "reviewer").stdout
             self.assertIn("Do not stage files. Never run `git commit`, `git merge` or `git push`.", reviewer)
             self.assertIn("You are read-only", reviewer)
@@ -1580,6 +1592,8 @@ class WorktreeTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0], [
                     "git", "-C", str(e.repo), "worktree", "add", "-b", "ada/backend-dev", "--no-track", member["dir"],
                 ])
+                git_env = run.call_args.kwargs["env"]
+                self.assertEqual({k: v for k, v in git_env.items() if k.startswith("GIT_")}, {"GIT_NO_LAZY_FETCH": "1"})
             self.assertEqual(config.read_bytes(), before)
 
     def test_numbered_worktree_and_no_repository(self):
@@ -1592,6 +1606,7 @@ class WorktreeTests(unittest.TestCase):
             self.assertTrue((e.root / "repo.worktrees/ada-reviewer-2").is_dir())
             self.assertIs(factory.Config(e.repo).members["reviewer-2"]["worktree"], True)
         with Env(team_brief(self.BRIEF)) as e:  # not a git repository
+            (e.root / "bin/git").symlink_to(GIT)
             p = e.run("check", "backend-dev", check=False)
             self.assertEqual(p.returncode, 2)
             self.assertIn("a worktree needs a git repository with a commit", p.stdout)
@@ -1608,10 +1623,195 @@ class WorktreeTests(unittest.TestCase):
                 self.assertIn(needle, result.stdout)
             self.assertFalse((e.root / "repo.worktrees").exists())
 
+    def checkout(self, env, name="lead-dev"):
+        cfg = factory.Config(env.repo)
+        member = factory.plan(cfg, name)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(factory.ensure_worktree(cfg, member))
+        return cfg, member, pathlib.Path(member["dir"])
+
+    @staticmethod
+    def commit(root, message):
+        e2e.git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", message)
+        return e2e.git(root, "rev-parse", "HEAD").stdout.strip()
+
+    def test_reusable_checkout_takes_two_ticket_bases_and_keeps_dirty_work(self):
+        with Env(self.REUSABLE, git=True) as e:
+            cfg, member, directory = self.checkout(e)
+            base1 = e2e.git(e.repo, "rev-parse", "HEAD").stdout.strip()
+            bootstrap = self.commit(directory, "unpublished bootstrap work")
+            base2 = self.commit(e.repo, "new integration base")
+            heads = []
+            for index, base in enumerate((base1, base2), start=1):
+                branch = f"ada/ticket-{index}"
+                e2e.git(directory, *self.SWITCH, branch, base)
+                self.assertEqual(e2e.git(directory, "branch", "--show-current").stdout.strip(), branch)
+                self.assertEqual(e2e.git(directory, "rev-parse", "HEAD").stdout.strip(), base)
+                heads.append(self.commit(directory, f"ticket {index}"))
+                e.run("check", "lead-dev")
+                self.assertIsNone(factory.ensure_worktree(cfg, member))
+            dirty = directory / "untracked.txt"
+            dirty.write_text("unfinished ticket 2\n")
+            e.run("check", "lead-dev")
+            self.assertIsNone(factory.ensure_worktree(cfg, member))
+            self.assertEqual(dirty.read_text(), "unfinished ticket 2\n")
+            self.assertEqual(e2e.git(directory, "rev-parse", "HEAD").stdout.strip(), heads[1])
+            self.assertEqual(e2e.git(e.repo, "rev-parse", "refs/heads/ada/lead-dev").stdout.strip(), bootstrap)
+            self.assertEqual(e2e.git(e.repo, "rev-parse", "HEAD").stdout.strip(), base2)
+            self.assertNotEqual(*heads)
+            brief = e.run("brief").stdout
+            self.assertIn(f"| worktree `{directory}` |", brief)
+            self.assertNotIn("branch `ada/lead-dev`", brief)
+            self.assertIn("git -C <its path> branch --show-current", brief)
+
+    def test_reusable_worktree_rejects_detached_stale_and_foreign_checkouts(self):
+        for case, expected in (("detached", "detached HEAD"), ("stale", "stale worktree registration"),
+                               ("foreign", "does not match its registration"), ("unborn", "has no checked-out commit")):
+            with self.subTest(case=case), Env(self.REUSABLE, git=True) as e:
+                cfg, member, directory = self.checkout(e)
+                if case == "detached":
+                    e2e.git(directory, "switch", "--detach")
+                elif case == "unborn":
+                    e2e.git(directory, "switch", "--orphan", "new-root")
+                else:
+                    directory.rename(e.root / "displaced")
+                    if case == "foreign":
+                        directory.mkdir()
+                        e2e.git(directory, "init", "-b", member["branch"])
+                        self.commit(directory, "foreign checkout claiming the same branch")
+                result = e.run("check", "lead-dev", check=False)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(expected, result.stdout)
+                self.assertIn(expected, factory.ensure_worktree(cfg, member))
+
+    def test_worktree_rejects_main_alias_and_other_members_reserved_branch(self):
+        brief = formation({name: {**CATALOG_MEMBERS[name], "worktree": True} for name in ("lead-dev", "backend-dev")})
+        with Env(brief, git=True) as e:
+            cfg = factory.Config(e.repo)
+            target = pathlib.Path(factory.plan(cfg, "lead-dev")["dir"])
+            target.parent.mkdir()
+            target.symlink_to(e.repo, target_is_directory=True)
+            refused = e.run("check", "lead-dev", check=False)
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("aliases the main checkout", refused.stdout)
+            target.unlink()
+            _, _, directory = self.checkout(e)
+            e2e.git(directory, *self.SWITCH, "ada/backend-dev", "HEAD")
+            refused = e.run("check", "lead-dev", check=False)
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("@backend-dev's reserved worktree", refused.stdout)
+
+    def test_launch_rechecks_registration_after_same_repo_git_pointer_changes(self):
+        with Env(self.REUSABLE, git=True) as e:
+            cfg, member, directory = self.checkout(e)
+            self.assertTrue(factory.Checker(cfg).check_worktree(member))
+            other = e.root / "other"
+            e2e.git(e.repo, "worktree", "add", "-b", "other-branch", str(other))
+            (directory / ".git").write_bytes((other / ".git").read_bytes())
+            self.assertIn("does not match its registration", factory.ensure_worktree(cfg, member))
+
+    def test_worktree_reads_and_creation_ignore_inherited_git_overrides(self):
+        with Env(self.REUSABLE, git=True) as e, Env(git=True) as other:
+            e2e.git(e.repo, "branch", "-m", "integration")
+            e2e.git(other.repo, "branch", "-m", "foreign")
+            env = {"GIT_DIR": str(other.repo / ".git"), "GIT_COMMON_DIR": str(other.repo / ".git"),
+                   "GIT_NO_LAZY_FETCH": "0"}
+            before = e2e.git(other.repo, "worktree", "list", "--porcelain").stdout
+            with patch.dict(os.environ, env):
+                cfg, member, directory = self.checkout(e)
+                self.assertEqual(cfg.main_branch, "integration")
+                self.assertTrue(factory.Checker(cfg).check_worktree(member))
+            self.assertIn(str(directory), e2e.git(e.repo, "worktree", "list", "--porcelain").stdout)
+            self.assertEqual(e2e.git(other.repo, "worktree", "list", "--porcelain").stdout, before)
+            prompt = e.run("brief", "lead-dev", **env).stdout
+            self.assertIn("on branch `integration`", prompt)
+            self.assertNotIn("on branch `foreign`", prompt)
+
+    def test_worktree_inspection_failure_cannot_create_a_checkout(self):
+        with Env(self.REUSABLE, git=True) as e:
+            cfg = factory.Config(e.repo)
+            member = factory.plan(cfg, "lead-dev")
+            original = factory.repo_git
+
+            def git_with_failed_list(root, *args, **options):
+                if args[:2] == ("worktree", "list"):
+                    return subprocess.CompletedProcess(args, 128, b"", b"registration read refused")
+                return original(root, *args, **options)
+
+            with patch.object(factory, "repo_git", side_effect=git_with_failed_list) as run:
+                with self.assertRaisesRegex(factory.Problem, "registration read refused"):
+                    factory.Checker(cfg).check_worktree(member)
+                self.assertIn("registration read refused", factory.ensure_worktree(cfg, member))
+            self.assertFalse(any(c.args[1:3] == ("worktree", "add") for c in run.call_args_list))
+            self.assertFalse(pathlib.Path(member["dir"]).exists())
+
+    def test_shared_developer_keeps_no_stage_commit_and_push_rules(self):
+        with Env(formation({"lead-dev": CATALOG_MEMBERS["lead-dev"]})) as e:
+            prompt = e.run("brief", "lead-dev").stdout
+            self.assertIn("Do not stage files. Never run `git commit`, `git merge` or `git push`.", prompt)
+            self.assertNotIn("push your own assigned ticket branch", prompt)
+
+    def test_mixed_brief_keeps_shared_checkout_reviews_diff_first(self):
+        members = {"lead-dev": CATALOG_MEMBERS["lead-dev"],
+                   "architect": {**CATALOG_MEMBERS["architect"], "worktree": True}}
+        with Env(formation(members), git=True) as e:
+            brief = e.run("brief").stdout
+            row = next(line for line in brief.splitlines() if line.startswith("| **lead-dev** |"))
+            self.assertTrue(row.endswith("| the main checkout |"))
+            self.assertIn("For committed work, name the branch and exact commit in the review request.", brief)
+            self.assertIn("For ordinary uncommitted work in the shared checkout, request review of the exact diff.", brief)
+
+    def test_ticket_switch_leaves_existing_branch_and_ignored_file_alone(self):
+        with Env(self.REUSABLE, git=True) as e:
+            _, member, directory = self.checkout(e)
+            base = e2e.git(directory, "rev-parse", "HEAD").stdout.strip()
+            e2e.git(e.repo, "branch", "ada/existing", base)
+            untracked = directory / "untracked"
+            untracked.write_text("wait before switching\n")
+            self.assertIn("?? untracked", e2e.git(directory, *self.PORCELAIN).stdout)
+            untracked.unlink()
+
+            (e.repo / ".git/info/exclude").write_text("cache.txt\n")
+            incoming = e.repo / "cache.txt"
+            incoming.write_text("incoming tracked file\n")
+            e2e.git(e.repo, "add", "-f", "cache.txt")
+            new_base = self.commit(e.repo, "track cache path in the ticket base")
+            ignored = directory / "cache.txt"
+            ignored.write_text("keep the local ignored file\n")
+            self.assertEqual(e2e.git(directory, *self.PORCELAIN).stdout, "")
+
+            for new_branch, sha in (("ada/existing", base), ("ada/conflicting", new_base)):
+                switched = e2e.git(directory, *self.SWITCH, new_branch, sha, check=False)
+                self.assertNotEqual(switched.returncode, 0)
+                self.assertEqual(e2e.git(directory, "branch", "--show-current").stdout.strip(), member["branch"])
+                self.assertEqual(e2e.git(directory, "rev-parse", "HEAD").stdout.strip(), base)
+                self.assertEqual(ignored.read_text(), "keep the local ignored file\n")
+            self.assertNotEqual(e2e.git(e.repo, "show-ref", "--verify", "--quiet", "refs/heads/ada/conflicting",
+                                      check=False).returncode, 0)
+            self.assertEqual(e2e.git(e.repo, "rev-parse", "refs/heads/ada/existing").stdout.strip(), base)
+
+    def test_paused_merge_bars_ticket_start_even_when_porcelain_is_empty(self):
+        with Env(self.REUSABLE, git=True) as e:
+            _, member, directory = self.checkout(e)
+            base = self.commit(e.repo, "other empty commit")
+            e2e.git(directory, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "merge", "--no-ff", "--no-commit", base)
+            self.assertEqual(e2e.git(directory, *self.PORCELAIN).stdout, "")
+            self.assertEqual(e2e.git(directory, "rev-parse", "MERGE_HEAD").stdout.strip(), base)
+            prompt = e.run("brief", "lead-dev").stdout
+            self.assertIn("confirm no Git operation is in progress", prompt)
+            result = e2e.git(directory, *self.SWITCH, "ada/new-ticket", base, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(e2e.git(directory, "branch", "--show-current").stdout.strip(), member["branch"])
+            self.assertNotEqual(e2e.git(e.repo, "show-ref", "--verify", "--quiet", "refs/heads/ada/new-ticket",
+                                      check=False).returncode, 0)
+
     def test_check_rejects_unregistered_or_wrong_branch_directory(self):
         for existing in ("directory", "wrong-branch"):
             with self.subTest(existing=existing), Env(git=True) as e:
-                e.write_brief(CATALOG.replace('[members.lead-dev]', '[members.lead-dev]\nworktree = true'))
+                setting = "true" if existing == "directory" else '"ada/lead-dev"'
+                e.write_brief(CATALOG.replace('[members.lead-dev]', f'[members.lead-dev]\nworktree = {setting}'))
                 target = e.root / "repo.worktrees/ada-lead-dev"
                 if existing == "directory":
                     target.mkdir(parents=True)
@@ -3331,6 +3531,37 @@ class TeamCommandTests(TeamCase):
             now = time.monotonic()
             return actual(log, box, briefs, now, now)
         self.enterContext(patch.object(factory, "wait_briefs", wait))
+
+    @unittest.skipUnless(GIT, "git is not installed")
+    def test_up_reuses_dirty_developer_and_architect_paths_after_branch_switches(self):
+        names = ("lead-dev", "architect")
+        self.env.write_brief(formation({name: {**CATALOG_MEMBERS[name], "worktree": True} for name in names}))
+        e2e.git(self.root, "init", "-b", "main")
+        base = WorktreeTests.commit(self.root, "integration base")
+        self.fake.on_run("architect", status="idle")
+        self.cfg = factory.Config(self.root)
+
+        def up():
+            code, out, err = self.cmd(self.operator, "up", *names, "--timeout", "2")
+            self.assertEqual(code, 0, out + err)
+            return self.member_terms()
+
+        before = up()
+        paths = {name: pathlib.Path(factory.plan(self.cfg, name)["dir"]) for name in names}
+        for name, path in paths.items():
+            e2e.git(path, *WorktreeTests.SWITCH, f"ada/ticket-{name}", base)
+            (path / "pending.txt").write_text(name)
+        code, out, err = self.cmd(self.operator, "down", *names)
+        self.assertEqual(code, 0, out + err)
+        after = up()
+        for name, path in paths.items():
+            self.assertNotEqual(before[name], after[name])
+            self.assertEqual(self.hc.get(after[name])["cwd"], str(path))
+            self.assertEqual(e2e.git(path, "branch", "--show-current").stdout.strip(), f"ada/ticket-{name}")
+            self.assertEqual((path / "pending.txt").read_text(), name)
+        prompt = (self.state_dir / "architect.md").read_text()
+        self.assertIn("Commit as you need, on `ada/architect` by default.", prompt)
+        self.assertNotIn("Never force-push or merge", prompt)
 
     def test_a_busy_first_brief_waits_for_the_original_id_through_a_guard_refusal(self):
         clock = self.clock
@@ -11206,7 +11437,8 @@ class ConfigTests(unittest.TestCase):
             self.assertIn("GitHub Issues on o/r", sent)       # FACTORY.md is the prose of the brief ...
             self.assertNotIn("\n# Team\n", sent)              # ... without its own title
             self.assertNotIn("for the editor", sent)           # ... and without its comments
-            self.assertIn("branch `ada/lead-dev`", sent)       # worktree branches start with the user's name
+            self.assertIn(f"worktree `{e.root / 'repo.worktrees' / 'ada-lead-dev'}`", sent)
+            self.assertNotIn("branch `ada/lead-dev`", sent)
             self.assertIn("The team brief says where tasks are tracked", e.run("brief", "lead-dev").stdout)
             e.write_brief(team_brief('user = "peter"\n' + team))
             self.assertEqual(factory.plan(factory.Config(e.repo), "lead-dev")["branch"], "peter/lead-dev")
@@ -12071,6 +12303,7 @@ class SkillTextTests(unittest.TestCase):
                 if page == factory.SKILL.parent / "README.md" and line == banner:
                     continue
                 prose = re.sub(r"https?://[^\s)>`]+", "", line)
+                prose = prose.replace("git status --porcelain=v1", "git status")  # Git's status format
                 self.assertIsNone(removed.search(prose), f"{page}:{number}: {line}")
 
     def test_commands_named_in_the_text_exist(self):
