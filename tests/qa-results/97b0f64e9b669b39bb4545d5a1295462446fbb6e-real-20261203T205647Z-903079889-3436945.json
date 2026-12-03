@@ -1,0 +1,831 @@
+{
+ "run_id": "20261203T205647Z-903079889-3436945",
+ "mode": "real",
+ "candidate": "97b0f64e9b669b39bb4545d5a1295462446fbb6e",
+ "candidate_dirty": false,
+ "factory_version": "e9b01c97e5fd",
+ "complete": true,
+ "started": "2026-12-03T20:56:47Z",
+ "finished": "2026-12-03T22:14:25Z",
+ "hashes": {
+  "qa.toml": "d5ef8e230dc0525578a8cb0f9dd8afe87f6b232c20a9029330acb1355546157c",
+  "qa.py": "c4ae49a3d975fb3f159b21bec4a64b9b39027225ac0b59c85f6053c6af8ed3e3",
+  "replay.py": "259cf800ba2d143ee39984e02cc93e36f55688997ffe71ce51456fa30f666d0a",
+  "live.py": "bb90b9ddab193a093288802f84e3f95bf208c63b49174ccfb503d58adcc4d154",
+  "e2e.py": "3134a2d4aaee2cfd1e07472ef13eed43c71af169a6c5c630f984053c8b8ab4a6"
+ },
+ "harnesses": {
+  "member-claude": {
+   "model": "claude-fable-5-2",
+   "version": "2.1.334 (Claude Code)"
+  },
+  "hc_version": "hc 0.1.20",
+  "rodeo_version": "rodeo 0.2.1",
+  "member-codex": {
+   "model": "gpt-6.2-astra",
+   "version": "codex-cli 0.173.0"
+  },
+  "operator-claude": {
+   "model": "claude-fable-5-2",
+   "version": "2.1.334 (Claude Code)"
+  },
+  "operator-codex": {
+   "model": "gpt-6.2-astra",
+   "version": "codex-cli 0.173.0"
+  },
+  "lead-dev-codex": {
+   "model": "gpt-6.2-astra",
+   "version": "codex-cli 0.173.0",
+   "thinking": "medium"
+  },
+  "reviewer-claude": {
+   "model": "claude-fable-5-2",
+   "version": "2.1.334 (Claude Code)",
+   "thinking": "medium"
+  }
+ },
+ "evidence": "/home/peter/Dev/qa-runs/real-2",
+ "rows": [
+  {
+   "id": "QA-024",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MemberNoteTests.test_a_restarted_keeper_repeats_nothing"
+   ]
+  },
+  {
+   "id": "QA-025",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_survives_keeper_restart"
+   ]
+  },
+  {
+   "id": "QA-060",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_refused_while_an_older_keeper_serves"
+   ]
+  },
+  {
+   "id": "QA-061",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_cancel_and_down_cancel_refused_while_an_older_keeper_serves"
+   ]
+  },
+  {
+   "id": "QA-059",
+   "by": "live",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "codex: the lead-dev never reported blocked (last working)",
+   "refs": [
+    "member-codex.json: case 7 pending-restart codex"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-035",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "killed t2",
+    "live keepers at cutoff ['t6']",
+    "22 recorded inputs cover every delivered envelope"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stale-review"
+  },
+  {
+   "id": "QA-058",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "killed t2",
+    "live keepers at cutoff ['t6']",
+    "26 recorded inputs cover every delivered envelope"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stop-resume"
+  },
+  {
+   "id": "QA-053",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "28 copies, 23 committed messages"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stale-review"
+  },
+  {
+   "id": "QA-054",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "28 copies, 24 committed messages"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stop-resume"
+  },
+  {
+   "id": "QA-055",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "13 copies, 12 committed messages"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/question-two"
+  },
+  {
+   "id": "QA-056",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "12 copies, 11 committed messages"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/updates"
+  },
+  {
+   "id": "QA-057",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "5 copies, 5 committed messages"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/replace-chain"
+  },
+  {
+   "id": "QA-047",
+   "by": "e2e",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "evidence.json sha256 c85b84586edaa7678706a263d14b78f550be4fbf2e709b2bc7f2b5ccda371058",
+    "no-unconfirmed: pass",
+    "one-prompt: pass",
+    "loaded-version: pass",
+    "planned (1): pass",
+    "reviewed (1): pass",
+    "checked (1): pass",
+    "integrated (1): pass",
+    "closed (1): pass",
+    "planned (2): pass",
+    "reviewed (2): pass",
+    "checked (2): pass",
+    "integrated (2): pass",
+    "closed (2): pass",
+    "planned (3): pass",
+    "reviewed (3): pass",
+    "checked (3): pass",
+    "integrated (3): pass",
+    "closed (3): pass",
+    "no-direct-code: pass",
+    "ci-green: pass",
+    "quiet-then-chase: pass",
+    "exit-then-up: pass",
+    "within-budget: pass"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/e2e"
+  },
+  {
+   "id": "QA-001",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "KeeperTests.test_between_turns_batches_the_backlog_and_leaves_steering_alone"
+   ]
+  },
+  {
+   "id": "QA-002",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MessageEnvelopeTests.test_batch_budget_uses_utf8_and_an_intact_singleton"
+   ]
+  },
+  {
+   "id": "QA-003",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MessageEnvelopeTests.test_recipient_and_send_time_stay_bound_to_the_committed_message"
+   ]
+  },
+  {
+   "id": "QA-004",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MessageEnvelopeTests.test_brief_and_automated_note_have_distinct_headers"
+   ]
+  },
+  {
+   "id": "QA-030",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 13 envelope codex"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-031",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 14 batch codex"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-070",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 10 idle-latency codex",
+    "member-claude.json: case 10 idle-latency claude"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-069",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-claude.json: case 13 claude-mentions claude"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-067",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: no unit test asserts the refusal for these flags yet"
+  },
+  {
+   "id": "QA-068",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: no unit test asserts the bare-name rendering yet"
+  },
+  {
+   "id": "QA-005",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_waiting_copy_never_delivered"
+   ]
+  },
+  {
+   "id": "QA-006",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_delivered_copy_gets_lead_line"
+   ]
+  },
+  {
+   "id": "QA-007",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_one_of_two_recipients_leaves_the_other"
+   ]
+  },
+  {
+   "id": "QA-008",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_drop_one_waiting_copy_keeps_the_rest"
+   ]
+  },
+  {
+   "id": "QA-023",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_never_arrived_follows_two_independent_chains_in_one_batch"
+   ]
+  },
+  {
+   "id": "QA-028",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 11 drop-one codex"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-034",
+   "by": "replay",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "the new request #14 was not delivered before the cutoff",
+   "refs": [
+    "R1 #9",
+    "N1 #10",
+    "N2 #11",
+    "new request #14"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stale-review"
+  },
+  {
+   "id": "QA-041",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "A #3",
+    "B #4",
+    "C #5",
+    "input line 74"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/replace-chain"
+  },
+  {
+   "id": "QA-042",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "A #3",
+    "inbox --id 3"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/replace-chain"
+  },
+  {
+   "id": "QA-009",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_cancel_working_member_ends_turn_holds_and_notifies"
+   ]
+  },
+  {
+   "id": "QA-010",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_down_cancel_keeps_queue_and_up_resumes_with_the_cancelled_closing"
+   ]
+  },
+  {
+   "id": "QA-011",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_release_delivers_in_order"
+   ]
+  },
+  {
+   "id": "QA-012",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "HoldTests.test_held_survives_keeper_restart_and_release_delivers_in_order"
+   ]
+  },
+  {
+   "id": "QA-062",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_plain_down_still_drops_and_plain_resume_keeps_pickup_text"
+   ]
+  },
+  {
+   "id": "QA-064",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "HoldTests.test_status_and_quiet_text_name_held_members"
+   ]
+  },
+  {
+   "id": "QA-065",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MemberNoteTests.test_errors_and_exits_are_noted_with_their_facts"
+   ]
+  },
+  {
+   "id": "QA-029",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 12 cancel-report codex"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-063",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 6 resume codex",
+    "member-claude.json: case 6 resume claude"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-036",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "W1 #9",
+    "W2 #11",
+    "report #14",
+    "run headers {'worktrees/fix/progress.txt': 1}",
+    "resumed in t7"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stop-resume"
+  },
+  {
+   "id": "QA-037",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "W1 #9",
+    "W2 #11"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stop-resume"
+  },
+  {
+   "id": "QA-013",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplyIntentTests.test_reply_tracks_each_recipient_and_keeps_answer_transport_visible"
+   ]
+  },
+  {
+   "id": "QA-077",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplyIntentTests.test_reply_tracks_each_recipient_and_keeps_answer_transport_visible"
+   ]
+  },
+  {
+   "id": "QA-015",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReviewRequestTests.test_queued_requests_recheck_for_each_recipient_and_keep_the_body"
+   ]
+  },
+  {
+   "id": "QA-032",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 15 linked-replies codex"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-050",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 15 linked-replies codex"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-051",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 15 linked-replies codex"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-038",
+   "by": "replay",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "pm answered before the note, so there was no missing reply to name",
+   "refs": [
+    "question to pm #8",
+    "question to lead-dev #9",
+    "quiet note #12"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/question-two"
+  },
+  {
+   "id": "QA-016",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplyIntentTests.test_no_wake_to_a_member_is_delivered_as_an_ordinary_message"
+   ]
+  },
+  {
+   "id": "QA-017",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplyIntentTests.test_no_wake_to_operator_and_member_defers_only_the_operator_copy"
+   ]
+  },
+  {
+   "id": "QA-018",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "KeeperTests.test_update_rides_in_full_with_the_next_ordinary_say_after_restart"
+   ]
+  },
+  {
+   "id": "QA-019",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "KeeperTests.test_update_that_misses_its_ride_becomes_ordinary"
+   ]
+  },
+  {
+   "id": "QA-020",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "KeeperTests.test_keeper_note_carries_no_update"
+   ]
+  },
+  {
+   "id": "QA-021",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "QuietTests.test_deferred_arrivals_do_not_restart_the_grace_or_repeat_a_quiet_note"
+   ]
+  },
+  {
+   "id": "QA-022",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "TeamLookupTests.test_inbox_by_numbers_and_ranges"
+   ]
+  },
+  {
+   "id": "QA-033",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "operator-claude.json: case 16 deferred-update claude"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-052",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "operator-codex.json: case 16 deferred-overflow codex"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/live"
+  },
+  {
+   "id": "QA-039",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "notes #9 #10",
+    "report #11",
+    "operator turn 3"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/updates"
+  },
+  {
+   "id": "QA-040",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "#9",
+    "#10",
+    "#11",
+    "input line 209 sha256 a082c6490a52"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/updates"
+  },
+  {
+   "id": "QA-026",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "WorktreeTests.test_reusable_checkout_takes_two_ticket_bases_and_keeps_dirty_work"
+   ]
+  },
+  {
+   "id": "QA-071",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "UpTests.test_failed_check_launches_nothing_and_explains_the_fix"
+   ]
+  },
+  {
+   "id": "QA-072",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "TeamCommandTests.test_up_names_only_the_operator_tab_and_moves_the_name_on_handoff"
+   ]
+  },
+  {
+   "id": "QA-073",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "TeamCommandTests.test_up_starts_briefs_and_saves_each_launch"
+   ]
+  },
+  {
+   "id": "QA-074",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "WorktreeTests.test_architects_get_commit_guidance_and_developers_keep_their_rules"
+   ]
+  },
+  {
+   "id": "QA-075",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "SkillTextTests.test_skill_text_teaches_separate_reviews"
+   ]
+  },
+  {
+   "id": "QA-076",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ConfigTests.test_init_seeds_small_and_brief_previews_edited_teams"
+   ]
+  },
+  {
+   "id": "QA-043",
+   "by": "replay",
+   "verdict": "fail",
+   "observed": true,
+   "reason": "a drop and a new request (workable alternative), not a replacement",
+   "refs": [
+    "R1 #9"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stale-review"
+  },
+  {
+   "id": "QA-044",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": true,
+   "refs": [
+    "lead-dev held in team.json"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stop-resume"
+  },
+  {
+   "id": "QA-045",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": true,
+   "refs": [
+    "both questions request a reply"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/question-two"
+  },
+  {
+   "id": "QA-046",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": true,
+   "refs": [
+    "both notes are updates"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/updates"
+  },
+  {
+   "id": "QA-066",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": true,
+   "refs": [
+    "resumed in t7"
+   ],
+   "evidence": "/home/peter/Dev/qa-runs/real-2/replay/stop-resume"
+  },
+  {
+   "id": "QA-048",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: needs the owner's approval of the GitHub login, after #202"
+  },
+  {
+   "id": "QA-049",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: not yet qualified on these harnesses"
+  },
+  {
+   "id": "QA-078",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: qa2 sent 30 review requests and no branch moved; QA-015 decides the logic only"
+  },
+  {
+   "id": "QA-079",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: the issues are open, and qa2 had no restart"
+  },
+  {
+   "id": "QA-080",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: every QA round and scenario so far uses a Claude operator"
+  },
+  {
+   "id": "QA-081",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: the scenarios and the e2e run are short"
+  }
+ ]
+}
