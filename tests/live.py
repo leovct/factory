@@ -5689,6 +5689,16 @@ def _case_14_overflow(team, view, log, member, run, role, harness):
             reason=None if ok else "the prefix, queued tail lookup, separate receipt or required effects were unproved")
 
 
+def _decoded_part(text):
+    """One part of a tool result: Codex's exec_command result is a JSON object whose output holds the real text
+    (after a plain "Script completed ... Output:" part in real-1 and real-2), so decode each part on its own."""
+    try:
+        inner = json.loads(text)
+    except ValueError:
+        return text
+    return inner["output"] if isinstance(inner, dict) and isinstance(inner.get("output"), str) else text
+
+
 def _overflow_lookup(calls, script, header, receipt, markers):
     """A paired candidate inbox result with the queued tail, and the subsequent effect call."""
     matched = None
@@ -5708,13 +5718,9 @@ def _overflow_lookup(calls, script, header, receipt, markers):
         except ValueError:
             parts = None
         if isinstance(parts, list):
-            output = "\n".join(part.get("text", "") for part in parts if isinstance(part, dict))
-        try:                                # Codex's exec_command result: JSON whose output holds the real text
-            inner = json.loads(output)
-        except ValueError:
-            inner = None
-        if isinstance(inner, dict) and isinstance(inner.get("output"), str):
-            output = inner["output"]
+            output = "\n".join(_decoded_part(part.get("text", "")) for part in parts if isinstance(part, dict))
+        else:
+            output = _decoded_part(output)
         if header + "\nOutcome: queued" in output:
             matched = index
     return None

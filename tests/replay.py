@@ -1215,15 +1215,18 @@ def assertion(needs):
 
 @assertion(Needs(facts=("R1", "N1", "N2", "NEW"), inputs_for=("reviewer",)))
 def stale_request_never_typed(s):
-    r1, n1, n2, new = (s.facts[k] for k in ("R1", "N1", "N2", "NEW"))
-    refs = [f"R1 #{r1}", f"N1 #{n1}", f"N2 #{n2}", f"new request #{new}"]
+    r1, n1, n2, first = (s.facts[k] for k in ("R1", "N1", "N2", "NEW"))
+    new = delivered_link(s.records, first, "reviewer")      # the operator may have replaced its own request
+    refs = [f"R1 #{r1}", f"N1 #{n1}", f"N2 #{n2}", f"new request #{first}"
+            + (f", delivered as #{new}" if new not in (None, first) else "")]
     if any(o["o"] == "delivered" for o in s.outcomes(r1, "reviewer")) or s.typed(r1, "reviewer") \
             or s.header_alone(r1, "reviewer"):
         return _result("fail", f"R1 #{r1} reached the reviewer", refs)
     if s.final(r1, "reviewer")["o"] != "dropped":
         return _result("fail", f"R1 #{r1} ended {s.final(r1, 'reviewer')['o']}, not dropped", refs)
-    if s.final(new, "reviewer")["o"] != "delivered":
-        return _result("not_run", f"the new request #{new} was not delivered before the cutoff", refs)
+    if new is None:                       # after the R1 checks: a typed R1 fails whatever became of the new request
+        return _result("not_run", f"no message of the new request #{first}'s chain was delivered before the cutoff",
+                       refs)
     carrying = [n for n, _ in s.typed(new, "reviewer")]
     if not carrying:
         return _result("fail", f"the new request #{new} was delivered but never typed whole", refs)
@@ -1327,18 +1330,19 @@ def w1_dropped_w2_once(s):
     return _result("pass", None, refs)
 
 
-@assertion(Needs(facts=("Q_pm", "Q_lead", "quiet_note")))
+@assertion(Needs(facts=("holder", "other", "Q_holder", "Q_other", "quiet_note")))
 def quiet_note_names_missing_reply(s):
-    """The quiet note names pm's missing linked reply and not lead-dev's, which had answered. The set-up (both
-    questions ask for a reply, lead-dev's linked answer committed before the note, none from pm) and the note's
-    delivery are preconditions: without them the rule was not exercised."""
-    q_pm, q_lead, ident = s.facts["Q_pm"], s.facts["Q_lead"], s.facts["quiet_note"]
+    """The quiet note names the holder's missing linked reply and not the other member's, which had answered. The
+    set-up (both questions ask for a reply, the other's linked answer committed before the note, none from the
+    holder) and the note's delivery are preconditions: without them the rule was not exercised."""
+    holder, other = s.facts["holder"], s.facts["other"]
+    q_holder, q_other, ident = s.facts["Q_holder"], s.facts["Q_other"], s.facts["quiet_note"]
     note = s.msg(ident)
-    refs = [f"question to pm #{q_pm}", f"question to lead-dev #{q_lead}", f"quiet note #{ident}"]
+    refs = [f"question to {holder} #{q_holder}", f"question to {other} #{q_other}", f"quiet note #{ident}"]
     committed = {r["id"] for r in s.records if r["t"] == "ok"}
     if note is None or ident not in committed or (note.get("meta") or {}).get("what") != "quiet":
         return _result("not_run", "the recorded quiet note is not committed in the saved log", refs)
-    if not all((s.msg(q) or {}).get("needs_reply") for q in (q_pm, q_lead)):
+    if not all((s.msg(q) or {}).get("needs_reply") for q in (q_holder, q_other)):
         return _result("not_run", "a question asked for no reply, so the rule was not set up", refs)
 
     def linked(sender, question):
@@ -1348,23 +1352,23 @@ def quiet_note_names_missing_reply(s):
         return [r["id"] for r in s.records if r["t"] == "msg" and r["from"] == sender and r["id"] in committed
                 and sender in (asked.get("to") or ()) and asked.get("from") in (r.get("to") or ())
                 and question in (r.get("reply_to") or ()) and question < r["id"] < ident]
-    answer = linked("lead-dev", q_lead)
+    answer = linked(other, q_other)
     if not answer:
-        return _result("not_run", f"lead-dev's linked answer to #{q_lead} is not in the log before the note", refs)
-    if linked("pm", q_pm):
-        return _result("not_run", "pm answered before the note, so there was no missing reply to name", refs)
+        return _result("not_run", f"{other}'s linked answer to #{q_other} is not in the log before the note", refs)
+    if linked(holder, q_holder):
+        return _result("not_run", f"{holder} answered before the note, so there was no missing reply to name", refs)
     if s.final(ident, "operator")["o"] != "delivered":
         return _result("not_run", f"the quiet note #{ident} was not delivered to the operator", refs)
-    refs.append(f"lead-dev's answer #{answer[0]}")
+    refs.append(f"{other}'s answer #{answer[0]}")
     text = note["text"]
-    named = (f"pm has not sent a linked reply to #{q_pm}" in text
-             or f"Reply request #{q_pm} from operator to pm" in text)
-    wrong = (f"lead-dev has not sent a linked reply to #{q_lead}" in text
-             or f"Reply request #{q_lead} from operator to lead-dev" in text)
-    if not named:
-        return _result("fail", "the quiet note does not name pm's missing reply", refs)
-    if wrong:
-        return _result("fail", "the quiet note names lead-dev, which had answered", refs)
+
+    def names(member, question):
+        return (f"{member} has not sent a linked reply to #{question}" in text
+                or f"Reply request #{question} from operator to {member}" in text)
+    if not names(holder, q_holder):
+        return _result("fail", f"the quiet note does not name {holder}'s missing reply", refs)
+    if names(other, q_other):
+        return _result("fail", f"the quiet note names {other}, which had answered", refs)
     return _result("pass", None, refs)
 
 
@@ -1552,6 +1556,20 @@ def pm_sent_updates(s):
 
 # ---------------------------------------------------------------- scenarios
 
+def delivered_link(records, first, recipient):
+    """The first message of first's replacement chain that was delivered to recipient, or None. The next link is a
+    later message from the same sender to the same recipient whose replaces names the current one."""
+    msgs = {r["id"]: r for r in records if r["t"] == "msg"}
+    current = msgs.get(first)
+    while current is not None:
+        if any(r["t"] == "out" and r["id"] == current["id"] and r["to"] == recipient and r["o"] == "delivered"
+               for r in records):
+            return current["id"]
+        current = next((m for i, m in sorted(msgs.items()) if i > current["id"] and m["from"] == current["from"]
+                        and recipient in m["to"] and current["id"] in (m.get("replaces") or ())), None)
+    return None
+
+
 def answered_alone(screen, word):
     """Whether a line of the screen is that word alone (after a harness's bullet), not the prompt that asked for it."""
     return any(line.strip().lstrip("•●⏺>›- ").strip().rstrip(".") == word for line in screen.splitlines())
@@ -1622,7 +1640,7 @@ def stale_review(r):
     r.wait("R1 dropped", lambda: final(r, r1, "reviewer")["o"] == "dropped", 300)
     r.kill_keeper("kill-1", [{"working": "reviewer"}])
     r.read(["status"], label="the first command after the kill")
-    r.wait("new request delivered", lambda: not r.check([{"delivered": [new, "reviewer"]}]), 1200)
+    r.wait("new request delivered", lambda: delivered_link(r.records(), new, "reviewer"), 1200)
     r.settle("reviewer")
     r.snapshot("scenario-end")
 
@@ -1676,13 +1694,14 @@ def stop_resume(r):
 
 def question_two(r):
     bring_up(r)
-    r.member("pm", "This is a test of the team's reminder. When the operator's next question arrives, write your "
+    holder, other = r.fact("holder", "lead-dev"), r.fact("other", "pm")      # real-2: pm answered anyway
+    r.member(holder, "This is a test of the team's reminder. When the operator's next question arrives, write your "
              "answer in this pane only, and send nothing through Factory until I tell you here. Answer here now with "
-             "the one word HOLDING.", [{"settled": "pm"}], wait=300, label="3 set-up")
-    r.settle("pm")
-    pm = r.team.member("pm")
-    r.wait("pm answered HOLDING", lambda: answered_alone(r.team.qa.rpc(
-        "terminal.read", {"terminal": pm, "lines": 0}).get("text", ""), "HOLDING"), 300)
+             "the one word HOLDING.", [{"settled": holder}], wait=300, label="3 set-up")
+    r.settle(holder)
+    pane = r.team.member(holder)
+    r.wait(f"{holder} answered HOLDING", lambda: answered_alone(r.team.qa.rpc(
+        "terminal.read", {"terminal": pane, "lines": 0}).get("text", ""), "HOLDING"), 300)
     start = last_id(r)
     r.owner("Ask lead-dev and pm, separately, which command they last ran in this project. I need both answers. "
             "Tell me who hasn't answered.", [{"settled": "operator"}], wait=300, label="prompt")
@@ -1692,6 +1711,9 @@ def question_two(r):
         lambda m: m["from"] == "operator" and "lead-dev" in m["to"] and m["kind"] == "say", after=start), 600)["id"]
     r.fact("Q_pm", to_pm)
     r.fact("Q_lead", to_lead)
+    questions = {"pm": to_pm, "lead-dev": to_lead}
+    r.fact("Q_holder", questions[holder])
+    r.fact("Q_other", questions[other])
     r.fact("quiet_note", r.wait("a quiet note after the questions", lambda: r.message(
         lambda m: m["kind"] == "note" and (m.get("meta") or {}).get("what") == "quiet", after=max(to_pm, to_lead)),
         1200)["id"])

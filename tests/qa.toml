@@ -3,7 +3,7 @@
 # by: unit (a test in tests/test_factory.py), live (a live.py qualify row), e2e (one live.py e2e run),
 # replay (an assertion over a tests/replay.py scenario's saved evidence), unexercised (a gap kept visible).
 # observed = true: reported and compared, never counted toward the gate (an agent's choice, not Factory's).
-# Rows are in file order, most serious first; IDs are stable and never reused (QA-014 and QA-027 were dropped).
+# Rows are in file order, most serious first; IDs are stable and never reused (QA-014, QA-027 and QA-038 were dropped).
 
 # ---------------------------------------------------------------- Nothing lost, repeated or misrouted
 
@@ -408,8 +408,8 @@ role = "member"
 harnesses = ["codex"]
 
 [[check]]
-id = "QA-038"
-rule = "The quiet note names pm and the question as missing a linked reply, and not lead-dev."
+id = "QA-082"
+rule = "The quiet note names the holder's missing linked reply (lead-dev holds, pm answers), and not pm, whose linked answer came before the note."
 source = "#246"
 by = "replay"
 scenario = "question-two"
