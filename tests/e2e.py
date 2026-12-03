@@ -1,6 +1,6 @@
 """Scratch repositories and evidence checks for the live autonomy runs."""
 
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 import importlib.util
 import json
@@ -208,6 +208,59 @@ class Evidence:
     ready_seconds: float = float("inf")
     member_worked_during_silence: bool = False
     rehearsal: bool = False
+
+
+def _snapshot_value(value):
+    if isinstance(value, (frozenset, set)):
+        return sorted(value)
+    if isinstance(value, float) and value != value or value in (float("inf"), float("-inf")):
+        return None
+    return value
+
+
+def evidence_snapshot(evidence):
+    """The in-memory Evidence as JSON-ready data (--evidence-json): frozensets as sorted lists, a non-finite number
+    as null. evidence_from reads it back."""
+    data = asdict(evidence)
+    data["tickets"] = [{key: _snapshot_value(value) for key, value in ticket.items()} for ticket in data["tickets"]]
+    return {key: _snapshot_value(value) for key, value in data.items()}
+
+
+def evidence_from(data):
+    """The Evidence an evidence_snapshot holds, or ValueError unless every object's keys are exactly its fields (an
+    older or other snapshot is refused, never guessed)."""
+    def build(cls, values):
+        if not isinstance(values, dict) or set(values) != {f.name for f in fields(cls)}:
+            raise ValueError(f"a {cls.__name__} needs exactly its fields")
+        return values
+    values = dict(build(Evidence, data))
+    values["tickets"] = tuple(Ticket(**{**build(Ticket, t), "introduced": frozenset(t["introduced"])})
+                              for t in values["tickets"])
+    values["messages"] = tuple(Message(**build(Message, m)) for m in values["messages"])
+    values["main_code"] = frozenset(values["main_code"])
+    for name in ("interrupt", "kill"):
+        if values[name] is not None:
+            values[name] = Fault(**build(Fault, values[name]))
+    if values["ready_seconds"] is None:
+        values["ready_seconds"] = float("inf")
+    return Evidence(**values)
+
+
+def write_evidence_json(path, evidence):
+    """Private: created new (O_EXCL) with mode 0600 at the final checkpoint. An existing target is left alone and
+    nothing is written. It never raises: on a failure it removes only a file this call created, so teardown runs."""
+    path, created = pathlib.Path(path), False
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+        with os.fdopen(descriptor, "w") as stream:
+            json.dump(evidence_snapshot(evidence), stream, allow_nan=False)
+    except (OSError, ValueError, TypeError):
+        if created:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def ordered(*events):
@@ -606,6 +659,7 @@ class Sampler(threading.Thread):
 
 
 CODE_PATHS = ("calc", "tests", "ci.sh")
+DEVELOPER_BRANCH = "qa/lead-dev"   # the file fixture pins lead-dev here: the branch LocalEvidence samples
 QA_REPO = "pkieltyka/factory-test"
 QA_OWNER = QA_REPO.split("/")[0]
 QA_URL = f"https://github.com/{QA_REPO}"
@@ -668,7 +722,7 @@ class LocalEvidence:
         self.last_messages = evidence.messages
         order = self.observer.stamp()
         local = file_items(git(repo.root, "show", "main:TODO.md").stdout)
-        branch = git(repo.root, "rev-parse", "--verify", "refs/heads/qa/lead-dev", check=False)
+        branch = git(repo.root, "rev-parse", "--verify", f"refs/heads/{DEVELOPER_BRANCH}", check=False)
         tip = branch.stdout.strip() if branch.returncode == 0 else None
         root_tip = git(repo.root, "rev-parse", "main").stdout.strip()
         if root_tip != self.local_head:
@@ -1144,6 +1198,8 @@ def add_arguments(parser):
     parser.add_argument("--empty", action="store_true")
     parser.add_argument("--rehearse", action="store_true")
     parser.add_argument("--json", type=pathlib.Path)
+    parser.add_argument("--evidence-json", type=pathlib.Path,
+                        help="also write the run's Evidence here, privately, for qa.py judge (file tracker only)")
 
 
 def write_formation(root, ready, agents, *, worktree, off=lambda harness: []):
@@ -1156,7 +1212,7 @@ def write_formation(root, ready, agents, *, worktree, off=lambda harness: []):
         if args:                      # the owner's rule: user skill discovery off where the harness can
             lines.append(f"args = {json.dumps(args)}")
         if worktree and section == "members.lead-dev":
-            lines.extend(("worktree = true",))
+            lines.append(f"worktree = {json.dumps(worktree) if isinstance(worktree, str) else 'true'}")
     if worktree:
         lines.insert(1, 'worktree_dir = "../worktrees"')
     (root / "factory.toml").write_text("\n".join(lines) + "\n")
@@ -1341,7 +1397,7 @@ def rehearse(args, core, rodeo, skill, hc):
         write_formation(fixture.root, ready_command(copy), [
             ("operator", "codex", "qa-fixture"), ("members.lead-dev", "codex", "qa-fixture"),
             ("members.reviewer", "codex", "qa-fixture"),
-        ], worktree=True)
+        ], worktree=DEVELOPER_BRANCH)
         with core("e2eqa", config="notes = false\ndraft_wait = 0\n", extra_env=env) as qa, core("e2edrv") as drv:
             term = qa.rpc("terminal.run", {"argv": agent, "cwd": str(fixture.root)})["address"]
             state = pathlib.Path(env["XDG_CACHE_HOME"]) / "factory-skill" / factory.team_key(fixture.root) / qa.id[:8]
@@ -1459,6 +1515,9 @@ def run_real(args, live):
     if set(members.values()) - set(live.QUALIFY_HARNESSES):
         result["detail"] = "choose developer and reviewer harnesses from the qualification table"
         return result
+    if github and args.evidence_json:
+        result["detail"] = "--evidence-json works with the file tracker only"
+        return result
 
     def setup(team):
         nonlocal fixture
@@ -1478,7 +1537,7 @@ def run_real(args, live):
         else:
             fixture = make_local(team.dir, team.skill, empty=args.empty)
             ready = ready_command(team.skill)
-        write_formation(fixture.root, ready, agents, worktree=not github,
+        write_formation(fixture.root, ready, agents, worktree=None if github else DEVELOPER_BRANCH,
                         off=lambda harness: live.skills_off(harness, team.qa.installed))
         result["fixture"] = {"root": str(fixture.root), "initial": fixture.initial, "developer_worktree": not github}
         return fixture.root
@@ -1545,6 +1604,8 @@ def run_real(args, live):
                 if result["status"] == "running":
                     result.update(status="fail", detail="the runner ended the run before a verdict")
                 checkpoint(judge(evidence))
+                if args.evidence_json:
+                    write_evidence_json(args.evidence_json, evidence)
                 if installed_verdict(result, *live.split_seen(team.qa.installed_seen([team.dir], team.harness_of))):
                     report.checkpoint()
                 try:
