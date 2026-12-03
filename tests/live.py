@@ -5309,7 +5309,16 @@ def cross_owner_pane(run, fixture):
 
 
 def _user_text(record):
-    """Only a harness's submitted user input, excluding tool results and assistant quotations."""
+    """Only a harness's submitted user input, excluding tool results and assistant quotations. Claude Code records
+    input typed during a turn as an attachment of type queued_command (commandMode prompt, origin human) whose
+    prompt is the text; its queue-operation records repeat that text and are never input."""
+    attachment = record.get("attachment") if record.get("type") == "attachment" else None
+    if isinstance(attachment, dict):
+        if (attachment.get("type") == "queued_command" and attachment.get("commandMode") == "prompt"
+                and (attachment.get("origin") or {}).get("kind") == "human"
+                and isinstance(attachment.get("prompt"), str)):
+            return attachment["prompt"]
+        return None
     if record.get("type") not in ("user", "message", "response_item"):
         return None
     msg = record.get("message") or {}
@@ -5700,6 +5709,12 @@ def _overflow_lookup(calls, script, header, receipt, markers):
             parts = None
         if isinstance(parts, list):
             output = "\n".join(part.get("text", "") for part in parts if isinstance(part, dict))
+        try:                                # Codex's exec_command result: JSON whose output holds the real text
+            inner = json.loads(output)
+        except ValueError:
+            inner = None
+        if isinstance(inner, dict) and isinstance(inner.get("output"), str):
+            output = inner["output"]
         if header + "\nOutcome: queued" in output:
             matched = index
     return None

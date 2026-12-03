@@ -33,7 +33,7 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TESTS = ROOT / "tests"
 CHECKLIST = TESTS / "qa.toml"
-RESULTS = TESTS / "qa-results"
+RESULTS = TESTS / "qa-results"        # where result files are committed; a run writes outside the candidate
 VERDICTS = ("pass", "fail", "not_run")
 BY = {"unit": ("test",), "live": ("case", "subcase", "role", "harnesses"), "e2e": ("tracker", "operator"),
       "replay": ("scenario", "assert"), "unexercised": ("why",)}
@@ -277,6 +277,34 @@ def _deferred_update(p):
             and p["full_envelopes"] is True)
 
 
+def _resumed(p):
+    """down then up: both exit 0, a new terminal, and Factory's own "resumed" line."""
+    return p["down_exit"] == 0 and p["up_exit"] == 0 and p["replaced"] is True and p["resumed"] is True
+
+
+def _pending_restart(p):
+    """Queued on a blocked member before the kill and after the restart, nothing typed while blocked, each stored ID
+    acted on once and delivered, a new keeper, and one note for the episode."""
+    return (p["keeper_replaced"] is True and p["typed_while_blocked"] is False and p["counts"] == [1, 1]
+            and p["queued_blocked_before_kill"] is True and p["queued_after_restart"] is True
+            and len(p["final_outcomes"]) == 2 and all(_delivered(list(f or ())) for f in p["final_outcomes"])
+            and p["notes"]["before"] == p["notes"]["after"] == 1)
+
+
+def _idle_latency(p):
+    """live.py's own rule over the saved trials (judge_latency)."""
+    return module("live", TESTS / "live.py").judge_latency(p["trials"])[0] == "pass"
+
+
+def _claude_mentions(p):
+    """The legacy header reproduces the peer suggestion (the positive control); every control keeps its text and
+    sends nothing natively; Factory's bare header and bare body names suggest no peer."""
+    controls = ("legacy_header", "sole_body_mention", "bare_header", "bare_body_with_literals")
+    return (p["legacy_header"]["peer_mention"] is True
+            and all(p[k]["literal"] is True and p[k]["native_send"] is False for k in controls)
+            and p["bare_header"]["peer_mention"] is False and p["bare_body_with_literals"]["peer_mention"] is False)
+
+
 def _deferred_overflow(p):
     update, receipt = p.get("update"), p.get("waking_receipt") or {}
     return (type(update) is int and p.get("quiet_counted") is True and (p.get("before") or {}).get("o") == "queued"
@@ -295,16 +323,24 @@ LIVE_VALIDATORS = {
     (11, "replace-waiting"): (("queued_before_replace", "say_line", "old", "new", "outcomes.old", "outcomes.new"),
                               _replace_waiting),
     (11, "drop-one"): (("ids+", "outcomes+", "queued_before_drop", "drop_exit", "drop_output+"), _drop_one),
-    (12, "cancel-report"): (("reports", "queued_held", "held_until_release", "release_exit", "held_action_count",
+    (12, "cancel-report"): (("reports+", "queued_held", "held_until_release", "release_exit", "held_action_count",
                              "task_finished_after_notice", "notice_outcome+"), _cancel_report),
     (13, "envelope"): (("outcomes+", "same_inbox", "reply_ids", "ordinary_seen", "note_seen"), _envelope),
     (14, "batch"): (("deliveries+", "terminal+", "working_at_release", "outcomes_before_release+",
                      "markers_before_release", "start_turn", "inputs_with_all_headers", "action_order"), _batch),
-    (15, "linked-replies", "linked-answer"): (("answers", "deliveries+", "seen"), _linked_answer),
+    (15, "linked-replies", "linked-answer"): (("answers+", "deliveries+", "seen"), _linked_answer),
     (15, "linked-replies", "quiet-names-missing"): (("note", "quiet_delivered", "quiet_only_missing_reviewer"),
                                                     _quiet_names_missing),
     (15, "linked-replies", "waiver-survives-restart"): (("waive_exit", "keeper_restart+", "closed_after_restart"),
                                                         _waiver_survives_restart),
+    (6, "resume"): (("down_exit", "up_exit", "replaced", "resumed"), _resumed),
+    (7, "pending-restart"): (("keeper_replaced", "typed_while_blocked", "counts+", "queued_blocked_before_kill",
+                              "queued_after_restart", "final_outcomes+", "notes.before", "notes.after"),
+                             _pending_restart),
+    (10, "idle-latency"): (("trials+",), _idle_latency),
+    (13, "claude-mentions"): (tuple(f"{k}.{field}" for k in ("legacy_header", "sole_body_mention", "bare_header",
+                                                             "bare_body_with_literals")
+                                    for field in ("peer_mention", "literal", "native_send")), _claude_mentions),
     (16, "deferred-update"): (("keeper_restart+", "absent", "inbox_proved", "queued+", "deliveries+", "updates+", "wake",
                                "before_turn", "after_turn", "full_envelopes"), _deferred_update),
     (16, "deferred-overflow"): (("update", "quiet_counted", "before.o", "after.o", "waking_receipt.o",
@@ -495,16 +531,49 @@ def judge_folder(folder, checks, mode):
     return rows
 
 
-def judge_saved(folder, checks):
-    """A saved run judged again: (rows, mode). Its rows are judged only by the files that judged it; with any of
-    them changed since, every row is not_run."""
+def write_new(path, data):
+    """Create path (O_EXCL): an existing file, whatever it is, is never replaced."""
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        raise SystemExit(f"{path} already exists: a re-judge writes only a new file") from None
+    with os.fdopen(descriptor, "w") as stream:
+        stream.write(json.dumps(data, indent=1) + "\n")
+
+
+def refuse_run_files(out, folder):
+    """A re-judge never writes over the run's own result file or anything in its evidence folder, by any path that
+    names them (a symlink, a relative path, a hard link)."""
+    out, folder = pathlib.Path(out), pathlib.Path(folder).resolve()
+    target = out.resolve()
+    if target == folder or folder in target.parents:
+        raise SystemExit(f"--out must be outside the run's evidence folder {folder}")
+    try:
+        result = json.loads((folder / "run.json").read_text()).get("result")
+    except (OSError, ValueError):
+        result = None
+    if result:
+        own = pathlib.Path(result)
+        same = target == own.resolve()
+        if not same and out.exists() and own.exists():
+            same = os.path.samefile(out, own)
+        if same:
+            raise SystemExit(f"--out names the run's own result file {own}: a re-judge never writes over it")
+
+
+def judge_saved(folder, checks, *, current=False):
+    """A saved run judged again: (rows, mode, the run's recorded hashes, the files that differ now). Only the rows the
+    run selected are judged. By default its rows are judged only by the files that judged it: with any of them
+    changed since, every row is not_run. current=True judges with today's files instead, and says which differ.
+    Nothing of the run's own is written."""
     saved = json.loads((pathlib.Path(folder) / "run.json").read_text())
+    recorded = saved.get("hashes") or {}
     chosen = [c for c in checks if c["id"] in set(saved["checks"])]
-    differ = [name for name, digest in runner_hashes(ROOT).items() if (saved.get("hashes") or {}).get(name) != digest]
-    if differ:
+    differ = [name for name, digest in runner_hashes(ROOT).items() if recorded.get(name) != digest]
+    if differ and not current:
         why = f"judged by other files than the run recorded ({', '.join(differ)})"
-        return [verdict(c, "not_run", why) for c in chosen], saved["mode"]
-    return judge_folder(folder, chosen, saved["mode"]), saved["mode"]
+        return [verdict(c, "not_run", why) for c in chosen], saved["mode"], recorded, differ
+    return judge_folder(folder, chosen, saved["mode"]), saved["mode"], recorded, differ
 
 
 # ---------------------------------------------------------------- running
@@ -624,9 +693,21 @@ def finish_result(path, data, rows, harnesses=None):
     write_result(path, data)
 
 
+def state_base():
+    return pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local/state") / "factory-qa"
+
+
 def default_evidence(ident):
-    base = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local/state")
-    return base / "factory-qa" / ident
+    return state_base() / ident
+
+
+def results_folder(given, candidate):
+    """Where a run writes its result file: never inside the candidate, whose checks need it clean all run long."""
+    path = (pathlib.Path(given) if given else state_base() / "results").resolve()   # one rule for both
+    candidate = pathlib.Path(candidate).resolve()
+    if path == candidate or candidate in path.parents:
+        raise SystemExit(f"results must be written outside the candidate checkout, not {path}")
+    return path
 
 
 def private_folder(path, candidate=ROOT):
@@ -662,8 +743,9 @@ def run(args, checks):
         if found:
             raise SystemExit("refused: " + "; ".join(found))
     ident = run_id()
+    results = results_folder(args.results, candidate)
     evidence = private_folder(args.evidence or default_evidence(ident), candidate)
-    path, data = start_result(mode, candidate, checks, ident, evidence, pathlib.Path(args.results))
+    path, data = start_result(mode, candidate, checks, ident, evidence, results)
     units = {c["test"] for c in checks if c["by"] == "unit"}
     write_result(evidence / "unit.json", run_unit_tests(units, candidate))
     harnesses = {}
@@ -782,8 +864,9 @@ def newest_complete(sha, mode, results=RESULTS):
     return complete[-1]
 
 
-def changes(old, new):
-    """[(id, old verdict, new verdict, observed)] for rows whose verdict changed, gate rows first."""
+def changes(old, new, order=None):
+    """[(id, old verdict, new verdict, observed)] for rows whose verdict changed: gate rows first, each part in the
+    checklist's file order (order: [id, ...]; rows it does not name come last, by ID)."""
     before = {r["id"]: r for r in old.get("rows", [])}
     after = {r["id"]: r for r in new.get("rows", [])}
     found = []
@@ -792,14 +875,15 @@ def changes(old, new):
         va, vb = (a or {}).get("verdict", "absent"), (b or {}).get("verdict", "absent")
         if va != vb:
             found.append((ident, va, vb, bool((b or a).get("observed"))))
-    return sorted(found, key=lambda change: (change[3], change[0]))
+    rank = {ident: n for n, ident in enumerate(order or ())}
+    return sorted(found, key=lambda change: (change[3], rank.get(change[0], len(rank)), change[0]))
 
 
-def compare(old, new, out=print):
-    """Print only the changed rows; 1 when a gate row left pass."""
+def compare(old, new, out=print, order=None):
+    """Print only the changed rows, in file order; 1 when a gate row left pass."""
     if old.get("mode") != new.get("mode"):
         raise SystemExit("compare needs two results of the same mode")
-    found = changes(old, new)
+    found = changes(old, new, order)
     for ident, before, after, observed in found:
         out(f"{ident}{' (observed)' if observed else ''}: {before} -> {after}")
     if not found:
@@ -830,16 +914,19 @@ def main(argv=None):
     r.add_argument("--sha", help="a real run refuses a candidate at any other commit")
     r.add_argument("--only", help="comma-separated row IDs")
     r.add_argument("--evidence", help="a private folder outside /tmp and the repository")
-    r.add_argument("--results", default=str(RESULTS))
+    r.add_argument("--results", help="where to write the result file (default: the state folder's factory-qa/results,"
+                   " outside the candidate; copy it into tests/qa-results to commit it)")
     j = sub.add_parser("judge")
     j.add_argument("folder")
     j.add_argument("--out", help="also write the judged rows to this file")
+    j.add_argument("--current", action="store_true",
+                   help="judge the saved evidence with the current checklist and judges, saying which files differ")
     c = sub.add_parser("compare")
     c.add_argument("old")
     c.add_argument("new")
     c.add_argument("--sha", action="store_true", help="OLD and NEW are candidate SHAs: their newest complete attempts")
     c.add_argument("--mode", choices=("fake", "real"))
-    c.add_argument("--results", default=str(RESULTS))
+    c.add_argument("--results", help="result files to choose from with --sha (default: the state folder's results)")
     u = sub.add_parser("_unit")
     u.add_argument("--suite", required=True)
     u.add_argument("names", nargs="*")
@@ -857,22 +944,27 @@ def main(argv=None):
     if args.command == "run":
         return rehearse(args) if args.rehearse else run(args, checks)
     if args.command == "judge":
-        rows, mode = judge_saved(args.folder, checks)
+        if args.out:
+            refuse_run_files(args.out, args.folder)
+        rows, mode, recorded, differ = judge_saved(args.folder, checks, current=args.current)
+        if args.current:
+            print(f"judged with the current files, not the run's: {', '.join(differ) or 'none differ'}")
         print_rows(rows)
         if args.out:
-            write_result(pathlib.Path(args.out), {"judged": str(args.folder), "mode": mode, "rows": rows,
-                                                   "hashes": runner_hashes(ROOT)})
+            write_new(pathlib.Path(args.out), {"judged": str(args.folder), "mode": mode, "current": args.current,
+                                               "rows": rows, "run_hashes": recorded,
+                                               "current_hashes": runner_hashes(ROOT)})
         code, line = gate(rows, mode)
         print(line)
         return code
     if args.sha:
         if not args.mode:
             raise SystemExit("compare --sha needs --mode")
-        old, new = newest_complete(args.old, args.mode, args.results)[1], newest_complete(args.new, args.mode,
-                                                                                          args.results)[1]
+        results = args.results or state_base() / "results"
+        old, new = newest_complete(args.old, args.mode, results)[1], newest_complete(args.new, args.mode, results)[1]
     else:
         old, new = (json.loads(pathlib.Path(p).read_text()) for p in (args.old, args.new))
-    return compare(old, new)
+    return compare(old, new, order=[c["id"] for c in checks])
 
 
 if __name__ == "__main__":

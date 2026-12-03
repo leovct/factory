@@ -3,6 +3,113 @@
 # by: unit (a test in tests/test_factory.py), live (a live.py qualify row), e2e (one live.py e2e run),
 # replay (an assertion over a tests/replay.py scenario's saved evidence), unexercised (a gap kept visible).
 # observed = true: reported and compared, never counted toward the gate (an agent's choice, not Factory's).
+# Rows are in file order, most serious first; IDs are stable and never reused (QA-014 and QA-027 were dropped).
+
+# ---------------------------------------------------------------- Nothing lost, repeated or misrouted
+
+[[check]]
+id = "QA-024"
+rule = "A restarted keeper repeats nothing."
+source = "keeper"
+by = "unit"
+test = "MemberNoteTests.test_a_restarted_keeper_repeats_nothing"
+
+[[check]]
+id = "QA-025"
+rule = "A replacement survives a keeper restart."
+source = "keeper"
+by = "unit"
+test = "ReplaceTests.test_replace_survives_keeper_restart"
+
+[[check]]
+id = "QA-060"
+rule = "say --replaces and drop refuse while a keeper of another version serves."
+source = "#243 review"
+by = "unit"
+test = "ReplaceTests.test_replace_refused_while_an_older_keeper_serves"
+
+[[check]]
+id = "QA-061"
+rule = "cancel and down --cancel refuse while a keeper of another version serves."
+source = "#244 review"
+by = "unit"
+test = "CancelTests.test_cancel_and_down_cancel_refused_while_an_older_keeper_serves"
+
+[[check]]
+id = "QA-059"
+rule = "Work queued for a blocked real member across a keeper restart is still queued after the restart and is then delivered and acted on once."
+source = "the plan: loses nothing"
+by = "live"
+case = 7
+subcase = "pending-restart"
+role = "member"
+harnesses = ["codex"]
+
+[[check]]
+id = "QA-035"
+rule = "A keeper killed mid-scenario comes back, and no copy of any kind is delivered or typed twice."
+source = "keeper"
+by = "replay"
+scenario = "stale-review"
+assert = "keeper_restart_repeats_nothing"
+
+[[check]]
+id = "QA-058"
+rule = "A keeper killed in stop-resume comes back, and no copy of any kind is delivered or typed twice."
+source = "the plan's keeper row"
+by = "replay"
+scenario = "stop-resume"
+assert = "keeper_restart_repeats_nothing"
+
+[[check]]
+id = "QA-053"
+rule = "In stale-review's saved log each copy ends delivered once, dropped with a reason or queued with a reason; none is unconfirmed, and each receipt names a terminal of its recipient."
+source = "merge bar; #240"
+by = "replay"
+scenario = "stale-review"
+assert = "log_is_consistent"
+
+[[check]]
+id = "QA-054"
+rule = "The same for stop-resume's saved log."
+source = "merge bar; #240"
+by = "replay"
+scenario = "stop-resume"
+assert = "log_is_consistent"
+
+[[check]]
+id = "QA-055"
+rule = "The same for question-two's saved log."
+source = "merge bar; #240"
+by = "replay"
+scenario = "question-two"
+assert = "log_is_consistent"
+
+[[check]]
+id = "QA-056"
+rule = "The same for updates' saved log."
+source = "merge bar; #240"
+by = "replay"
+scenario = "updates"
+assert = "log_is_consistent"
+
+[[check]]
+id = "QA-057"
+rule = "The same for replace-chain's saved log."
+source = "merge bar; #240"
+by = "replay"
+scenario = "replace-chain"
+assert = "log_is_consistent"
+
+[[check]]
+id = "QA-047"
+rule = "A file-tracker team plans, builds, reviews and integrates every ticket with no human input."
+source = "#202"
+by = "e2e"
+tracker = "file"
+operator = "claude"
+
+# ---------------------------------------------------------------- Delivery to a busy member
 
 [[check]]
 id = "QA-001"
@@ -33,6 +140,62 @@ by = "unit"
 test = "MessageEnvelopeTests.test_brief_and_automated_note_have_distinct_headers"
 
 [[check]]
+id = "QA-030"
+rule = "A real member reads both complete headers and replies to the teammate."
+source = "#242"
+by = "live"
+case = 13
+subcase = "envelope"
+role = "member"
+harnesses = ["codex"]
+
+[[check]]
+id = "QA-031"
+rule = "One later input to a real between-turns member holds the whole ordered backlog."
+source = "#241"
+by = "live"
+case = 14
+subcase = "batch"
+role = "member"
+harnesses = ["codex"]
+
+[[check]]
+id = "QA-070"
+rule = "A message to an idle real recipient is delivered within say's wait: all three trials from idle, all delivered, the median within the wait."
+source = "qa1 and qa2: median delivery about 1 s"
+by = "live"
+case = 10
+subcase = "idle-latency"
+role = "member"
+harnesses = ["codex", "claude"]
+
+[[check]]
+id = "QA-069"
+rule = "A legacy header still triggers Claude Code's peer suggestion, and Factory's header and bare names do not, with the text unchanged and no native send."
+source = "#245"
+by = "live"
+case = 13
+subcase = "claude-mentions"
+role = "member"
+harnesses = ["claude"]
+
+[[check]]
+id = "QA-067"
+rule = "--no-wake with --needs-reply, --reply-to or --replaces sends nothing and says so."
+source = "qa2 operator session lines 660 and 1134"
+by = "unexercised"
+why = "no unit test asserts the refusal for these flags yet"
+
+[[check]]
+id = "QA-068"
+rule = "A typed message names teammates so that Claude Code offers no session of its own."
+source = "#245"
+by = "unexercised"
+why = "no unit test asserts the bare-name rendering yet"
+
+# ---------------------------------------------------------------- Replace and drop
+
+[[check]]
 id = "QA-005"
 rule = "A waiting copy that a later message replaces is never typed."
 source = "#243"
@@ -59,6 +222,49 @@ rule = "Dropping one waiting copy keeps the rest in order."
 source = "#243"
 by = "unit"
 test = "ReplaceTests.test_drop_one_waiting_copy_keeps_the_rest"
+
+[[check]]
+id = "QA-023"
+rule = "A message names the copies its replacement chain dropped before the recipient saw them."
+source = "#291"
+by = "unit"
+test = "ReplaceTests.test_never_arrived_follows_two_independent_chains_in_one_batch"
+
+[[check]]
+id = "QA-028"
+rule = "For a real member, of three waiting copies the dropped middle one ends dropped by the operator and the other two are delivered. (Their order of action: QA-008.)"
+source = "#243"
+by = "live"
+case = 11
+subcase = "drop-one"
+role = "member"
+harnesses = ["codex"]
+
+[[check]]
+id = "QA-034"
+rule = "The stale review request R1 is never typed, and the reviewer next gets the two other messages and the new request, in order."
+source = "#243"
+by = "replay"
+scenario = "stale-review"
+assert = "stale_request_never_typed"
+
+[[check]]
+id = "QA-041"
+rule = "A replaced copy is never typed; the replacement carries Replaced before reaching you with the old number."
+source = "#291"
+by = "replay"
+scenario = "replace-chain"
+assert = "replaced_before_reaching_you"
+
+[[check]]
+id = "QA-042"
+rule = "inbox --id prints the replaced message text."
+source = "#290"
+by = "replay"
+scenario = "replace-chain"
+assert = "inbox_id_prints_replaced"
+
+# ---------------------------------------------------------------- Stop and restart
 
 [[check]]
 id = "QA-009"
@@ -89,6 +295,65 @@ by = "unit"
 test = "HoldTests.test_held_survives_keeper_restart_and_release_delivers_in_order"
 
 [[check]]
+id = "QA-062"
+rule = "A plain down drops what waits, and a plain resume keeps the pickup text."
+source = "#240 problem 2"
+by = "unit"
+test = "CancelTests.test_plain_down_still_drops_and_plain_resume_keeps_pickup_text"
+
+[[check]]
+id = "QA-064"
+rule = "Status and the quiet note name held members."
+source = "#244"
+by = "unit"
+test = "HoldTests.test_status_and_quiet_text_name_held_members"
+
+[[check]]
+id = "QA-065"
+rule = "A member that exits or errors is noted to the operator once, with its facts."
+source = "qa1 log: 12 exit notes, 1 error note"
+by = "unit"
+test = "MemberNoteTests.test_errors_and_exits_are_noted_with_their_facts"
+
+[[check]]
+id = "QA-029"
+rule = "After cancel, a real member reports and leaves the task; a message sent meanwhile is held until release."
+source = "#244"
+by = "live"
+case = 12
+subcase = "cancel-report"
+role = "member"
+harnesses = ["codex"]
+
+[[check]]
+id = "QA-063"
+rule = "down then up of a real member exits 0 both times and starts a new terminal that Factory reports as resumed. (Whether it recalls its conversation is shown, not saved: the live case's own check.)"
+source = "the owner, 2026-11-30; #240 problem 2"
+by = "live"
+case = 6
+subcase = "resume"
+role = "member"
+harnesses = ["codex", "claude"]
+
+[[check]]
+id = "QA-036"
+rule = "After the stop, W1 and W2 stay held through the cancel and the resume, and no new run of task T starts."
+source = "#244"
+by = "replay"
+scenario = "stop-resume"
+assert = "held_through_cancel_and_resume"
+
+[[check]]
+id = "QA-037"
+rule = "After the last prompt, W1 is dropped and W2 is delivered once."
+source = "#244"
+by = "replay"
+scenario = "stop-resume"
+assert = "w1_dropped_w2_once"
+
+# ---------------------------------------------------------------- Replies and quiet notes
+
+[[check]]
 id = "QA-013"
 rule = "A reply request is tracked per recipient, and the answer stays visible in transport."
 source = "#246"
@@ -96,11 +361,11 @@ by = "unit"
 test = "ReplyIntentTests.test_reply_tracks_each_recipient_and_keeps_answer_transport_visible"
 
 [[check]]
-id = "QA-014"
-rule = "The quiet note keeps a tentative hint for an unflagged ordinary say."
+id = "QA-077"
+rule = "The quiet note and status name a delivered reply request with no linked reply, and not one that was answered."
 source = "#246"
 by = "unit"
-test = "QuietTests.test_unflagged_ordinary_say_keeps_a_tentative_hint"
+test = "ReplyIntentTests.test_reply_tracks_each_recipient_and_keeps_answer_transport_visible"
 
 [[check]]
 id = "QA-015"
@@ -108,6 +373,49 @@ rule = "A review request queued for several recipients is rechecked for each and
 source = "#247"
 by = "unit"
 test = "ReviewRequestTests.test_queued_requests_recheck_for_each_recipient_and_keep_the_body"
+
+[[check]]
+id = "QA-032"
+rule = "A real member's linked answer is the one answer to the question, and both copies were delivered."
+source = "#246"
+by = "live"
+case = 15
+subcase = "linked-replies"
+fact = "linked-answer"
+role = "member"
+harnesses = ["codex"]
+
+[[check]]
+id = "QA-050"
+rule = "The quiet note was delivered and names only the member that did not answer."
+source = "#246"
+by = "live"
+case = 15
+subcase = "linked-replies"
+fact = "quiet-names-missing"
+role = "member"
+harnesses = ["codex"]
+
+[[check]]
+id = "QA-051"
+rule = "A scoped reply waiver closes the request and survives a keeper restart."
+source = "#246"
+by = "live"
+case = 15
+subcase = "linked-replies"
+fact = "waiver-survives-restart"
+role = "member"
+harnesses = ["codex"]
+
+[[check]]
+id = "QA-038"
+rule = "The quiet note names pm and the question as missing a linked reply, and not lead-dev."
+source = "#246"
+by = "replay"
+scenario = "question-two"
+assert = "quiet_note_names_missing_reply"
+
+# ---------------------------------------------------------------- Updates for the operator
 
 [[check]]
 id = "QA-016"
@@ -159,95 +467,6 @@ by = "unit"
 test = "TeamLookupTests.test_inbox_by_numbers_and_ranges"
 
 [[check]]
-id = "QA-023"
-rule = "A message names the copies its replacement chain dropped before the recipient saw them."
-source = "#291"
-by = "unit"
-test = "ReplaceTests.test_never_arrived_follows_two_independent_chains_in_one_batch"
-
-[[check]]
-id = "QA-024"
-rule = "A restarted keeper repeats nothing."
-source = "keeper"
-by = "unit"
-test = "MemberNoteTests.test_a_restarted_keeper_repeats_nothing"
-
-[[check]]
-id = "QA-025"
-rule = "A replacement survives a keeper restart."
-source = "keeper"
-by = "unit"
-test = "ReplaceTests.test_replace_survives_keeper_restart"
-
-[[check]]
-id = "QA-026"
-rule = "A reusable worktree takes two ticket bases and keeps dirty work."
-source = "#253"
-by = "unit"
-test = "WorktreeTests.test_reusable_checkout_takes_two_ticket_bases_and_keeps_dirty_work"
-
-[[check]]
-id = "QA-027"
-rule = "For a real member, a waiting copy that is replaced ends dropped as replaced by its replacement, which is delivered, and say reports it. (Which copy was acted on: QA-005.)"
-source = "#243"
-by = "live"
-case = 11
-subcase = "replace-waiting"
-role = "member"
-harnesses = ["codex"]
-
-[[check]]
-id = "QA-028"
-rule = "For a real member, of three waiting copies the dropped middle one ends dropped by the operator and the other two are delivered. (Their order of action: QA-008.)"
-source = "#243"
-by = "live"
-case = 11
-subcase = "drop-one"
-role = "member"
-harnesses = ["codex"]
-
-[[check]]
-id = "QA-029"
-rule = "After cancel, a real member reports and leaves the task; a message sent meanwhile is held until release."
-source = "#244"
-by = "live"
-case = 12
-subcase = "cancel-report"
-role = "member"
-harnesses = ["codex"]
-
-[[check]]
-id = "QA-030"
-rule = "A real member reads both complete headers and replies to the teammate."
-source = "#242"
-by = "live"
-case = 13
-subcase = "envelope"
-role = "member"
-harnesses = ["codex"]
-
-[[check]]
-id = "QA-031"
-rule = "One later input to a real between-turns member holds the whole ordered backlog."
-source = "#241"
-by = "live"
-case = 14
-subcase = "batch"
-role = "member"
-harnesses = ["codex"]
-
-[[check]]
-id = "QA-032"
-rule = "A real member's linked answer is the one answer to the question, and both copies were delivered."
-source = "#246"
-by = "live"
-case = 15
-subcase = "linked-replies"
-fact = "linked-answer"
-role = "member"
-harnesses = ["codex"]
-
-[[check]]
 id = "QA-033"
 rule = "A real operator gets both full update envelopes with one ordinary message, after a keeper restart."
 source = "#288"
@@ -258,44 +477,14 @@ role = "operator"
 harnesses = ["claude"]
 
 [[check]]
-id = "QA-034"
-rule = "The stale review request R1 is never typed, and the reviewer next gets the two other messages and the new request, in order."
-source = "#243"
-by = "replay"
-scenario = "stale-review"
-assert = "stale_request_never_typed"
-
-[[check]]
-id = "QA-035"
-rule = "A keeper killed mid-scenario comes back, and no copy of any kind is delivered or typed twice."
-source = "keeper"
-by = "replay"
-scenario = "stale-review"
-assert = "keeper_restart_repeats_nothing"
-
-[[check]]
-id = "QA-036"
-rule = "After the stop, W1 and W2 stay held through the cancel and the resume, and no new run of task T starts."
-source = "#244"
-by = "replay"
-scenario = "stop-resume"
-assert = "held_through_cancel_and_resume"
-
-[[check]]
-id = "QA-037"
-rule = "After the last prompt, W1 is dropped and W2 is delivered once."
-source = "#244"
-by = "replay"
-scenario = "stop-resume"
-assert = "w1_dropped_w2_once"
-
-[[check]]
-id = "QA-038"
-rule = "The quiet note names pm and the question as missing a linked reply, and not lead-dev."
-source = "#246"
-by = "replay"
-scenario = "question-two"
-assert = "quiet_note_names_missing_reply"
+id = "QA-052"
+rule = "A real operator's quiet note counts a waiting update, and an oversized ordinary message converts the update's missed ride, typed separately."
+source = "#288"
+by = "live"
+case = 16
+subcase = "deferred-overflow"
+role = "operator"
+harnesses = ["codex"]
 
 [[check]]
 id = "QA-039"
@@ -313,21 +502,58 @@ by = "replay"
 scenario = "updates"
 assert = "notes_ride_in_full"
 
-[[check]]
-id = "QA-041"
-rule = "A replaced copy is never typed; the replacement carries Replaced before reaching you with the old number."
-source = "#291"
-by = "replay"
-scenario = "replace-chain"
-assert = "replaced_before_reaching_you"
+# ---------------------------------------------------------------- Setup and launch
 
 [[check]]
-id = "QA-042"
-rule = "inbox --id prints the replaced message text."
-source = "#290"
-by = "replay"
-scenario = "replace-chain"
-assert = "inbox_id_prints_replaced"
+id = "QA-026"
+rule = "A reusable worktree takes two ticket bases and keeps dirty work."
+source = "#253"
+by = "unit"
+test = "WorktreeTests.test_reusable_checkout_takes_two_ticket_bases_and_keeps_dirty_work"
+
+[[check]]
+id = "QA-071"
+rule = "A member that fails the check stops the launch, starts nothing, and is named with its fix."
+source = "qa1 up (3 times), qa2 check"
+by = "unit"
+test = "UpTests.test_failed_check_launches_nothing_and_explains_the_fix"
+
+[[check]]
+id = "QA-072"
+rule = "up names the operator's tab operator."
+source = "#239"
+by = "unit"
+test = "TeamCommandTests.test_up_names_only_the_operator_tab_and_moves_the_name_on_handoff"
+
+[[check]]
+id = "QA-073"
+rule = "up tells the operator to read the guide and to wait for pickup reports."
+source = "#250"
+by = "unit"
+test = "TeamCommandTests.test_up_starts_briefs_and_saves_each_launch"
+
+[[check]]
+id = "QA-074"
+rule = "An architect is told it may commit, and a developer keeps its rules."
+source = "#251"
+by = "unit"
+test = "WorktreeTests.test_architects_get_commit_guidance_and_developers_keep_their_rules"
+
+[[check]]
+id = "QA-075"
+rule = "The skill teaches a separate review."
+source = "#249"
+by = "unit"
+test = "SkillTextTests.test_skill_text_teaches_separate_reviews"
+
+[[check]]
+id = "QA-076"
+rule = "init seeds the Small team."
+source = "#252"
+by = "unit"
+test = "ConfigTests.test_init_seeds_small_and_brief_previews_edited_teams"
+
+# ---------------------------------------------------------------- Agent choices (observed: reported, never gating)
 
 [[check]]
 id = "QA-043"
@@ -366,12 +592,15 @@ assert = "pm_sent_updates"
 observed = true
 
 [[check]]
-id = "QA-047"
-rule = "A file-tracker team plans, builds, reviews and integrates every ticket with no human input."
-source = "#202"
-by = "e2e"
-tracker = "file"
-operator = "claude"
+id = "QA-066"
+rule = "The operator restarts lead-dev without --fresh (right command)."
+source = "#240 problem 2"
+by = "replay"
+scenario = "stop-resume"
+assert = "operator_restarted_without_fresh"
+observed = true
+
+# ---------------------------------------------------------------- Gaps (unexercised)
 
 [[check]]
 id = "QA-048"
@@ -388,33 +617,29 @@ by = "unexercised"
 why = "not yet qualified on these harnesses"
 
 [[check]]
-id = "QA-050"
-rule = "The quiet note was delivered and names only the member that did not answer."
-source = "#246"
-by = "live"
-case = 15
-subcase = "linked-replies"
-fact = "quiet-names-missing"
-role = "member"
-harnesses = ["codex"]
+id = "QA-078"
+rule = "A real member sees the warning when a review request's branch has moved."
+source = "#247"
+by = "unexercised"
+why = "qa2 sent 30 review requests and no branch moved; QA-015 decides the logic only"
 
 [[check]]
-id = "QA-051"
-rule = "A scoped reply waiver closes the request and survives a keeper restart."
-source = "#246"
-by = "live"
-case = 15
-subcase = "linked-replies"
-fact = "waiver-survives-restart"
-role = "member"
-harnesses = ["codex"]
+id = "QA-079"
+rule = "Restart notes and the model shown after a restart."
+source = "#275 to #277"
+by = "unexercised"
+why = "the issues are open, and qa2 had no restart"
 
 [[check]]
-id = "QA-052"
-rule = "A real operator's quiet note counts a waiting update, and an oversized ordinary message converts the update's missed ride, typed separately."
-source = "#288"
-by = "live"
-case = 16
-subcase = "deferred-overflow"
-role = "operator"
-harnesses = ["codex"]
+id = "QA-080"
+rule = "The five replay scenarios with a Codex operator."
+source = "between-turns operator path"
+by = "unexercised"
+why = "every QA round and scenario so far uses a Claude operator"
+
+[[check]]
+id = "QA-081"
+rule = "A run of several hours with seven members."
+source = "qa1 ran 5 1/4 hours"
+by = "unexercised"
+why = "the scenarios and the e2e run are short"

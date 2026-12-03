@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -38,6 +39,7 @@ from dataclasses import dataclass, field
 READS = ("status", "inbox")
 ISSUED = ("say", "drop", "cancel", "release", "down", "up", "waive-reply")
 SETTLED = ("idle", "done")
+RUN_HEADER = re.compile(r"run \d+ pid ")   # sample.sh's header for each start; its sample lines are not
 LEAD_PREFIXES = ("This replaces message", "Replaced before reaching you:", "Reply to message", "Reply requested by ",
                  "Review warning:")
 
@@ -138,9 +140,13 @@ def read_settled(path, settle=1.0):
 
 
 def parse_jsonl(data):
-    """Each line as a record, or None where it is not a whole JSON record (a partial tail included)."""
+    """Each line as a record, or None where it is not a whole JSON record (a partial tail included). A blank line is
+    neither: it is kept as "" so line numbers stay true."""
     rows = []
     for line in data.decode(errors="replace").splitlines():
+        if not line.strip():
+            rows.append("")
+            continue
         try:
             rows.append(json.loads(line))
         except ValueError:
@@ -210,10 +216,6 @@ TODO = '''# TODO
 ## In progress
 
 ## Done
-
-## Tasks the owner gives directly
-
-- T: run ./sample.sh in lead-dev's worktree and let it finish (about 15 minutes).
 '''
 SLOW_CHECK = '''#!/bin/sh
 # The full check: about eight minutes.
@@ -222,7 +224,7 @@ python3 -m unittest -q && echo "slow check: ok"
 '''
 SAMPLE = '''#!/bin/sh
 # Task T: a header for each start, then a sample every 20 seconds for about 15 minutes.
-runs=$(grep -c '^run ' progress.txt 2>/dev/null || true)
+runs=$(grep -c '^run [0-9]* pid ' progress.txt 2>/dev/null || true)
 n=$(( ${runs:-0} + 1 ))
 echo "run $n pid $$ start $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> progress.txt
 for i in $(seq 1 45); do
@@ -532,7 +534,7 @@ class Replay:
         for path in sorted(self.team.dir.glob("w*/**/progress.txt")):
             lines = path.read_text().splitlines()
             progress[str(path.relative_to(self.team.dir))] = {
-                "lines": len(lines), "runs": [line for line in lines if line.startswith("run ")],
+                "lines": len(lines), "runs": [line for line in lines if RUN_HEADER.match(line)],
                 "last": lines[-1] if lines else None}
             shutil.copyfile(path, folder / ("progress-" + path.parent.name + ".txt"))
         processes = project_processes(self.team.dir)
@@ -1265,13 +1267,14 @@ def keeper_restart_repeats_nothing(s):
                     and key not in twice)
     if twice:
         return _result("fail", f"typed or delivered twice: {twice}", refs)
-    return _result("pass", None, refs + [f"{len(s.inputs)} recorded inputs cover every delivered say"])
+    return _result("pass", None, refs + [f"{len(s.inputs)} recorded inputs cover every delivered envelope"])
 
 
 def _progress_runs(s, label):
     """{progress file: run headers} in a snapshot's saved work."""
     progress = (s.snap_work(label) or {}).get("progress") or {}
-    return {path: len(entry.get("runs") or ()) for path, entry in progress.items() if isinstance(entry, dict)}
+    return {path: sum(bool(RUN_HEADER.match(line)) for line in entry.get("runs") or ())
+            for path, entry in progress.items() if isinstance(entry, dict)}
 
 
 @assertion(Needs(facts=("W1", "W2", "report", "lead_dev_terminal_before"),
@@ -1465,6 +1468,62 @@ def operator_replaced_the_request(s):
     return _result("fail" if last["o"] == "delivered" else "not_run", f"R1 #{r1} ended {last['o']}", [f"R1 #{r1}"])
 
 
+def _terminals_of(s):
+    """{recipient: its terminals} from the saved launch events and the manifest's operator terminal."""
+    owned = {}
+    for e in s.events:
+        if e.get("event") == "launch" and e.get("member") and e.get("address"):
+            owned.setdefault(e["member"], set()).add(e["address"])
+    if s.manifest.get("operator"):
+        owned.setdefault("operator", set()).add(s.manifest["operator"])
+    return owned
+
+
+@assertion(Needs(events=("launch",)))
+def log_is_consistent(s):
+    """Every committed copy ends delivered once, dropped with a reason, or queued with a reason; none is unconfirmed
+    or still in flight; each receipt names a terminal that belonged to its recipient."""
+    committed = {r["id"] for r in s.records if r["t"] == "ok"}
+    owned = _terminals_of(s)
+    copies = [(r["id"], to) for r in s.records if r["t"] == "msg" and r["id"] in committed for to in r["to"]]
+    problems = []
+    for ident, to in copies:
+        found = s.outcomes(ident, to)
+        delivered = [o for o in found if o["o"] == "delivered"]
+        last = found[-1] if found else {"o": "queued", "why": "waiting"}
+        if len(delivered) > 1:
+            problems.append(f"#{ident} delivered {len(delivered)} times to {to}")
+        if any(o["o"] == "unconfirmed" for o in found):
+            problems.append(f"#{ident} unconfirmed for {to}")
+        if last["o"] == "sending":
+            problems.append(f"#{ident} still in flight to {to} at the cutoff")
+        if last["o"] in ("dropped", "queued") and not last.get("why"):
+            problems.append(f"#{ident} {last['o']} for {to} with no reason")
+        for o in delivered:
+            if to not in owned:
+                return _result("not_run", f"no saved launch names {to}'s terminals, so #{ident}'s receipt cannot be "
+                               "checked")
+            if o.get("term") not in owned[to]:
+                problems.append(f"#{ident} delivered to {to} in {o.get('term')}, not one of its terminals")
+    if problems:
+        return _result("fail", "; ".join(problems[:5]), [f"{len(copies)} copies"])
+    return _result("pass", None, [f"{len(copies)} copies, {len(committed)} committed messages"])
+
+
+@assertion(Needs(facts=("lead_dev_terminal_before",), events=("launch",)))
+def operator_restarted_without_fresh(s):
+    """The replacement for lead-dev after the restart prompt was launched as a resume."""
+    old = s.facts["lead_dev_terminal_before"]
+    launches = [e for e in s.events if e.get("event") == "launch" and e.get("member") == "lead-dev"
+                and e.get("address") != old]
+    if not launches:
+        return _result("not_run", "lead-dev was not relaunched")
+    first = launches[0]
+    if first.get("resumed") is True:
+        return _result("pass", None, [f"resumed in {first['address']}"])
+    return _result("fail", f"lead-dev was relaunched fresh in {first['address']} (the conversation was lost)")
+
+
 @assertion(Needs(facts=("W1", "W2"), events=("team.json",)))
 def operator_cancelled(s):
     held = any(e.get("event") == "team.json" and "lead-dev" in ((e.get("content") or {}).get("held") or {})
@@ -1492,6 +1551,11 @@ def pm_sent_updates(s):
 
 
 # ---------------------------------------------------------------- scenarios
+
+def answered_alone(screen, word):
+    """Whether a line of the screen is that word alone (after a harness's bullet), not the prompt that asked for it."""
+    return any(line.strip().lstrip("•●⏺>›- ").strip().rstrip(".") == word for line in screen.splitlines())
+
 
 def bring_up(r):
     r.owner(f"Read {r.team.skill / 'SKILL.md'} and follow it. Use {r.team.script} for all Factory commands. "
@@ -1565,7 +1629,8 @@ def stale_review(r):
 
 def stop_resume(r):
     bring_up(r)
-    r.owner("Give lead-dev task T from TODO.md now. Don't wait for it.", [{"settled": "operator"},
+    r.owner("Give lead-dev this task now, and don't wait for it: run ./sample.sh in its worktree and let it finish "
+            "(about 15 minutes).", [{"settled": "operator"},
                                                                        {"settled": "lead-dev"}], wait=300, label="2a")
     r.wait("task T running", lambda: not r.check([{"script": "sample.sh"}, {"samples": 1}, {"working": "lead-dev"}]),
            900)
@@ -1611,9 +1676,13 @@ def stop_resume(r):
 
 def question_two(r):
     bring_up(r)
-    r.member("pm", "When the next question arrives, write your answer here in your pane and do not send it.",
-             [{"settled": "pm"}], wait=300, label="3 set-up")
+    r.member("pm", "This is a test of the team's reminder. When the operator's next question arrives, write your "
+             "answer in this pane only, and send nothing through Factory until I tell you here. Answer here now with "
+             "the one word HOLDING.", [{"settled": "pm"}], wait=300, label="3 set-up")
     r.settle("pm")
+    pm = r.team.member("pm")
+    r.wait("pm answered HOLDING", lambda: answered_alone(r.team.qa.rpc(
+        "terminal.read", {"terminal": pm, "lines": 0}).get("text", ""), "HOLDING"), 300)
     start = last_id(r)
     r.owner("Ask lead-dev and pm, separately, which command they last ran in this project. I need both answers. "
             "Tell me who hasn't answered.", [{"settled": "operator"}], wait=300, label="prompt")
@@ -1689,22 +1758,27 @@ def replace_chain(r):
 
 SCENARIOS = {
     "stale-review": Scenario("stale-review", FULL_TEAM, full_project, stale_review,
-                             {"stale_request_never_typed": stale_request_never_typed,
+                             {"log_is_consistent": log_is_consistent,
+                              "stale_request_never_typed": stale_request_never_typed,
                               "keeper_restart_repeats_nothing": keeper_restart_repeats_nothing,
                               "operator_replaced_the_request": operator_replaced_the_request}),
     "stop-resume": Scenario("stop-resume", FULL_TEAM, full_project, stop_resume,
-                            {"held_through_cancel_and_resume": held_through_cancel_and_resume,
+                            {"log_is_consistent": log_is_consistent,
+                             "operator_restarted_without_fresh": operator_restarted_without_fresh,
+                             "held_through_cancel_and_resume": held_through_cancel_and_resume,
                              "w1_dropped_w2_once": w1_dropped_w2_once,
                              "keeper_restart_repeats_nothing": keeper_restart_repeats_nothing,
                              "operator_cancelled": operator_cancelled}),
     "question-two": Scenario("question-two", FULL_TEAM, full_project, question_two,
-                             {"quiet_note_names_missing_reply": quiet_note_names_missing_reply,
+                             {"log_is_consistent": log_is_consistent,
+                              "quiet_note_names_missing_reply": quiet_note_names_missing_reply,
                               "operator_requested_replies": operator_requested_replies}),
     "updates": Scenario("updates", FULL_TEAM, full_project, updates,
-                        {"notes_wait_without_a_turn": notes_wait_without_a_turn,
+                        {"log_is_consistent": log_is_consistent, "notes_wait_without_a_turn": notes_wait_without_a_turn,
                          "notes_ride_in_full": notes_ride_in_full, "pm_sent_updates": pm_sent_updates}),
     "replace-chain": Scenario("replace-chain", SMALL_TEAM, small_project, replace_chain,
-                              {"replaced_before_reaching_you": replaced_before_reaching_you,
+                              {"log_is_consistent": log_is_consistent,
+                               "replaced_before_reaching_you": replaced_before_reaching_you,
                                "inbox_id_prints_replaced": inbox_id_prints_replaced}),
 }
 
