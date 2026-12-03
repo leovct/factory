@@ -83,7 +83,7 @@ Options can come before, between or after positional arguments in `say`, `drop`,
 
 `--review-branch BRANCH` and `--review-commit OID` attach a literal short local branch and full 40- or 64-digit hexadecimal commit ID. Both are required together and need a current serving keeper. Using either with `--no-wake` is refused before storage. The keeper checks the branch during delivery (§8.10).
 
-`--needs-reply` asks each recipient to send a linked reply. `--reply-to N` repeats and may accompany `--needs-reply`. Under the add lock, every N must name an earlier committed say addressed to this caller, and the new message must include every original sender. A failed check stores nothing. `--no-wake` waits zero seconds for outcomes and is incompatible with the reply and replacement flags. These flags require a current serving keeper before storing. `waive-reply N [--for NAME]` is a scoped, idempotent metadata write from the requester or operator. It exits 2 on invalid IDs or authority and exits 1 on uncertain storage with an inbox lookup for each affected recipient.
+`--needs-reply` asks each recipient to send a linked reply. `--reply-to N` repeats and may accompany `--needs-reply`. Under the add lock, every N must name an earlier committed say addressed to this caller, and the new message must include every original sender. A failed check stores nothing. `--no-wake` waits for ordinary recipients only. It defers the operator's copy, except when the text exceeds the batch budget. It is incompatible with reply and replacement flags. These flags require a current serving keeper before storing. `waive-reply N [--for NAME]` is a scoped, idempotent metadata write from the requester or operator. It exits 2 on invalid IDs or authority and exits 1 on uncertain storage with an inbox lookup for each affected recipient.
 
 `NotStored` exits 2 and prints `not stored: <detail>. Nothing will be delivered. Check the disk, then send again.` With `partial` it prints `not stored, and the log may now need repair: <detail>. Do not resend; tell the operator.` An unknown storage outcome prints `not confirmed stored: <detail>. Do not resend; check factory.py inbox.` and exits 1.
 
@@ -118,7 +118,7 @@ Exit 0 when every outcome is `delivered`, `sending` or `queued`; 1 when any is `
 
 ### `inbox`
 
-`inbox [N] [--for NAME]`: N defaults to 10. NAME defaults to the caller's `factory.member` label, or to the operator's name when the caller is not on the team. It never calls `hc` unless `HC_TERMINAL_ID` is set, and falls back to step 3 of §1 when `hc` does not answer. Output: [message_log.md](message_log.md).
+`inbox [N] [--for NAME] [--id N[,M][,A-B]]`. N defaults to 10. An ID lookup ignores the count and filters the requested numbers and inclusive ranges by recipient. NAME defaults to the caller's `factory.member` label, or to the operator's name when the caller is not on the team. It never calls `hc` unless `HC_TERMINAL_ID` is set, and falls back to step 3 of §1 when `hc` does not answer. Output: [message_log.md](message_log.md).
 
 ### `status`
 
