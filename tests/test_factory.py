@@ -14423,6 +14423,23 @@ class E2ELocalEvidenceTests(unittest.TestCase):
 
 
 class SkillTextTests(unittest.TestCase):
+    def test_bring_up_alone_starts_no_new_work(self):
+        """#295: a request only to bring the team up resumes work in progress and starts nothing else, and work
+        reserved for the owner is never assigned. The recovery steps no longer read as "hand out open work"."""
+        skill = (factory.SKILL / "SKILL.md").read_text()
+        commands = skill.split("## Commands", 1)[1].split("\n## ", 1)[0]
+        for text in ("asks only to bring the team up", "already assigned and in progress",
+                     "start no other item until the owner says so", "even when a `ready work` note arrives",
+                     "Never assign work that the tracker or `FACTORY.md` reserves for the owner."):
+            self.assertIn(text, commands)
+        recover = (factory.SKILL / "references" / "cmd_continue.md").read_text()
+        steps = recover.split("## Reconcile before assigning", 1)[1].split("\n## ", 1)[0]
+        self.assertNotIn("still needs assignment", steps)
+        self.assertIn("check that the task is still unfinished", steps)
+        self.assertIn("When the owner asked only to bring the team up, start no new tracker item", steps)
+        self.assertIn("in every case assign no work reserved for the owner", steps)
+        self.assertIn("(../SKILL.md#commands)", steps)
+
     def test_operator_ends_its_turn_to_wait(self):
         """Phase 9: a Claude Code operator kept one turn polling after it assigned, so the team was never quiet
         (@architect). The skill tells the operator to end its turn, except for a wait on its own command."""

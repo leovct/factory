@@ -547,6 +547,13 @@ by = "unit"
 test = "SkillTextTests.test_skill_text_teaches_separate_reviews"
 
 [[check]]
+id = "QA-083"
+rule = "The skill tells the operator that a request only to bring the team up starts no new item, and that owner-reserved work is never assigned."
+source = "#295"
+by = "unit"
+test = "SkillTextTests.test_bring_up_alone_starts_no_new_work"
+
+[[check]]
 id = "QA-076"
 rule = "init seeds the Small team."
 source = "#252"
