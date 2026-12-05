@@ -6193,6 +6193,7 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
             print(f"warning: the news of who joined was not stored: {state_error(state, error)}", file=sys.stderr)
     if starts:
         print(f"Read {SKILL / 'references' / 'leading.md'} before assigning the first task. "
+              "A member may still be reading a delivered brief. "
               "Wait for each started member's ready or pickup report before assigning them work. "
               "End your turn while waiting.")
     held_started = [n for n in starts if n in held]

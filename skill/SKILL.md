@@ -53,7 +53,7 @@ factory.py up reviewer pm
 
 `up` marks your pane as operator, places members and the keeper in the `team` tab, prepares worktrees and sends briefs when members are ready. Running members stay running. For stopped members, `up` tries compatible saved conversations. Use `factory.py up NAME --fresh` for a new conversation.
 
-Read the [leading guide](references/leading.md) before assigning the first task. After `up` starts or resumes a member, wait for that member's `ready` or pickup report before assigning work to them. A delivered brief confirms the instructions reached their pane. End your turn while waiting for the report.
+Read the [leading guide](references/leading.md) before assigning the first task. After `up` starts or resumes a member, wait for that member's `ready` or pickup report before assigning work to them. A delivered brief has reached their pane, and the member may still be reading it. End your turn while waiting for the report.
 
 Exit 2 gives the reason the launch was refused or failed preflight. Resolve it before retrying and keep the owner's chosen harnesses, models and thinking. Exit 3 names a member that failed to start, get ready or receive its brief. Follow its recovery command. If a trust prompt remains, ask the owner to answer it in the member's pane. Do not press keys there. For agy, [compare and restore saved trust entries](https://github.com/pkieltyka/factory/blob/master/docs/getting-started.md#launch) after the owner accepts. Then run the printed `brief --send NAME` command.
 

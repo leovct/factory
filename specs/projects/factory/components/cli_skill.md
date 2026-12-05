@@ -47,7 +47,7 @@ def find_team(args) -> tuple[Config, pathlib.Path | None, dict | None]
 
 Removed: `wait`, `prompt`, `continue`, `up --restart`, `up --no-brief`, `wait --seen`. `--timeout` is now seconds (default `LAUNCH_TIMEOUT`).
 
-When `up` starts or resumes any member, it prints one reminder to read `references/leading.md` before the first assignment and wait for each started member's ready or pickup report. Delivery of the brief and receipt of the report are separate events.
+When `up` starts or resumes any member, it prints one reminder to read `references/leading.md` before the first assignment and wait for each started member's ready or pickup report. `up` waits for brief delivery. Its reminder explains that the member may still be reading the brief when `up` returns.
 
 `up`, `down`, `cancel`, `release`, `say` and `drop` need read and write access to Factory's state directory and its files. Permission and read-only failures name the directory and the error. A refusal at the first lifecycle lock leaves the team unchanged. If an operation has already begun, use its reported outcomes and check status or inbox before retrying.
 

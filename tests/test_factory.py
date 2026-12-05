@@ -4010,6 +4010,25 @@ class TeamCommandTests(TeamCase):
             self.assertEqual(self.outcome(msg["id"], name)["why"], "busy")
         self.assertFalse(self.fake.calls("terminal.send"))
 
+    def test_up_reports_delivered_brief_while_member_is_still_reading(self):
+        wait_briefs = factory.wait_briefs
+
+        def wait(log, box, briefs, deadline, busy_deadline):
+            outcomes = wait_briefs(log, box, briefs, deadline, busy_deadline)
+            _, terminal, _ = briefs["lead-dev"]
+            self.fake.set_status(terminal, "working", app="codex")
+            return outcomes
+
+        with patch.object(factory, "wait_briefs", wait):
+            code, out, err = self.cmd(self.operator, "up", "lead-dev")
+
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("@lead-dev: brief 1 delivered", out)
+        self.assertIn("A member may still be reading a delivered brief.", out)
+        self.assertIn("ready or pickup report before assigning them work", out)
+        term = self.member_terms()["lead-dev"]
+        self.assertEqual(self.hc.get(term)["status"]["state"], "working")
+
     def test_first_brief_wait_stops_on_gone_for_one_member_and_delivery_for_the_other(self):
         clock = self.clock
 

@@ -568,6 +568,13 @@ by = "unit"
 test = "ListingTests.test_harnesses_lists_without_running_unconfigured_harnesses"
 
 [[check]]
+id = "QA-090"
+rule = "up succeeds after brief delivery while the member is still working and tells the operator to wait for the ready or pickup report."
+source = "#260"
+by = "unit"
+test = "TeamCommandTests.test_up_reports_delivered_brief_while_member_is_still_reading"
+
+[[check]]
 id = "QA-076"
 rule = "init seeds the Small team."
 source = "#252"
