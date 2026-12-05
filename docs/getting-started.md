@@ -2,7 +2,7 @@
 
 ## Before you start
 
-Install [herdr-core](https://github.com/herdrdev/herdr-core) (`hc` 0.1.20 or newer), [rodeo](https://github.com/lukeed/rodeo), Python 3.11+, Git and a coding harness. Sign in to the harness or configure its provider. [Harness installation sources](../skill/harnesses.toml)
+Install [herdr-core](https://github.com/herdrdev/herdr-core) (`hc` 0.1.20 or newer), [rodeo](https://github.com/pkieltyka/rodeo), Python 3.11+, Git and a coding harness. Sign in to the harness or configure its provider. [Harness installation sources](../skill/harnesses.toml)
 
 `hc` holds a message while you have an unsent draft in the pane it targets. Set `draft_wait = 600` or more in the `hc` config file named by `factory.py check`. Submit or clear unfinished drafts to let messages arrive. When the hold expires, `hc` can submit the draft together with the message.
 

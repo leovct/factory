@@ -2,7 +2,7 @@
 
 ## What's new in v2
 
-Factory runs a team of coding agents in [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) and shows it in [rodeo](https://github.com/lukeed/rodeo). You set the direction. The operator assigns work, coordinates review and integrates approved changes. Members run in their own native harnesses and panes.
+Factory runs a team of coding agents in [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) and shows it in [rodeo](https://github.com/pkieltyka/rodeo). You set the direction. The operator assigns work, coordinates review and integrates approved changes. Members run in their own native harnesses and panes.
 
 - **State comes from the agents.** Factory uses the OSC 7501 state reported to `hc` to show which members are working, idle, blocked or gone.
 - **Messages arrive in the pane.** The keeper delivers stored messages and records their outcomes. Use the inbox to reread them.
