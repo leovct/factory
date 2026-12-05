@@ -1855,6 +1855,182 @@ class WorktreeTests(unittest.TestCase):
                 self.assertIn("Change `user`, or this member's `worktree`", p.stdout)
 
 
+@unittest.skipUnless(GIT, "git is not installed")
+class SandboxExcludeTests(unittest.TestCase):
+    def repository(self):
+        env = self.enterContext(Env(git=True))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(env.home), "XDG_CONFIG_HOME": str(env.home / ".config")}))
+        return env
+
+    @staticmethod
+    def status(root):
+        return e2e.git(root, "status", "--porcelain=v1", "--untracked-files=all").stdout
+
+    def test_one_block_covers_a_worktree_and_keeps_real_paths(self):
+        env = self.repository()
+        settings = env.repo / ".vscode/settings.json"
+        settings.parent.mkdir()
+        settings.write_text("{}\n")
+        e2e.git(env.repo, "add", ".vscode/settings.json")
+        WorktreeTests.commit(env.repo, "track editor settings")
+        member = env.root / "member"
+        e2e.git(env.repo, "worktree", "add", "-b", "ticket", str(member))
+        for root in (env.repo, member):
+            (root / ".bashrc").touch()
+            (root / ".mcp.json").touch()
+        (member / ".claude/commands").mkdir(parents=True)
+        (member / ".claude/commands/command.md").write_text("project command\n")
+        (env.repo / "sub/.bashrc").touch()
+        settings.write_text('{"project":true}\n')
+        (env.repo / ".vscode/new.json").write_text("{}\n")
+
+        self.assertEqual(factory.exclude_sandbox_mounts(env.repo), env.repo / ".git/info/exclude")
+        self.assertEqual(self.status(env.repo), " M .vscode/settings.json\n?? .vscode/new.json\n?? sub/.bashrc\n")
+        self.assertEqual(self.status(member), "?? .claude/commands/command.md\n")
+
+    def test_a_team_below_the_top_is_covered_in_a_linked_worktree(self):
+        env = self.repository()
+        (env.repo / "sub/project.txt").write_text("project\n")
+        e2e.git(env.repo, "add", "sub/project.txt")
+        WorktreeTests.commit(env.repo, "track project folder")
+        member = env.root / "member"
+        e2e.git(env.repo, "worktree", "add", "-b", "ticket", str(member))
+        for root in (env.repo / "sub", member, member / "sub"):
+            (root / ".bashrc").touch()
+        (env.repo / "sub/deeper").mkdir()
+        (env.repo / "sub/deeper/.bashrc").touch()
+
+        exclude = factory.exclude_sandbox_mounts(member / "sub")
+        self.assertEqual(exclude, env.repo / ".git/info/exclude")
+        self.assertTrue({"/.bashrc", "/sub/.bashrc"} <= set(exclude.read_text().splitlines()))
+        self.assertEqual(self.status(env.repo), "?? sub/deeper/.bashrc\n")
+        self.assertEqual(self.status(member), "")
+
+    def test_owner_rules_are_not_undone(self):
+        for rule in ("/.vscode/", "!/.vscode/", "global", "exact"):
+            with self.subTest(rule=rule):
+                env = self.repository()
+                exclude = env.repo / ".git/info/exclude"
+                local = "" if rule == "global" else "!/.mcp.json\n.bashrc\n" if rule == "exact" else rule + "\n"
+                exclude.write_text(local)
+                if rule == "global":
+                    ignore = env.home / ".config/git/ignore"
+                    ignore.parent.mkdir(parents=True)
+                    ignore.write_text(".idea/\n")
+                    folder = env.repo / ".idea"
+                else:
+                    folder = env.repo / ".vscode"
+                folder.mkdir()
+                (folder / "private.json").touch()
+
+                self.assertEqual(factory.exclude_sandbox_mounts(env.repo), exclude)
+                text = exclude.read_text()
+                self.assertTrue(text.startswith(local))
+                lines = text.splitlines()
+                status = self.status(env.repo)
+                if rule == "global":
+                    self.assertIn("/.idea", lines)
+                    self.assertNotIn("!/.idea/", lines)
+                    self.assertNotIn(".idea/private.json", status)
+                elif rule == "exact":
+                    for line in ("/.mcp.json", "!/.mcp.json/", "/.bashrc", "!/.bashrc/"):
+                        self.assertNotIn(line, lines)
+                else:
+                    self.assertIn("/.vscode", lines)
+                    if rule.startswith("!"):
+                        self.assertIn("?? .vscode/private.json", status)
+                        self.assertGreater(text.rindex("!/.vscode/"), text.index("/.vscode\n"))
+                        (folder / "private.json").unlink()
+                        folder.rmdir()
+                        folder.touch()
+                        self.assertNotIn(".vscode", self.status(env.repo))
+                    else:
+                        self.assertNotIn("!/.vscode/", lines)
+                        self.assertNotIn(".vscode", status)
+
+    def test_missing_entries_join_the_block_and_owner_edits_stay(self):
+        env = self.repository()
+        exclude = factory.exclude_sandbox_mounts(env.repo)
+        removed = {b"/.zshrc", b"!/.zshrc/", b"!/.vscode/"}
+        old = b"\n".join(line for line in exclude.read_bytes().splitlines() if line not in removed) + b"\n/owner-cache\n"
+        exclude.write_bytes(old)
+
+        self.assertEqual(factory.exclude_sandbox_mounts(env.repo), exclude)
+        new = exclude.read_bytes()
+        self.assertEqual(new, old + b"/.zshrc\n!/.zshrc/\n")
+        self.assertEqual(new.count(factory.EXCLUDE_MARK.encode()), 1)
+        self.assertIsNone(factory.exclude_sandbox_mounts(env.repo))
+
+    def test_a_symlinked_exclude_is_left_alone(self):
+        for complete in (False, True):
+            with self.subTest(complete=complete):
+                env = self.repository()
+                exclude = env.repo / ".git/info/exclude"
+                target = env.repo / ".gitignore"
+                if complete:
+                    factory.exclude_sandbox_mounts(env.repo)
+                    exclude.rename(target)
+                else:
+                    target.write_bytes(b"factory.toml\n")
+                    exclude.unlink()
+                before = target.read_bytes()
+                exclude.symlink_to(target)
+
+                with self.assertRaisesRegex(OSError, "symbolic link"):
+                    factory.exclude_sandbox_mounts(env.repo)
+                self.assertEqual(exclude.readlink(), target)
+                self.assertEqual(target.read_bytes(), before)
+
+    def test_the_projects_own_symlinks_and_files_stay_visible(self):
+        env = self.repository()
+        (env.root / "settings/commands").mkdir(parents=True)
+        (env.repo / ".vscode").symlink_to(env.root / "settings", target_is_directory=True)
+        (env.repo / ".claude").symlink_to(env.root / "settings", target_is_directory=True)
+        (env.repo / ".mcp.json").write_text("{}\n")
+        (env.repo / ".bashrc").touch()
+
+        exclude = factory.exclude_sandbox_mounts(env.repo)
+        self.assertEqual(self.status(env.repo), "?? .claude\n?? .mcp.json\n?? .vscode\n")
+        self.assertIn("/.bashrc", exclude.read_text().splitlines())
+        self.assertNotIn("/.vscode", exclude.read_text().splitlines())
+        self.assertNotIn("/.mcp.json", exclude.read_text().splitlines())
+        (env.repo / ".vscode").unlink()
+        self.assertEqual(factory.exclude_sandbox_mounts(env.repo), exclude)
+        self.assertEqual(exclude.read_text().splitlines()[-2:], ["/.vscode", "!/.vscode/"])
+        self.assertEqual(exclude.read_text().count(factory.EXCLUDE_MARK), 1)
+
+    def test_real_files_in_either_worktree_keep_a_shared_entry_out(self):
+        for member_owns_file in (False, True):
+            with self.subTest(member_owns_file=member_owns_file):
+                env = self.repository()
+                member = env.root / "member"
+                e2e.git(env.repo, "worktree", "add", "-b", "ticket", str(member))
+                owner, other = (member, env.repo) if member_owns_file else (env.repo, member)
+                (owner / ".mcp.json").write_text("{}\n")
+                (owner / ".vscode").symlink_to(env.home, target_is_directory=True)
+                (other / ".bashrc").touch()
+
+                exclude = factory.exclude_sandbox_mounts(other)
+                self.assertNotIn("/.mcp.json", exclude.read_text().splitlines())
+                self.assertNotIn("/.vscode", exclude.read_text().splitlines())
+                self.assertEqual(self.status(owner), "?? .mcp.json\n?? .vscode\n")
+                self.assertEqual(self.status(other), "")
+                (other / ".mcp.json").touch()
+                self.assertEqual(self.status(other), "?? .mcp.json\n")
+
+    def test_no_repository_and_no_git_do_nothing(self):
+        env = self.repository()
+        plain = env.root / "plain"
+        plain.mkdir()
+        self.assertIsNone(factory.exclude_sandbox_mounts(plain))
+        self.assertEqual(list(plain.iterdir()), [])
+        exclude = env.repo / ".git/info/exclude"
+        before = exclude.read_bytes()
+        with patch.dict(os.environ, {"PATH": str(plain)}):
+            self.assertIsNone(factory.exclude_sandbox_mounts(env.repo))
+        self.assertEqual(exclude.read_bytes(), before)
+
+
 class TeamStateTests(unittest.TestCase):
     def setUp(self):
         self.base = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -3690,6 +3866,51 @@ class TeamCommandTests(TeamCase):
             now = time.monotonic()
             return actual(log, box, briefs, now, now)
         self.enterContext(patch.object(factory, "wait_briefs", wait))
+
+    @unittest.skipUnless(GIT, "git is not installed")
+    def test_up_excludes_sandbox_mount_points_once(self):
+        self.enterContext(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.env.home / ".config")}))
+        e2e.git(self.root, "init", "-b", "main")
+        exclude = self.root / ".git/info/exclude"
+        exclude.write_bytes(b"cache.txt")
+        (self.root / "cache.txt").touch()
+        expected = ["cache.txt", factory.EXCLUDE_MARK]
+        for name in factory.SANDBOX_MOUNTS:
+            point = self.root / name
+            expected.append(f"/{name}")
+            if name.endswith("/"):
+                point.mkdir(parents=True, exist_ok=True)
+                (point / "sandbox-file").touch()
+            else:
+                point.parent.mkdir(parents=True, exist_ok=True)
+                point.touch()
+                expected.append(f"!/{name}/")
+
+        code, out, err = self.cmd(self.operator, "up", "lead-dev")
+        self.assertEqual(code, 0, out + err)
+        message = "excluded Claude Code's sandbox mount points"
+        self.assertEqual(out.count(message), 1, out + err)
+        before = exclude.read_bytes(), exclude.stat().st_mtime_ns
+        self.assertEqual(before[0], ("\n".join(expected) + "\n").encode())
+        status = SandboxExcludeTests.status(self.root)
+        for name in (*factory.SANDBOX_MOUNTS, "cache.txt"):
+            self.assertNotIn(name, status)
+
+        code, out, err = self.cmd(self.operator, "up", "lead-dev")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn(message, out + err)
+        self.assertEqual((exclude.read_bytes(), exclude.stat().st_mtime_ns), before)
+
+    @unittest.skipUnless(GIT, "git is not installed")
+    def test_up_warns_when_the_exclude_cannot_be_written(self):
+        e2e.git(self.root, "init", "-b", "main")
+        exclude = self.root / ".git/info/exclude"
+        exclude.unlink()
+        exclude.mkdir()
+        code, out, err = self.cmd(self.operator, "up", "lead-dev")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("lead-dev", self.member_terms())
+        self.assertEqual(err.count("warning: could not exclude Claude Code's sandbox mount points"), 1, err)
 
     @unittest.skipUnless(GIT, "git is not installed")
     def test_up_reuses_dirty_developer_and_architect_paths_after_branch_switches(self):
@@ -14423,6 +14644,13 @@ class E2ELocalEvidenceTests(unittest.TestCase):
 
 
 class SkillTextTests(unittest.TestCase):
+    def test_leading_names_the_sandbox_exclude(self):
+        leading = (factory.SKILL / "references" / "leading.md").read_text()
+        line = next(line for line in leading.splitlines() if "the sandbox's mount points" in line)
+        for text in ("`.git/info/exclude`", "which every worktree reads", "never stage them, and do not delete one",
+                     "placeholder visible in other worktrees", "stays hidden until you stage it with `git add -f`"):
+            self.assertIn(text, line)
+
     def test_bring_up_alone_starts_no_new_work(self):
         """#295: a request only to bring the team up resumes work in progress and starts nothing else, and work
         reserved for the owner is never assigned. The recovery steps no longer read as "hand out open work"."""

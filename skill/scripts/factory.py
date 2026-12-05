@@ -440,12 +440,12 @@ def parse_role(path):
     return meta, body.strip()
 
 
-def repo_git(root, *args, timeout=PROBE_TIMEOUT, check=False):
+def repo_git(root, *args, timeout=PROBE_TIMEOUT, check=False, stdin=None):
     """Run Git in the named repository without inherited Git overrides or lazy fetching."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env["GIT_NO_LAZY_FETCH"] = "1"
     return subprocess.run(["git", "-C", str(root), *args], check=check, capture_output=True,
-                          timeout=timeout, env=env)
+                          timeout=timeout, env=env, input=stdin)
 
 
 class Config:
@@ -5142,6 +5142,103 @@ def message_for(cfg, m, members, operator, closing=None):
 # ================================================================ worktrees
 
 
+SANDBOX_MOUNTS = (
+    ".bash_profile", ".bashrc", ".gitconfig", ".gitmodules", ".idea", ".mcp.json", ".profile", ".ripgreprc", ".vscode",
+    ".zprofile", ".zshrc", ".claude/.cc-writes/", ".claude/agents", ".claude/commands", ".claude/hooks",
+    ".claude/launch.json", ".claude/loop.md", ".claude/output-styles", ".claude/routines", ".claude/scheduled_tasks.json",
+    ".claude/settings.json", ".claude/settings.local.json", ".claude/skills", ".claude/workflows",
+)  # Claude Code's Linux sandbox creates files at these paths, except for the directory ending in "/".
+EXCLUDE_MARK = "# factory: Claude Code sandbox mount points"
+
+
+def _project_owns(path):
+    """Keep real files and links visible. Directories are handled by the directory exception."""
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True  # an inaccessible path might contain a real project file
+    return not (stat.S_ISDIR(info.st_mode) or stat.S_ISCHR(info.st_mode)
+                or stat.S_ISREG(info.st_mode) and not info.st_size)
+
+
+def exclude_sandbox_mounts(root):
+    """Append missing sandbox patterns to Git's shared exclude file and return its path if changed."""
+    try:
+        found = repo_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel",
+                         "--show-prefix")
+    except FileNotFoundError:
+        return None
+    if found.returncode:
+        return None  # no Git worktree
+    parts = os.fsdecode(found.stdout).split("\n")
+    if len(parts) != 4:
+        raise OSError(f"Git's paths for {root} could not be read")
+    common, top, prefix = parts[:3]
+    path = pathlib.Path(common, "info", "exclude")
+    if path.is_symlink():
+        raise OSError(f"{path} is a symbolic link, and Factory does not write through one")
+
+    listing = repo_git(top, "worktree", "list", "--porcelain", "-z")
+    if listing.returncode:
+        raise OSError(os.fsdecode(listing.stderr).strip() or f"git worktree list exit {listing.returncode}")
+    worktrees = []
+    for entry in listing.stdout.removesuffix(b"\0\0").split(b"\0\0"):
+        header, *fields = entry.split(b"\0")
+        if not header.startswith(b"worktree ") or not os.path.isabs(header[9:]):
+            raise OSError(f"Git's worktrees for {root} could not be read")
+        if b"bare" not in fields:
+            worktrees.append(pathlib.Path(os.fsdecode(header[9:])))
+
+    entries = []
+    for base in dict.fromkeys(("", prefix)):
+        anchored = "/" + re.sub(r"([\\*?\[])", r"\\\1", base)
+        for name in SANDBOX_MOUNTS:
+            relative = base + name
+            if not any(_project_owns(worktree / relative) for worktree in worktrees):
+                probe = None if name.endswith("/") else relative + "/factory-probe"
+                entries.append((os.fsencode(anchored + name), probe))
+
+    def missing(text):
+        have = set(text.splitlines())
+        return have, [(line, probe) for line, probe in entries
+                      if not have & {line, line[1:], b"!" + line, b"!" + line[1:]}]
+
+    try:
+        todo = missing(path.read_bytes())[1]
+    except FileNotFoundError:
+        todo = entries
+    if not todo:
+        return None
+
+    # Probe in an empty worktree so a project's symlinks and submodules cannot block unrelated paths.
+    with tempfile.TemporaryDirectory() as empty:
+        asked = repo_git(empty, "--git-dir", common, "--work-tree", empty, "check-ignore", "--no-index", "-z", "--stdin",
+                         stdin=b"".join(os.fsencode(probe) + b"\0" for _, probe in todo if probe))
+    if asked.returncode not in (0, 1):
+        raise OSError(os.fsdecode(asked.stderr).strip() or f"git check-ignore exit {asked.returncode}")
+    ignored = set(os.fsdecode(asked.stdout).split("\0"))
+    path.parent.mkdir(exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o666)
+    with os.fdopen(fd, "a+b") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        file.seek(0)
+        old = file.read()
+        have, todo = missing(old)
+        marker = EXCLUDE_MARK.encode()
+        add = [marker] if todo and marker not in have else []
+        for line, probe in todo:
+            add.append(line)
+            if probe is not None and probe not in ignored:
+                add.append(b"!" + line + b"/")
+        if not add:
+            return None
+        separator = b"\n" if old and not old.endswith(b"\n") else b""
+        file.write(separator + b"\n".join(add) + b"\n")
+    return path
+
+
 def ensure_worktree(cfg, m):
     """Recheck worktree identity at launch, then create the checkout if it is missing."""
     path = pathlib.Path(m["dir"])
@@ -5915,6 +6012,12 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
               f" {', '.join('@' + n for n in cfg.members)} {'is' if len(cfg.members) == 1 else 'are'} not held after"
               f" a cancel: any hold is gone and their waiting messages will be delivered. Check"
               f" {factory_command('status')} and their inboxes before assigning work.", file=sys.stderr)
+    try:
+        if excluded := exclude_sandbox_mounts(cfg.root):
+            print(f"excluded Claude Code's sandbox mount points from git status in {excluded}")
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"warning: could not exclude Claude Code's sandbox mount points from git status ({error}); they may"
+              " show as untracked files: never stage or delete them", file=sys.stderr)
     unsaved = _settle_current_launches(cfg, state, hc, team, log)
     failed, fixes = {}, {}                           # per-member launch failures and their recovery commands
     for name, why in unsaved.items():

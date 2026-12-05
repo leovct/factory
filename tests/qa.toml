@@ -554,6 +554,13 @@ by = "unit"
 test = "SkillTextTests.test_bring_up_alone_starts_no_new_work"
 
 [[check]]
+id = "QA-084"
+rule = "After up, Claude Code's sandbox mount points are listed once in the repository's shared info/exclude, git status leaves them out, and a second up changes nothing."
+source = "#306"
+by = "unit"
+test = "TeamCommandTests.test_up_excludes_sandbox_mount_points_once"
+
+[[check]]
 id = "QA-076"
 rule = "init seeds the Small team."
 source = "#252"
