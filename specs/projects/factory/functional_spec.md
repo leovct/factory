@@ -4,7 +4,7 @@ status: complete
 
 # Functional Spec: Factory v2
 
-Factory v2 is the `/factory` skill rebuilt on herdr-core (`hc`). It keeps v1's product (roles, formation, brief, worktrees, the operator-led workflow) and replaces v1's herdr 0.9.5 plumbing with what `hc` provides: persistent terminals, agent state through OSC 7501, and `hc send` for typing into agents. Research: [v1 inventory](research/v1-inventory.md) · [hc capabilities](research/hc-capabilities.md) (live checks in its §10).
+Factory v2 is the `/factory` skill rebuilt on herdr-core (`hc`). It keeps v1's product (roles, formation, brief, worktrees, the operator-led workflow) and replaces v1's herdr 0.9.5 plumbing with what `hc` provides: persistent terminals, agent state through OSC 7501, and `hc send` for typing into agents. Research: [v1 inventory](https://github.com/pkieltyka/factory/blob/v2.0.0/specs/projects/factory/research/v1-inventory.md) · [hc capabilities](research/hc-capabilities.md) (live checks in its §10).
 
 ## 1. Goals and non-goals
 
