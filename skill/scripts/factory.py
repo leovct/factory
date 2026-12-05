@@ -4574,10 +4574,12 @@ def model_pi(checker, model, harness):
     return resolve_listed(model, listed, harness), TABLE[harness]["thinking"]
 
 
+OMP_CONFIG = SKILL / "omp-member.yml"   # paste.largeMenuThreshold: 0 (#316)
+
+
 def argv_pi(m, prompt_file, sess):
     argv = ["--model", m["model"], "--thinking", m["thinking"], "--append-system-prompt", str(prompt_file)]
-    if m["harness"] == "pi":
-        argv += ["--name", m["name"]]
+    argv += ["--name", m["name"]] if m["harness"] == "pi" else ["--config", str(OMP_CONFIG)]
     return argv + (sess["args"] if sess else []), {}
 
 

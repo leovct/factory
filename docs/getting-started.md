@@ -68,6 +68,8 @@ Enter `/factory setup` using the spelling for your harness. Give the operator yo
 
 To turn off prompt suggestions for your Claude Code operator, set `"promptSuggestionEnabled": false` in your own `.claude/settings.local.json` in this project.
 
+If your operator is omp, run `omp config set paste.largeMenuThreshold 0`. At the default, omp holds a message of 100 lines or more in its input until you choose from its paste menu.
+
 Commit the shared brief `FACTORY.md` and suggested formation `factory.toml.sample`. Setup adds your local `factory.toml` to `.gitignore`.
 
 ## Launch

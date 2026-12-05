@@ -5135,6 +5135,50 @@ class IntegratedTeamTests(TeamCase):
         self.assertEqual(code, 0, out + err)
         self.assertNotIn("still running", err)
 
+    def test_a_long_brief_starts_an_omp_member_s_turn(self):
+        """#316: omp's paste menu takes the Enter after a paste of 100 lines or more, so a brief stayed unsent until a
+        person pressed Enter. The fake omp holds such a paste unless its --config turns the menu off; with Factory's
+        overlay the brief starts a turn, and with the menu on (the control) it stays unsent, as omp's did."""
+        bin_, py = self.directory / "bin", shlex.quote(sys.executable)
+        agent = pathlib.Path(__file__).resolve().with_name("fake_agent.py")
+        (bin_ / "omp-models").write_text(FAKE_OMP)
+        log = self.directory / "omp.log"
+        (bin_ / "omp").write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$1" = models ]; then exec {py} {shlex.quote(str(bin_ / "omp-models"))} "$@"; fi
+            menu=100 previous=
+            for arg in "$@"; do
+                if [ "$previous" = --config ] && grep -q '^  largeMenuThreshold: 0$' "$arg"; then menu=; fi
+                previous=$arg
+            done
+            FAKE_APP=omp FAKE_PASTE_MENU=$menu FAKE_LOG={shlex.quote(str(log))} exec {py} {shlex.quote(str(agent))} reports
+            """))
+        (bin_ / "omp").chmod(0o755)
+        self.env.write_brief(formation({"pm": {"harness": "omp", "model": "z-ai/glm-5.3", "thinking": "low"}}))
+        with (self.root / "FACTORY.md").open("a") as stream:
+            stream.writelines(f"Note {n}: this line only makes the brief long; it asks for nothing.\n" for n in range(120))
+        menu_on = self.directory / "menu-on.yml"
+        menu_on.write_text("paste:\n  largeMenuThreshold: 100\n")
+        for overlay, started in ((factory.OMP_CONFIG, True), (menu_on, False)):
+            with (self.subTest(overlay=overlay.name), patch.object(factory, "OMP_CONFIG", overlay),
+                  patch.dict(os.environ, {"FAKE_MODELS": MODELS})):
+                log.unlink(missing_ok=True)
+                code, out, err = self.cmd("up", "pm")
+                self.assertEqual(code, 0, out + err)
+                _, box = self.log.read_box()
+                brief = max((m for m in box.msgs.values() if m["kind"] == "brief" and m["to"] == ["pm"]),
+                            key=lambda m: m["id"])
+                brief = next({**brief, **r} for r in self.log.read()[0] if r.get("id") == brief["id"] and "text" in r)
+                self.assertGreaterEqual(len(factory.pane_message(brief, "pm").splitlines()), 100)
+                outcome = box.outcome(brief["id"], "pm")
+                self.assertEqual((outcome["o"], outcome.get("started")), ("delivered", started))
+                typed = [json.loads(line)["text"] for line in log.read_text().splitlines()] if log.exists() else []
+                self.assertEqual(any(brief["text"] in text for text in typed), started)
+                self.assertFalse([m for m in box.msgs.values() if (m.get("meta") or {}).get("what") == "unstarted"
+                                  and (m.get("meta") or {}).get("id") == brief["id"] and started])
+                code, out, err = self.cmd("down", "pm")
+                self.assertEqual(code, 0, out + err)
+
     def test_a_team_runs_end_to_end(self):
         code, out, err = self.cmd("check", "lead-dev", "reviewer")
         self.assertEqual(code, 0, out + err)
@@ -10385,6 +10429,19 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--continue") - 1:argv.index("--continue") + 1],
                          [f"--session-dir={folder}", "--continue"])
 
+    def test_omp_member_starts_with_the_paste_menu_off(self):
+        """#316: omp's paste menu took the Enter after a paste of 100 lines or more, so a brief stayed unsent. omp
+        members start with the shipped overlay that turns it off; pi gets no --config."""
+        m = {"name": "omp-dev", "harness": "omp", "model": "openai-codex/gpt-6-astra", "role": "lead-dev",
+             "thinking": "high", "permissions": "full", "args": [], "dir": "/w", "inbox_dir": "/s"}
+        argv, _ = factory.launch_argv(m, pathlib.Path("/p.md"), None)
+        self.assertEqual(argv[argv.index("--config") + 1], str(factory.OMP_CONFIG))
+        self.assertEqual(factory.OMP_CONFIG, factory.SKILL / "omp-member.yml")
+        lines = [line for line in factory.OMP_CONFIG.read_text().splitlines() if not line.startswith("#")]
+        self.assertEqual(lines, ["paste:", "  largeMenuThreshold: 0"])     # nested: omp ignores a dotted key
+        pi, _ = factory.launch_argv({**m, "harness": "pi", "model": "z-ai/glm-5.3"}, pathlib.Path("/p.md"), None)
+        self.assertNotIn("--config", pi)
+
     def test_launch_arguments_stay_separate_items(self):
         prompt = pathlib.Path("/tmp/state dir/it's.md")
         for harness, model, expect in (
@@ -11354,6 +11411,36 @@ class QualifyFrameworkTests(unittest.TestCase):
             self.assertIn("not available", run.stderr)
             brief = (team.work / "FACTORY.md").read_text()
             self.assertIn(f"Factory's only command for this team is python3 {team.script}.", brief)
+
+    def test_a_long_brief_workspace_adds_its_filler_lines(self):
+        """#316: brief_lines makes the scratch FACTORY.md, and so every member's brief, that many lines longer."""
+        import live
+        folder = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        def workspace(name, lines):
+            (folder / name).mkdir()
+            team = types.SimpleNamespace(dir=folder / name, script="/s/factory.py", operator_harness="codex",
+                                         members={}, real=False, brief_lines=lines)
+            return live.QATeam._qualification_workspace(team, None)
+        plain, long = workspace("plain", 0), workspace("long", 120)
+        extra = (long / "FACTORY.md").read_text().splitlines()[len((plain / "FACTORY.md").read_text().splitlines()):]
+        self.assertEqual(len(extra), 120)
+        self.assertEqual(extra[0], "Note 1: this line only makes the brief long; it asks for nothing.")
+
+    @real_only
+    def test_case_7_saves_both_briefs_started(self):
+        """#316: a fixture run of case 7's suffix and multiline trial records the startup brief and the brief sent
+        again, each delivered, started and 100 lines or more, on the member's terminal."""
+        import live
+        run = live.Qualification("fixture")
+        live._case_7_main(run, "member", "codex", live.FixtureAdapter)
+        row = next(r for r in run.data["rows"] if r["subcase"] == "multiline")
+        self.assertEqual(row["status"], "pass", row)
+        briefs = row["proof"]["briefs"]
+        for which in ("initial", "resent"):
+            self.assertEqual((briefs[which]["o"], briefs[which]["started"], briefs[which]["term"]),
+                             ("delivered", True, briefs["member_term"]))
+            self.assertGreaterEqual(briefs[which]["lines"], 100)
+        self.assertGreater(briefs["resent"]["id"], briefs["initial"]["id"])
 
     def test_installed_factory_skills_are_found_by_a_scan(self):
         """Every skills/factory under a dot-directory, by path and resolved folder; a symlinked install resolves to
@@ -13352,6 +13439,30 @@ class QaGateTests(unittest.TestCase):
                        "status": status, "proof": proof, "reason": "saved"}
                 self.assertEqual(qa.judge_live_row(check, row, live)[0], expected)
 
+    def test_long_messages_start_is_judged_from_both_briefs(self):
+        """#316, QA-089: the startup brief and the brief sent again each started a turn on the member's terminal,
+        both 100 lines or more, and the long message's markers came in order. A brief held unsent fails; a field the
+        driver could not read is not_run."""
+        check = _qa_check(id="QA-1", by="live", case=7, subcase="multiline", fact="long-messages-start",
+                          role="member", harnesses=["omp"])
+        brief = {"id": 1, "lines": 120, "o": "delivered", "started": True, "turn": 0, "term": "t2"}
+        proof = {"order": [0, 1, 2], "briefs": {"initial": brief, "resent": {**brief, "id": 4}, "resend_exit": 0,
+                                                "member_term": "t2"}}
+
+        def with_brief(which, **changes):
+            return {**proof, "briefs": {**proof["briefs"], which: {**proof["briefs"][which], **changes}}}
+        cases = [(proof, "pass"), (with_brief("initial", started=False), "fail"),
+                 (with_brief("resent", started=False), "fail"), (with_brief("initial", lines=40), "fail"),
+                 (with_brief("resent", term="t9"), "fail"), (with_brief("resent", id=1), "fail"),
+                 ({**proof, "order": []}, "fail"), ({"order": [0, 1, 2]}, "not_run"),
+                 (with_brief("resent", started=None), "not_run"),
+                 ({**proof, "briefs": {**proof["briefs"], "resent": None}}, "not_run")]
+        for saved_proof, expected in cases:
+            with self.subTest(proof=saved_proof):
+                row = {"case": 7, "subcase": "multiline", "role": "member", "harness": "omp", "status": "pass",
+                       "proof": saved_proof, "reason": None}
+                self.assertEqual(qa.judge_live_row(check, row, live)[0], expected)
+
     def test_judge_current_rejudges_with_todays_files_and_writes_nothing_of_the_run(self):
         check = _qa_check(id="QA-001", by="unit", test="A.t")
         with tempfile.TemporaryDirectory() as directory:
@@ -15206,7 +15317,8 @@ class LiveFlags(unittest.TestCase):
         "codex": (["--help"], ["--model", "--config", "--cd", "--approve-for-me", "--add-dir",
                                "--dangerously-bypass-approvals-and-sandbox", "resume"]),
         "pi": (["--help"], ["--model", "--thinking", "--append-system-prompt", "--name", "--session", "--list-models"]),
-        "omp": (["--help"], ["--model", "--thinking", "--append-system-prompt", "--resume", "--approval-mode"]),
+        "omp": (["--help"], ["--model", "--thinking", "--append-system-prompt", "--resume", "--approval-mode",
+                             "--config"]),
         "opencode": (["--help"], ["--standalone", "--session", "--auto", "models"]),
         "agy": (["--help"], ["--model", "--mode", "accept-edits", "--settings", "--conversation", "models"]),
     }

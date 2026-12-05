@@ -589,6 +589,24 @@ by = "unit"
 test = "TeamCommandTests.test_up_reports_delivered_brief_while_member_is_still_reading"
 
 [[check]]
+id = "QA-088"
+rule = "An omp member starts with its large-paste menu off, so a message of 100 lines or more is submitted."
+source = "#316"
+by = "unit"
+test = "SessionTests.test_omp_member_starts_with_the_paste_menu_off"
+
+[[check]]
+id = "QA-089"
+rule = "A real idle omp member starts a turn on its brief of 100 lines or more, at startup and when the brief is sent again, and then acts in order on all of a message of about 800 lines."
+source = "#316; #175"
+by = "live"
+case = 7
+subcase = "multiline"
+fact = "long-messages-start"
+role = "member"
+harnesses = ["omp"]
+
+[[check]]
 id = "QA-076"
 rule = "init seeds the Small team."
 source = "#252"

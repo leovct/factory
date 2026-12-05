@@ -64,6 +64,8 @@ def submitted_lines(interruptible=False):
     incoming = b""
     paste = False
     echo = bool(os.environ.get("FAKE_ECHO"))
+    menu = int(os.environ.get("FAKE_PASTE_MENU") or 0)   # omp's paste menu (#316): it takes the Enter after a paste
+    held = False                                          # of this many lines or more, and submits nothing
     while chunk := read_input():
         incoming += chunk
         if echo:   # show the unsubmitted input, as a harness's composer would
@@ -74,6 +76,7 @@ def submitted_lines(interruptible=False):
                 if end < 0:
                     break
                 pending.extend(incoming[:end])
+                held = held or bool(menu) and len(re.split(rb"\r\n|\r|\n", incoming[:end])) >= menu
                 incoming = incoming[end + len(END):]
                 paste = False
                 continue
@@ -99,6 +102,9 @@ def submitted_lines(interruptible=False):
                 yield "\x04"
             elif incoming[:1] == b"\x1b":
                 pending.append(incoming[0])
+                incoming = incoming[1:]
+            elif held:                               # the menu takes this Enter; the text stays in the input
+                held = False
                 incoming = incoming[1:]
             else:
                 yield pending.decode(errors="replace")

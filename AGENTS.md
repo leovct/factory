@@ -11,6 +11,7 @@
     - A person starts it, outside any agent sandbox.
     - The candidate is a clean detached checkout at that SHA, and only its `skill/scripts/factory.py` is used, by absolute path. Its checklist and judging files must match the runner's, or the run is refused.
     - Each run uses a private `hc` core and rodeo, never the owner's sessions.
+    - It needs each harness the live rows name on `PATH` and logged in: Claude Code, Codex and omp. A row whose harness is missing is `not_run`.
     - Evidence goes to a new, empty `--evidence` folder (default `~/.local/state/factory-qa/<run id>`, mode 700), never `/tmp` and never inside either checkout.
     - No harness transcript is copied: each is recorded by path and SHA-256.
   - `python3 tests/qa.py judge DIR` judges a saved run again from what it saved, with no agents. If the checklist or a judging file has changed since that run, every row is `not_run`.

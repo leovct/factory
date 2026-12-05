@@ -312,6 +312,16 @@ def _deferred_overflow(p):
             and receipt.get("missed") == [update] and p.get("separate_inputs") is True)
 
 
+def _long_messages_start(p):
+    """#316: the startup brief and the same brief sent again, each 100 lines or more, were delivered to the member's
+    terminal and started its turn, and the long message's markers were acted on in order."""
+    briefs = p["briefs"]
+    initial, resent = briefs["initial"], briefs["resent"]
+    return (all(b["o"] == "delivered" and b["started"] is True and b["lines"] >= 100
+                and b["term"] == briefs["member_term"] for b in (initial, resent))
+            and resent["id"] > initial["id"] and p["order"] == [0, 1, 2])
+
+
 # (case, subcase) or (case, subcase, fact) -> a predicate over the saved proof that checks values and how they
 # relate. live.PROOF_NEEDED only names fields, so it is never one; live.REJUDGE and live.BETWEEN_TURNS are reused
 # where they have the subcase. A fact row (case 15) judges one named fact of a proof that holds several.
@@ -334,6 +344,10 @@ LIVE_VALIDATORS = {
     (15, "linked-replies", "waiver-survives-restart"): (("waive_exit", "keeper_restart+", "closed_after_restart"),
                                                         _waiver_survives_restart),
     (6, "resume"): (("down_exit", "up_exit", "replaced", "resumed"), _resumed),
+    (7, "multiline", "long-messages-start"): (
+        ("order", "briefs.member_term",
+         *(f"briefs.{b}.{k}" for b in ("initial", "resent") for k in ("id", "lines", "o", "started", "term"))),
+        _long_messages_start),
     (7, "pending-restart"): (("keeper_replaced", "typed_while_blocked", "counts+", "queued_blocked_before_kill",
                               "queued_after_restart", "final_outcomes+", "notes.before", "notes.after"),
                              _pending_restart),

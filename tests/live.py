@@ -2560,8 +2560,9 @@ class QATeam:
 
     def __init__(self, adapter_class, operator, members, draft_wait=None, permissions="full", operator_shell=False,
                  startup_dialog=None, quiet_grace=None, setup=None, operator_model=None, operator_sink=False,
-                 skills_exempt=()):
+                 skills_exempt=(), brief_lines=0):
         self.operator_harness, self.members, self.permissions = operator, members, permissions
+        self.brief_lines = brief_lines          # filler lines in FACTORY.md, for a brief past omp's paste menu (#316)
         self.skills_exempt = tuple(skills_exempt)   # harnesses started with their commands on (case 6's /clear)
         self.startup_dialog = startup_dialog    # fixture only: the harness whose fake shows its declared dialog
         # agy on the real HOME (@operator): its settings files' size and mtime before and after, never contents
@@ -2629,7 +2630,9 @@ class QATeam:
         (work / "FACTORY.md").write_text(
             "Qualification team: answer every request exactly as asked.\n"
             f"Factory's only command for this team is python3 {self.script}. Never run another copy of Factory"
-            " (an installed skill's script) or herdr.\n")
+            " (an installed skill's script) or herdr.\n"
+            + "".join(f"Note {n}: this line only makes the brief long; it asks for nothing.\n"
+                      for n in range(1, self.brief_lines + 1)))
         lines = [f'[operator]\nharness = "{self.operator_harness}"\n']
         if quiet_grace:
             lines.insert(0, f"quiet_grace = {quiet_grace}\n")
@@ -3557,11 +3560,45 @@ def case_7(run, role, harness, adapter_class):
                 run.row(7, name, role, harness, "not_run", f"case 7 {name}", reason=reason)
 
 
+def _brief_starts(team):
+    """#316: whether a member's long startup brief, and the same brief sent again, each started a turn. Read straight
+    after up, before anything else is typed, since the next short message would submit a held brief. A value that
+    could not be read is None."""
+    def fields(msg, box, texts):
+        outcome = box.outcome(msg["id"], "lead-dev")
+        text = texts.get(msg["id"])
+        lines = (len(module.pane_message({**msg, "text": text}, "lead-dev").splitlines())
+                 if text is not None else None)
+        return {"id": msg["id"], "lines": lines, **{k: outcome.get(k) for k in ("o", "started", "turn", "term")}}
+
+    def briefs():
+        records, box = log.read_box()
+        texts = {r["id"]: r["text"] for r in records if r.get("t") == "msg" and "text" in r}
+        found = [m for m in box.msgs.values() if m.get("kind") == "brief" and "lead-dev" in m.get("to", ())]
+        return sorted(found, key=lambda m: m["id"]), box, texts
+
+    module, log = factory_module(team.script), factory_log(team)
+    found, box, texts = briefs()
+    initial = fields(found[-1], box, texts) if found else None
+    code, _ = team.call("brief", "--send", "lead-dev", timeout=120)
+
+    def resent():
+        later, box, texts = briefs()
+        newer = [m for m in later if initial is None or m["id"] > initial["id"]]
+        if newer and box.outcome(newer[-1]["id"], "lead-dev")["o"] == "delivered":
+            return fields(newer[-1], box, texts)
+        return None
+    again = team.until(resent, 120) or None
+    _team_quiet(team, hold=8, timeout=600)
+    return {"initial": initial, "resent": again, "resend_exit": code, "member_term": team.member("lead-dev")}
+
+
 def _case_7_main(run, role, harness, adapter_class):
-    team, peer = _team_for(adapter_class, role, harness)
+    team, peer = _team_for(adapter_class, role, harness, brief_lines=120)
     with team:
         if not _up(team, run, 7, role, harness, ["suffix", "multiline"]):
             return
+        briefs = _brief_starts(team) if role == "member" else None
         receipt = team.receipt("suffix")
         tokens = []
         for ending in ("@lead-dev", "$skill", "/command"):
@@ -3609,6 +3646,8 @@ def _case_7_main(run, role, harness, adapter_class):
                                   and r["to"] == recipient])
         subject = _subject(team, role)
         proof["recipient_state"] = team.state(subject) if subject else None
+        if briefs is not None:
+            proof["briefs"] = briefs
         run.row(7, "multiline", role, harness, "pass" if ok else "fail",
                 "a long multi-line message: the markers at its beginning, middle and end acted on in order",
                 proof=proof, reason=None if ok else "a marker was missing or out of order")

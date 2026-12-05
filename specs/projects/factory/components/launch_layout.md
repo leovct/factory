@@ -96,7 +96,7 @@ An entry is **compatible** when `entry["harness"] == m["harness"]`, its `value` 
 | agy | | | `--conversation <value>` |
 | opencode | | `--session <new id>` in the format LC-4 finds (`assigned`) | `--session <value>` |
 | pi | (`PI_SESSION_ID`, kept: case 6 proves it) | | `--session <value>` |
-| omp | `--session-dir=<state>/sessions/<member>-omp` | | `--continue` |
+| omp | `--session-dir=<state>/sessions/<member>-omp`, `--config <skill>/omp-member.yml` (#316) | | `--continue` |
 
 A member that has run before (it has a finished record or a saved entry) and has no compatible entry gets the `notice` `@x starts in a new conversation: none was recorded for it`, and its brief carries the "new session" closing, so the operator gives it its task again (§9.5).
 
@@ -265,6 +265,7 @@ Sessions
 - `test_torn_last_line_is_repaired_under_the_lock`.
 - `test_session_follow_false_records_once_per_launch`: a second, different value from the same terminal is ignored.
 - `test_session_follow_false_first_capture_replaces_launch_entry`: both orders. (a) `up` writes the `new` entry, then the ready line: the ID is recorded and the next `up` resumes it. (b) The ready line first, then `up`'s step 14: no launch entry is added. In both, a later different value is ignored.
+- `test_omp_member_starts_with_the_paste_menu_off`: omp's launch gets `--config` and the shipped overlay, which turns omp's paste menu off; pi gets no `--config` (#316).
 - `test_omp_resumes_from_its_own_session_folder`: omp's fresh launch gets `--session-dir=<folder>` and its resume adds `--continue`. The folder is recorded both times, and `--fresh` or another provider's entry starts fresh.
 - `test_resume_args_per_harness`: each cell of the launch-argument table.
 - `test_nothing_saved_before_brief_delivered`: a member that exits during start, or whose brief is `unconfirmed`, leaves no entry.

@@ -1,0 +1,3 @@
+# Factory starts each omp member with this overlay (#316): omp's paste menu would take the Enter after a long message.
+paste:
+  largeMenuThreshold: 0
