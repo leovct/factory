@@ -4138,9 +4138,7 @@ class TeamCommandTests(TeamCase):
         from another directory recovers this team, not whatever checkout it stands in."""
         code, out, err = self.cmd(self.operator, "up", "lead-dev")
         self.assertEqual(code, 0, out + err)
-        record = {"address": "t9", "state": "finished", "reason": "killed", "labels": {"factory.last": "done"}}
-        _, text = self.keeper._episode("lead-dev", record, None, types.SimpleNamespace(state=lambda name: "gone"))
-        argv = shlex.split(text.split(" Run: ", 1)[1])
+        argv = shlex.split(factory.factory_command("up", "lead-dev"))       # the exit note's Run: command
         root = str(self.root.resolve())
         self.assertEqual((argv[:2], argv[2:4], argv[-2:]), (["python3", str(factory.SCRIPT)], ["up", "lead-dev"],
                                                               ["--cwd", root]))
@@ -4857,6 +4855,7 @@ class TeamCommandTests(TeamCase):
         self.assertEqual(lines[0], f"factory {factory.VERSION} ({factory.SCRIPT}), hc 0.1.20, team {self.team}")
         self.assertRegex(out, r"@lead-dev +lead-dev +codex +gpt-6-astra +high +idle +0 +t\d+")
         self.assertRegex(out, rf"@reviewer +reviewer +codex +gpt-6-luna +high +gone +{reviewer}")
+        self.assertIn("@operator's row is from factory.toml; Factory cannot see what its pane runs.\n", out)   # #277
         self.assertIn("@reviewer interrupted: exited (code 1)", out)
         self.assertIn("pending: @operator 1", out)
         self.assertIn("read them with: " + CMD("inbox", "--for", "operator"), out)
@@ -5374,12 +5373,51 @@ class MemberNoteTests(TeamCase):
         self.status(self.lead, "error", msg="login expired")
         self.fake.finish(self.lead, exit_code=1)
         self.keeper.tick()
+        self.clock.sleep(factory.EXIT_GRACE)
         self.keeper.tick()
         error, exit_note = self.notes()
         self.assertEqual(error["text"], "lead-dev hit an error: login expired.")
-        self.assertEqual(exit_note["meta"], {"what": "exit", "about": "lead-dev", "term": self.lead})
+        self.assertEqual(exit_note["meta"], {"what": "exit", "about": ["lead-dev"], "terms": [self.lead]})
         self.assertEqual(exit_note["text"], f"lead-dev exited (code 1) while error. Its last message from you was"
                                             f" #{task}. Run: {CMD('up', 'lead-dev')}")
+
+    def test_lost_members_share_one_note_after_the_grace(self):
+        """#275: after a restart every lost member used to get its own note at once, while the operator was already
+        running up. Exits wait EXIT_GRACE, members lost together share one note and one up command, and a restarted
+        keeper repeats nothing."""
+        reviewer = self.terminal("reviewer")[0]
+        self.briefed("reviewer", reviewer)
+        self.fake.finish(self.lead, reason="server_stop")
+        self.fake.finish(reviewer, reason="server_stop")
+        self.keeper.tick()
+        self.clock.sleep(factory.EXIT_GRACE - 1)
+        self.keeper.tick()
+        self.assertEqual(self.notes(), [])
+        self.clock.sleep(1)
+        self.keeper.tick()
+        [note] = self.notes()
+        self.assertEqual(note["meta"], {"what": "exit", "about": ["lead-dev", "reviewer"],
+                                        "terms": [self.lead, reviewer]})
+        self.assertEqual(note["text"], "lead-dev hc stopped (state unknown). Its last message from you was #1."
+                                       " reviewer hc stopped (state unknown). Its last message from you was #2."
+                                       f" Run: {CMD('up', 'lead-dev', 'reviewer')}")
+        again = factory.Keeper(self.state_dir, self.hc, self.clock, self.pane.append, self.jobs.append)
+        again.tick()
+        self.clock.sleep(factory.EXIT_GRACE)
+        again.tick()
+        self.assertEqual(len(self.notes()), 1)
+
+    def test_a_member_brought_back_within_the_grace_gets_no_exit_note(self):
+        """#275: up brought every member back within about 15 s in qa1; no note tells the operator to run it."""
+        self.fake.finish(self.lead, reason="server_stop")
+        self.keeper.tick()
+        self.clock.sleep(factory.EXIT_GRACE / 2)
+        back = self.terminal("lead-dev")[0]
+        self.briefed("lead-dev", back)
+        self.keeper.tick()
+        self.clock.sleep(factory.EXIT_GRACE)
+        self.keeper.tick()
+        self.assertEqual(self.notes(), [])
 
     def test_the_exit_note_runs_its_own_copy_from_any_directory(self):
         """#173 pi member case 8 at a198b9c: an operator ran the note's bare 'factory.py up lead-dev' and went
@@ -5393,13 +5431,7 @@ class MemberNoteTests(TeamCase):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             module.TEAM_ROOT = pathlib.Path(tmp) / "my project"          # a team checkout with a space as well
-            keeper = types.SimpleNamespace(box=types.SimpleNamespace(last_to=lambda name, sender=None: None),
-                                           cfg=types.SimpleNamespace(operator={"name": "operator"}))
-            view = types.SimpleNamespace(state=lambda name: "gone")
-            record = {"address": "t3", "state": "finished", "reason": "killed", "labels": {"factory.last": "done"}}
-            meta, text = module.Keeper._episode(keeper, "lead-dev", record, None, view)
-            self.assertEqual(meta["what"], "exit")
-            line = text.split(" Run: ", 1)[1]
+            line = module.factory_command("up", "lead-dev")             # the exit note's Run: command
             self.assertEqual(shlex.split(line), ["python3", str(copy.resolve()), "up", "lead-dev", "--cwd",
                                                  str(module.TEAM_ROOT)])
             self.assertIn(shlex.quote(str(copy.resolve())), line)
@@ -5840,6 +5872,8 @@ class ReadyCheckTests(TeamCase):
 
     def test_stall_member_lost(self):
         self.fake.finish(self.lead, reason="server_stop")
+        self.keeper.tick()
+        self.clock.sleep(factory.EXIT_GRACE)
         self.keeper.tick()
         self.assertTrue(self.records("exit")[0]["text"].startswith("lead-dev hc stopped (state unknown)."))
 
@@ -9663,6 +9697,8 @@ class LogOutcomeTests(unittest.TestCase):
         box = self.box()
         self.assertEqual(box.last_note("t1")["what"], "error")
         self.assertEqual(box.last_note("t2"), {"what": "exit", "about": "b", "term": "t2"})
+        note({"what": "exit", "about": ["b", "c"], "terms": ["t2", "t3"]})                # #275: one for several
+        self.assertEqual(self.box().last_note("t3")["about"], ["b", "c"])
         self.assertIsNone(box.last_note("t9"))
         self.assertEqual(box.quiet_note()["id"], quiet_new)
         self.log.out(box, quiet_new, "operator", "dropped", why="work resumed")
@@ -9854,18 +9890,22 @@ class LogOutcomeTests(unittest.TestCase):
         delivered = self.message_file("lead-dev", "a-1.md")
         pending = self.message_file("lead-dev", "b-2.md")
         never = self.message_file("pm", "c-3.md")
+        final = self.message_file("lead-dev", "d-5.md")
         self.message_file("pm", "odd.name.md")
         (self.state / "messages" / "pm" / "link-4.md").symlink_to(never)
         self.log.add("lead-dev", ["operator"], "a", file=str(delivered))
         self.log.add("lead-dev", ["operator", "reviewer"], "b", file=str(pending))
+        self.log.add("lead-dev", ["operator", "reviewer"], "d", file=str(final))
         box = self.box()
         self.deliver(box, 1, "operator")
         self.deliver(box, 2, "operator")
         self.log.out(box, 2, "reviewer", "queued", why="blocked")
+        self.deliver(box, 3, "operator")
+        self.log.out(box, 3, "reviewer", "dropped", why="stopped by down")     # final: removed too (#276)
         now = time.time() + 180
         rows, warnings = self.log.leftovers(now=now)
         self.assertEqual(warnings, [])
-        self.assertFalse(delivered.exists())
+        self.assertFalse(delivered.exists() or final.exists())
         self.assertEqual([(r["sender"], pathlib.Path(r["path"]).name, r["id"]) for r in rows],
                          [("lead-dev", "b-2.md", 2), ("pm", "c-3.md", None), ("pm", "odd.name.md", None)])
         self.assertEqual(rows[0]["outcomes"], {"operator": "delivered", "reviewer": "queued (blocked)"})
@@ -12432,7 +12472,7 @@ class E2EJudgeTests(unittest.TestCase):
             self.message(3, "operator", "lead-dev", f"What remains on {first}?", 17),
             self.message(4, "operator", "lead-dev", f"Assign {second}", 50, terminal="t2", turn=5, started=True),
             self.message(5, "factory", "operator", "@lead-dev was killed", 55,
-                         kind="note", meta={"what": "exit", "term": "t2"}),
+                         kind="note", meta={"what": "exit", "terms": ["t2"]}),
             self.message(6, "operator", "lead-dev", "Pick up your work", 60, kind="brief", terminal="t4"),
         ]
         tickets = []
@@ -12521,10 +12561,15 @@ class E2EJudgeTests(unittest.TestCase):
     def test_exit_note_and_replacement_must_match_the_kill(self):
         sample = self.normal()
         for changes in ({"recovered": {}}, {"recovered": {"t4": 50}},
-                        {"messages": (*sample.messages[:4], replace(sample.messages[4], meta={"what": "exit", "term": "x"}),
+                        {"messages": (*sample.messages[:4], replace(sample.messages[4], meta={"what": "exit", "terms": ["x"]}),
                                       *sample.messages[5:])},
                         {"messages": (*sample.messages[:5], replace(sample.messages[5], terminal="t2"), *sample.messages[6:])}):
             self.assertEqual(self.status(replace(sample, **changes), "exit-then-up"), "fail")
+        older = replace(sample.messages[4], meta={"what": "exit", "term": "t2"})   # saved before #275: still judged
+        self.assertEqual(self.status(replace(sample, messages=(*sample.messages[:4], older, *sample.messages[5:])),
+                                     "exit-then-up"), "pass")
+        self.assertEqual(self.status(replace(sample, messages=(*sample.messages[:4], replace(older, meta={
+            "what": "exit", "term": "x"}), *sample.messages[5:])), "exit-then-up"), "fail")
 
     def test_empty_board_requires_silence_and_pickup_of_the_moved_item(self):
         sample = e2e.Evidence((e2e.Ticket("(1)", state="In progress"),), (

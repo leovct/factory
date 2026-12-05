@@ -179,7 +179,7 @@ A note is identified by the **episode** the keeper observes: the terminal, what 
 | blocked → idle → blocked, same kind, same turn | `status_ms` changed when it left and re-entered `blocked` |
 | blocked, keeper restarts, still blocked | same `what` and `status_ms` as the newest note: nothing sent |
 
-For each member in state `gone` whose terminal is in `box.briefed()` and has no `factory.down`: if `box.last_note(address)` is not an `exit` note, add one with `meta={"what": "exit", "about": name, "term": address}`.
+For each member in state `gone` whose terminal is in `box.briefed()` and has no `factory.down`, and that this keeper has seen gone for `EXIT_GRACE` (30 s): if `box.last_note(address)` is not an `exit` note, it gets an exit note. The wait lets `up` bring a member back first: after a restart, the operator's first command is usually `status` or `up`, which brought six members back within about 15 s in qa1 (#275). The keeper's memory of when it saw a member gone starts again when the keeper restarts. All members whose wait ends on the same tick share one note with `meta={"what": "exit", "about": [names], "terms": [addresses]}`, one line each and one `up` command for all of them. `last_note(term)` matches a terminal in `terms`. A stored note is not checked again at delivery: an operator busy past the wait can get it after the member is back, and its `up` then leaves running members alone (#275).
 
 Because a note's identity is in the log record itself, a restarted keeper repeats nothing, and a block or exit still present when it starts, or when a new operator is marked, is noted then. A state that begins and ends within one tick is not seen (§10).
 
@@ -197,9 +197,10 @@ Note texts (`<msg>` is `status.msg` when the harness gave one):
 @lead-dev hit an error: <msg>.
 @lead-dev exited (code 1) while working. Its last message from you was #41. Run: python3 /path/to/skill/scripts/factory.py up lead-dev
 @lead-dev was lost (hc stopped) while idle. Run: python3 /path/to/skill/scripts/factory.py up lead-dev
+lead-dev hc stopped (state unknown). reviewer hc stopped (state unknown). Run: python3 /path/to/skill/scripts/factory.py up lead-dev reviewer
 ```
 
-"while <word>" is the `factory.last` label; "#41" is `box.last_to(name, sender=operator)`. The command is `factory_command("up", name)`: python3 and the running script's absolute path, shell-quoted. Every runnable command Factory prints for an agent is rendered this way: notes, refusal and retry hints, exit-3 recovery lines, the pending-inbox pointer and status lines. The team brief names no command; it points to the send command in the member's standing instructions. Prose still says `factory.py` (#173: an operator that had not read FACTORY.md ran a bare `factory.py up` and went searching, and a bare name can pick another installed copy).
+"while <word>" is the `factory.last` label; "#41" is `box.last_to(name, sender=operator)`. The command is `factory_command("up", *names)`: python3 and the running script's absolute path, shell-quoted. Every runnable command Factory prints for an agent is rendered this way: notes, refusal and retry hints, exit-3 recovery lines, the pending-inbox pointer and status lines. The team brief names no command; it points to the send command in the member's standing instructions. Prose still says `factory.py` (#173: an operator that had not read FACTORY.md ran a bare `factory.py up` and went searching, and a bare name can pick another installed copy).
 
 ## 6. Team-quiet rule and ready check (§8a)
 
@@ -351,6 +352,7 @@ Notes
 - `test_permission_question_permission_in_one_turn_gives_three_notes`; `test_blocked_idle_blocked_in_one_turn_gives_two_notes`; `test_restart_during_block_gives_no_second_note`.
 - `test_live_shell_after_keep_is_skipped_then_noted_as_exit`: a briefed terminal with null status does not crash the loop and gets one exit note.
 - `test_exit_noted_once_with_code_and_last_state`; `test_down_sends_no_note`; `test_unbriefed_member_exit_is_not_noted`.
+- `test_lost_members_share_one_note_after_the_grace`; `test_a_member_brought_back_within_the_grace_gets_no_exit_note` (#275).
 - `test_no_notes_to_unreachable_operator`; `test_note_sent_after_operator_marked_again`.
 - `test_keep_turned_off_when_a_client_set_it`.
 - `test_block_shorter_than_a_tick_is_not_noted`: documents §10.

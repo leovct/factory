@@ -238,7 +238,7 @@ After `add` returns `(id, offset, _)`, `say` calls `read(offset)` every 0.2 s an
 A file is **managed** when its parent directory is exactly `<state>/messages/<sender>`, its name matches `[A-Za-z0-9-]+\.[A-Za-z0-9]+`, and none of `<state>`, `messages`, the sender's directory is a symbolic link (v1's rule). `say` refuses a file in the sender's directory with any other name.
 
 - The keeper unlinks a managed file when the last recipient of its message becomes `delivered`. A failed unlink is one pane line; the message is still delivered.
-- `up`, when no member was running before it, lists leftovers: for each regular file in `messages/*/`, find the newest committed message whose `file` is that path. Delivered to everyone: unlink, print nothing. Otherwise print `leftover message file for @<sender> (<n> min old): <path>: message <id>: @a delivered, @b unconfirmed`, or `: never stored`, followed once by "Check before resending or discarding."
+- `up`, when no member was running before it, lists leftovers: for each regular file in `messages/*/`, find the newest committed message whose `file` is that path. Every copy `delivered` or `dropped`: unlink, print nothing (#276). Otherwise print `leftover message file for @<sender> (<n> min old): <path>: message <id>: @a delivered, @b unconfirmed`, or `: never stored`, followed once by "Check before resending or discarding."
 
 ### Delivery claims
 

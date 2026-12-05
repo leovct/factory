@@ -17,7 +17,7 @@ After an `hc` restart, `status` can report interrupted members as `gone`. Run `f
 - If a trust prompt remains, ask the owner to answer it in the member's pane. Do not press keys there. Follow the remaining recovery steps in order.
 - A pending first brief delivers when it can. For a live member with no confirmed or pending first brief, run `factory.py brief --send NAME`.
 - Messages survive `down` and a core restart. `factory.py inbox [N]` rereads yours. `factory.py status` shows pending recipients.
-- A cold `up` lists message files that were never delivered to everyone. Check their outcomes before resending or discarding them.
+- A cold `up` lists message files with a copy not yet delivered or dropped, and files never sent. Check their outcomes before resending or discarding them.
 
 ## Reconcile before assigning
 

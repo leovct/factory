@@ -380,7 +380,8 @@ def kill_row(evidence, second):
     if fault is None:
         return row("exit-then-up", "not_run", detail="kill trigger did not fire")
     notes = [msg for msg in evidence.messages if is_note(msg, "exit") and msg.recipient == "operator"
-             and msg.meta.get("term") == fault.terminal and ordered(fault.order, msg.delivered)]
+             and fault.terminal in (msg.meta.get("terms") or [msg.meta.get("term")])   # one note for several (#275)
+             and ordered(fault.order, msg.delivered)]
     for note in notes:
         if fault.item == second.item and any(
             msg.kind == "brief" and msg.sender == "operator" and msg.recipient == "lead-dev"

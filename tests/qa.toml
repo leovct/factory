@@ -351,6 +351,20 @@ by = "replay"
 scenario = "stop-resume"
 assert = "w1_dropped_w2_once"
 
+[[check]]
+id = "QA-086"
+rule = "A cold up removes a leftover message file whose every copy was delivered or dropped, and lists only files with a copy still open or never sent."
+source = "#276"
+by = "unit"
+test = "LogOutcomeTests.test_leftovers"
+
+[[check]]
+id = "QA-087"
+rule = "Members lost together, such as by a restart, get one exit note with one up command, only after EXIT_GRACE, and a restarted keeper repeats nothing."
+source = "#275"
+by = "unit"
+test = "MemberNoteTests.test_lost_members_share_one_note_after_the_grace"
+
 # ---------------------------------------------------------------- Replies and quiet notes
 
 [[check]]

@@ -80,6 +80,7 @@ VERSION = script_version()
 TICK = 1.0
 UNSTARTED_GRACE = 5     # seconds after an unstarted send before the member's idle turn is checked (keeper.md §5)
 LATCH_AFTER = 5
+EXIT_GRACE = 30   # s a member stays gone before its exit note, so up can bring it back first (#275)
 BEAT_STALE = 30
 KEEPER_START = 5
 SAY_WAIT = 10
@@ -1003,8 +1004,9 @@ class Box:
         self._usable()
         for ident in sorted(self.msgs, reverse=True):
             msg = self.msgs[ident]
-            if msg.get("kind") == "note" and (msg.get("meta") or {}).get("term") == term:
-                return msg["meta"]
+            meta = msg.get("meta") or {}
+            if msg.get("kind") == "note" and (meta.get("term") == term or term in meta.get("terms", ())):
+                return meta
         return None
 
     def _note(self, what):
@@ -1627,8 +1629,9 @@ class Log:
                 os.close(sender_fd)
 
     def leftovers(self, now=None):
-        """Message files left in messages/<sender>/: (rows still to check, warnings). Files whose newest message
-        was delivered to every recipient are removed silently. Symbolic links and non-regular entries are ignored."""
+        """Message files left in messages/<sender>/: (rows still to check, warnings). Files whose newest message has
+        a final outcome for every recipient, delivered or dropped, are removed silently (#276): its text stays in the
+        log. Symbolic links and non-regular entries are ignored."""
         now = time.time() if now is None else now
         rows, warnings = [], []
         with self.locked(exclusive=True):
@@ -1663,7 +1666,7 @@ class Log:
                         msg = self._newest_use(box, sender, path)
                         outcomes = {r: box.outcome(msg["id"], r) for r in msg["to"]} if msg else {}
                         if (msg and MESSAGE_FILE.fullmatch(entry.name)
-                                and all(o["o"] == "delivered" for o in outcomes.values())):
+                                and all(o["o"] in ("delivered", "dropped") for o in outcomes.values())):
                             warning = self._unlink_in(sender_fd, entry.name, path)
                             if warning:
                                 warnings.append(warning)
@@ -2553,6 +2556,7 @@ class Keeper:
         self.missed_rides: dict[tuple[str, int], list[int]] = {}
         self.held = set()
         self.unstarted_seen = {}     # (member, id) -> when this keeper first saw it typed with no turn started
+        self.gone_seen = {}          # member -> when this keeper first saw it gone (EXIT_GRACE, #275)
         self.op_null_since = None
         self._null_terminal = None
         self.damaged = None
@@ -2808,10 +2812,16 @@ class Keeper:
         return time.strftime("%H:%M:%S", time.localtime(self.clock.time() if wall is None else wall))
 
     def _member_notes(self, view):
-        """keeper.md §5: housekeeping on briefed member terminals, then one note per new episode for the operator."""
+        """keeper.md §5: housekeeping on briefed member terminals, then one note per new episode for the operator.
+        Exits wait EXIT_GRACE, so `up` can bring a member back first, and share one note (#275)."""
         reachable = view.operator_reachable
         briefed = self.box.briefed()
+        now, exits = self.clock.monotonic(), []
         for name in self.cfg.members:
+            if view.state(name) == "gone":
+                self.gone_seen.setdefault(name, now)
+            else:
+                self.gone_seen.pop(name, None)
             live = view.terminal(name)
             record = live or view.finished(name)
             if record is None or record["labels"].get("factory.down") or record["address"] not in briefed:
@@ -2833,9 +2843,18 @@ class Keeper:
             last = self.box.last_note(address)
             if last is not None and last.get("what") == meta["what"] and last.get("since") == meta.get("since"):
                 continue                     # the same episode: noted already, maybe before a restart
+            if meta["what"] == "exit":
+                if now - self.gone_seen[name] >= EXIT_GRACE:
+                    exits.append((name, address, text))
+                continue
             ident = self._store_note(text, meta)
             stamp = self._stamp()
             self.emit(f"{stamp} #{ident} note: @{name} {meta['what']}")
+        if exits:
+            names = [name for name, _, _ in exits]
+            text = " ".join(text for _, _, text in exits) + f" Run: {factory_command('up', *names)}"
+            ident = self._store_note(text, {"what": "exit", "about": names, "terms": [a for _, a, _ in exits]})
+            self.emit(f"{self._stamp()} #{ident} note: {', '.join('@' + n for n in names)} exit")
 
     def _quiet(self, view, now):
         """keeper.md §6 steps 1-3: count a quiet interval, and add one quiet note when its grace has passed."""
@@ -2975,7 +2994,7 @@ class Keeper:
             last = self.box.last_to(name, sender=self.cfg.operator["name"])
             if last:
                 text += f" Its last message from you was #{last['id']}."
-            return {"what": "exit", "about": name, "term": address}, text + f" Run: {factory_command('up', name)}"
+            return {"what": "exit"}, text
         if status is None or status["state"] not in ("blocked", "error"):
             return None
         detail = f": {status['msg']}" if status.get("msg") else ""
@@ -6425,6 +6444,7 @@ def cmd_status(args):
         rows.append(("@" + name, role, harness, model, thinking, view.state(name),
                      str(live["turn"]) if live else "", (live or finished or {}).get("address", "")))
     print_table(rows)
+    print(f"@{operator}'s row is from factory.toml; Factory cannot see what its pane runs.")   # #277
     for name in cfg.members:
         if view.state(name) == "gone":
             print(interrupted_line(name, view.terminal(name) or view.finished(name), box))
