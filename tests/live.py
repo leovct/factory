@@ -6367,6 +6367,38 @@ def _source_head():
         return None
 
 
+OMP_PROBE_TIMEOUT = 30
+
+
+def omp_model_problem(model):
+    """Resolve the model as Factory does and confirm the provider can answer before any real omp trial."""
+    hint = "Choose a configured model and set FACTORY_QA_MODEL_OMP."
+    module = factory_module(ROOT / "skill" / "scripts" / "factory.py")
+    with tempfile.TemporaryDirectory(prefix=QA_PREFIX) as work:
+        options = dict(cwd=work, env=qa_environ(os.environ), stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=OMP_PROBE_TIMEOUT, check=True)
+        try:
+            result = subprocess.run(["omp", "models"], **options)
+            resolved = module.resolve_listed(model, module.listed_models(result.stdout), "omp")
+        except (OSError, subprocess.SubprocessError):
+            return f"omp could not list its available models. {hint}"
+        except module.Problem as error:
+            return f"{error.what}. {hint}"
+
+        # The catalog can list a model even when its provider cannot serve it on this login.
+        try:
+            result = subprocess.run(["omp", "-p", "--model", resolved, "--no-session", "--no-tools", "--no-skills",
+                                     "--no-extensions", "--no-prewalk", "Reply with exactly the single word READY."],
+                                    **options)
+        except subprocess.TimeoutExpired:
+            return f"omp model {resolved!r} timed out during the startup check. {hint}"
+        except (OSError, subprocess.SubprocessError):
+            return f"omp model {resolved!r} could not answer the startup check. {hint}"
+        if result.stdout.strip().removesuffix(".").casefold() != "ready":
+            return f"omp model {resolved!r} did not give the expected startup reply. {hint}"
+    return None
+
+
 def qualify(target, role=None, cases=None, json_path=None, fixture=False):
     """Run the selected cases; -> (evidence, exit code)."""
     if target == "cross":
@@ -6409,19 +6441,26 @@ def qualify(target, role=None, cases=None, json_path=None, fixture=False):
             2 if any(r["status"] == "not_run" for r in rows) else 0)
     adapter_class = FixtureAdapter if fixture else RealAdapter
     adapter = adapter_class(None)                     # version and model need no team
+    omp_problem = omp_model_problem(adapter.model("omp")) if selected and target == "omp" and not fixture else None
     for role_, harness, case in selected:
         print(f"qualify {role_} {harness} case {case}", file=sys.stderr)
         if not any(p["role"] == role_ and p["harness"] == harness for p in run.data["profiles"]):
-            facts = {"version": adapter.version(harness), "model": adapter.model(harness)}
+            try:
+                version = adapter.version(harness)
+            except (OSError, subprocess.SubprocessError):
+                if not omp_problem:
+                    raise
+                version = None
+            facts = {"version": version, "model": adapter.model(harness)}
             if role_ == "operator" and adapter_class is RealAdapter:   # what the operator's launch really selects
                 facts["effective_model"] = operator_model_selected(harness, facts["model"])
             run.profile(role_, harness, **facts)
         function = CASE_FUNCTIONS.get(case)
         if not subcases(case, role_, harness):
             continue
-        if function is None:
+        if function is None or omp_problem:
             for name, measured in subcases(case, role_, harness):
-                run.row(case, name, role_, harness, "not_run", f"case {case} {name}", reason="not built yet")
+                run.row(case, name, role_, harness, "not_run", f"case {case} {name}", reason=omp_problem or "not built yet")
         else:
             EVIDENCE.update(teams=[], tokens=[], settings_changed=[], installed_factory_seen=[],
                             installed_factory_observed=[])

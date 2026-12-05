@@ -11335,6 +11335,92 @@ class QualifyReportTests(unittest.TestCase):
 
 
 class QualifyFrameworkTests(unittest.TestCase):
+    def test_omp_qualification_checks_the_selected_model(self):
+        """#322: an unusable omp model skips the cases before any team starts."""
+        directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        calls = directory / "calls"
+        catalog = directory / "catalog"
+        reply = directory / "reply"
+        omp = directory / "omp"
+        omp.write_text(f"""#!/bin/sh
+printf '%s\\n' "$*" >> {shlex.quote(str(calls))}
+case "$1" in
+  --version) echo 'omp fixture' ;;
+  models) cat {shlex.quote(str(catalog))} ;;
+  -p)
+    reply=$(cat {shlex.quote(str(reply))})
+    case "$reply" in
+      error) exit 1 ;;
+      timeout) exec sleep 5 ;;
+      *) printf '%s\\n' "$reply" ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+""")
+        omp.chmod(0o755)
+        self.enterContext(patch.dict(os.environ, {"PATH": f"{directory}:{os.environ.get('PATH', '')}"}))
+        self.enterContext(patch.object(live, "_versions", return_value={}))
+        invoked = []
+
+        def trial(case):
+            def record(run, role, harness, adapter):
+                invoked.append(case)
+                reason = "fixture failure" if outcome == "fail" else None
+                for name, _ in live.subcases(case, role, harness):
+                    run.row(case, name, role, harness, outcome, "fixture", reason=reason)
+            return record
+
+        self.enterContext(patch.dict(live.CASE_FUNCTIONS, {2: trial(2), 7: trial(7)}))
+        default = live.harness_table()["omp"]["models"][0]
+        provider, _, model = default.partition("/")
+        other = "openai-codex/gpt-6-luna"
+        listing = "openai-codex (1)\n│ gpt-6-luna │ 100K │\n"
+        with_default = listing + f"{provider} (1)\n│ {model} │ 100K │\n"
+        fallback = f"openrouter/{default}"
+        with_suffix = listing + f"openrouter (1)\n│ {default} │ 100K │\n"
+        ambiguous = with_suffix + f"other-provider (1)\n│ {default} │ 100K │\n"
+        scenarios = [
+            ("", with_default, default, "READY", "pass"),
+            ("", with_suffix, fallback, "READY", "pass"),
+            ("", ambiguous, None, "", "not_run"),
+            ("", ambiguous + with_default, default, "READY", "pass"),
+            (other, listing, other, "READY", "pass"),
+            (other, listing, other, "  Ready.  ", "pass"),
+            ("gpt-6-luna", listing, other, "READY", "pass"),
+            (other, listing, other, "READY", "fail"),
+            ("", listing, None, "", "not_run"),
+            ("openai-codex/missing", listing, None, "", "not_run"),
+            (other, None, None, "", "not_run"),
+            ("", with_suffix, fallback, "error", "not_run"),
+            (other, listing, other, "wrong answer", "not_run"),
+            (other, listing, other, "timeout", "not_run"),
+        ]
+        for override, available, probed, answer, outcome in scenarios:
+            with self.subTest(override=override, available=available, answer=answer, outcome=outcome):
+                calls.unlink(missing_ok=True)
+                invoked.clear()
+                reply.write_text(answer)
+                if available is None:
+                    catalog.unlink(missing_ok=True)
+                else:
+                    catalog.write_text(available)
+                timeout = 1 if answer == "timeout" else live.OMP_PROBE_TIMEOUT
+                with (patch.dict(os.environ, {"FACTORY_QA_MODEL_OMP": override}),
+                      patch.object(live, "OMP_PROBE_TIMEOUT", timeout)):
+                    evidence, code = live.qualify("omp", "member", [2, 7])
+                self.assertEqual(evidence["profiles"][0], {"role": "member", "harness": "omp",
+                                                          "model": override or default, "version": "omp fixture"})
+                commands = calls.read_text().splitlines()
+                if probed:
+                    self.assertEqual(commands.pop(1).split()[:8], [
+                        "-p", "--model", probed, "--no-session", "--no-tools", "--no-skills", "--no-extensions", "--no-prewalk"])
+                self.assertEqual(commands, ["models", "--version"])
+                self.assertEqual(invoked, [] if outcome == "not_run" else [2, 7])
+                self.assertEqual(code, {"pass": 0, "fail": 1, "not_run": 2}[outcome])
+                self.assertEqual({row["status"] for row in evidence["rows"]}, {outcome})
+                if outcome == "not_run":
+                    self.assertTrue(all("set FACTORY_QA_MODEL_OMP" in row["reason"] for row in evidence["rows"]))
+
     def test_startup_miss_keeps_the_cutoff_sample_and_the_later_ready_state(self):
         import live
 

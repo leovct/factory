@@ -613,6 +613,13 @@ source = "#252"
 by = "unit"
 test = "ConfigTests.test_init_seeds_small_and_brief_previews_edited_teams"
 
+[[check]]
+id = "QA-091"
+rule = "Real omp qualification resolves its model and checks that it can answer a short prompt before starting any case. Unavailable models and failed checks are not_run with the override to set."
+source = "#322"
+by = "unit"
+test = "QualifyFrameworkTests.test_omp_qualification_checks_the_selected_model"
+
 # ---------------------------------------------------------------- Agent choices (observed: reported, never gating)
 
 [[check]]
