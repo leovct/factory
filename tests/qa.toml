@@ -561,6 +561,13 @@ by = "unit"
 test = "TeamCommandTests.test_up_excludes_sandbox_mount_points_once"
 
 [[check]]
+id = "QA-085"
+rule = "Setup's PATH-only listing and the default harnesses command do not run unselected omp and agy executables."
+source = "#315"
+by = "unit"
+test = "ListingTests.test_harnesses_lists_without_running_unconfigured_harnesses"
+
+[[check]]
 id = "QA-076"
 rule = "init seeds the Small team."
 source = "#252"

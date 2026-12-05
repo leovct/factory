@@ -30,7 +30,7 @@ def find_team(args) -> tuple[Config, pathlib.Path | None, dict | None]
 | Command | Arguments | Needs `hc` | Caller | Exit codes |
 |---|---|---|---|---|
 | `init` | | no | anyone | 0; as v1 |
-| `harnesses` | | no | anyone | 0 |
+| `harnesses` | `[NAME ...]` or `--list-only` | no | anyone | 0; 2 invalid selection |
 | `check` | `[names…]` | no | anyone | 0; 2 a member fails |
 | `inbox` | `[N] [--for NAME]` | no | anyone | 0; 2 damaged log or no team state |
 | `brief` | `[NAME]` | no | anyone | 0 |

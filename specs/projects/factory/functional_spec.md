@@ -70,7 +70,7 @@ One script, mapped from `/factory <command>` by `SKILL.md` as in v1. A bare `/fa
 | Command | Behavior |
 |---|---|
 | `init` | Writes missing `FACTORY.md`, `factory.toml.sample`, `factory.toml`; never replaces a file; adds `factory.toml` to `.gitignore`. As v1. |
-| `harnesses` | Lists installed harnesses and their models. As v1. |
+| `harnesses [NAME ...]` or `harnesses --list-only` | Reports which harnesses are installed. By default it checks models only for the operator and member harnesses in `factory.toml`. Explicit names select those harnesses instead. If no harnesses are selected or `--list-only` is set, it checks PATH only. |
 | `check [names]` | Validates the formation, harnesses, models and worktree preconditions without launching. When `hc` is present, also checks its version, prints `draft_wait` and warns when it is under 10 minutes. Exit 2 on any failure, naming member, problem and fix. |
 | `inbox [N] [--for NAME] [--id N[,M][,A-B]]` | Prints the last N (default 10) messages or the requested IDs and ranges. It selects messages addressed to the caller or to NAME (default `operator` when the caller is off the team) and prints each current outcome. Read-only; works without `hc` running and after `down`. `status` and `inbox` find the team from the checkout when the caller's terminal is not on one. |
 | `brief [NAME] [--send [all\|names]]` | Prints the team brief, or one member's standing instructions (v1's `prompt NAME`). `--send` resends the brief to live members and needs `hc`. |

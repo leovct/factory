@@ -12262,6 +12262,66 @@ class ConfigTests(unittest.TestCase):
 
 
 class ListingTests(unittest.TestCase):
+    @staticmethod
+    def trace_model_probes(env):
+        calls = {}
+        for harness in ("omp", "agy"):
+            script = env.root / "bin" / harness
+            fixture = script.rename(script.with_suffix(".fixture"))
+            calls[harness] = marker = env.root / f"{harness}.calls"
+            script.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(marker))}\n"
+                              f"exec {shlex.quote(str(fixture))} \"$@\"\n")
+            script.chmod(0o755)
+        return calls
+
+    def test_harnesses_lists_without_running_unconfigured_harnesses(self):
+        with Env(brief=None, harnesses=("codex", "omp", "agy")) as e:
+            calls = self.trace_model_probes(e)
+            out = e.run("harnesses").stdout
+            self.assertRegex(out, r"codex\s+installed \(models not checked\)")
+            for harness in calls:
+                self.assertRegex(out, rf"{harness}\s+installed \(models not checked\)")
+            self.assertFalse(any(marker.exists() for marker in calls.values()))
+
+            e.write_brief(formation({"lead-dev": CATALOG_MEMBERS["lead-dev"]}))
+            out = e.run("harnesses").stdout
+            self.assertRegex(out, r"codex\s+available:")
+            for harness in calls:
+                self.assertRegex(out, rf"{harness}\s+installed \(models not checked\)")
+            self.assertFalse(any(marker.exists() for marker in calls.values()))
+
+            e.write_brief(formation({"pm": {"harness": "agy"}}, operator={"harness": "omp"}))
+            out = e.run("harnesses", "--list-only").stdout
+            for harness in calls:
+                self.assertRegex(out, rf"{harness}\s+installed \(models not checked\)")
+            self.assertFalse(any(marker.exists() for marker in calls.values()))
+
+    def test_harnesses_checks_the_configured_roles_or_explicit_names(self):
+        with Env(formation({"pm": {"harness": "agy"}}, operator={"harness": "omp"})) as e:
+            calls = self.trace_model_probes(e)
+            out = e.run("harnesses").stdout
+            for harness, marker in calls.items():
+                self.assertRegex(out, rf"{harness}\s+available:")
+                self.assertTrue(marker.read_text().startswith("models"))
+                marker.unlink()
+
+            out = e.run("harnesses", "agy", "agy").stdout
+            self.assertRegex(out, r"agy\s+available:")
+            self.assertNotIn("omp", out)
+            self.assertEqual(calls["agy"].read_text().splitlines(), ["models"])
+            self.assertFalse(calls["omp"].exists())
+
+    def test_harnesses_rejects_bad_selection_before_probing(self):
+        with Env(brief=None) as e:
+            calls = self.trace_model_probes(e)
+            for args, message in ((("agy", "unknown"), "unknown harness: unknown"),
+                                  (("--list-only", "agy"), "--list-only does not take harness names")):
+                with self.subTest(args=args):
+                    result = e.run("harnesses", *args, check=False)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(any(marker.exists() for marker in calls.values()))
+
     def test_listed_models_formats(self):
         pi = "provider  model  context\nopenrouter  z-ai/glm-5.3  1M\npax-vllm  nvidia/Q  262K\n"
         self.assertEqual(factory.listed_models(pi), ["openrouter/z-ai/glm-5.3", "pax-vllm/nvidia/Q"])
@@ -14995,7 +15055,7 @@ class InstalledCopyTests(unittest.TestCase):
                 self.assertNotIn(str(factory.SKILL), result.stdout + result.stderr)
                 return result.stdout
 
-            harnesses = run("harnesses")
+            harnesses = run("harnesses", *factory.HARNESSES)
             self.assertRegex(harnesses, r"codex\s+available: gpt-6\.2-astra, gpt-6\.2-sol,")
             for harness in factory.HARNESSES:
                 self.assertRegex(harnesses, rf"{harness}\s+available:")

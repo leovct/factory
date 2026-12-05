@@ -5327,12 +5327,27 @@ def cmd_init(args):
 
 
 def cmd_harnesses(args):
-    """What this machine can run: installed harnesses and which recommended models each can use."""
-    cfg = cfg_of(args, require=False)
+    """Report installed harnesses and probe models only for selected harnesses."""
+    selected = set(args.names)
+    if args.list_only and selected:
+        stop_with("harnesses --list-only does not take harness names")
+    if unknown := selected.difference(TABLE):
+        stop_with(f"unknown harness: {', '.join(sorted(unknown))}. Choose from: {', '.join(HARNESSES)}.")
+    cfg = None
+    if not selected and not args.list_only:
+        cfg = cfg_of(args, require=False)
+        selected = {member["harness"] for member in cfg.members.values()}
+        if harness := cfg.operator.get("harness"):
+            selected.add(harness)
     checker = Checker(cfg)
     for h in HARNESSES:
+        if args.names and h not in selected:
+            continue
         if not shutil.which(h):
             print(f"{h:9} not installed. {TABLE[h]['install']}")
+            continue
+        if h not in selected:
+            print(f"{h:9} installed (models not checked)")
             continue
         ok, missing, broken = [], [], None
         for model in TABLE[h]["models"]:
@@ -6654,7 +6669,10 @@ def main(argv=None):
     it = sub.add_parser("init", help="write the FACTORY.md, factory.toml.sample and factory.toml a project lacks")
     common(it)
 
-    common(sub.add_parser("harnesses", help="installed harnesses and which recommended models they can use"))
+    harnesses = sub.add_parser("harnesses", help="list installed harnesses and check selected models")
+    harnesses.add_argument("names", nargs="*", metavar="NAME", help="harnesses to check (default: those in factory.toml)")
+    harnesses.add_argument("--list-only", action="store_true", help="check PATH without running any harness")
+    common(harnesses)
 
     ck = sub.add_parser("check", help="verify members can launch; launches nothing")
     selection(ck)
