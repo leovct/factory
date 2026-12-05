@@ -156,7 +156,7 @@ There is no line-count target. Code is kept as simple as each change allows; one
 | Briefs | `member_prompt`, `render_team_brief`, `message_for` | kept |
 | Layout | `edit_layout`, `resolve_tab`, `add_panes`, `remove_panes`, `swap_terminal` | new |
 | Launch | `check_operator`, `mark_operator`, `start_member`, `await_ready` | rewritten |
-| Keeper | `Keeper`, `decide`, `head_of`, `ensure_keeper`; quiet rules in Phase 6 | new |
+| Keeper | `Keeper`, `decide`, `eligible_messages`, `ensure_keeper`; quiet rules in Phase 6 | new |
 | Team state and messaging commands | `resolve_team`, metadata helpers, `cmd_say`, `cmd_inbox`, `wait_outcomes` | replaces v1 messaging |
 | Other commands | `cmd_init`, `cmd_up`, `cmd_status`, `main` and remaining lifecycle commands | lifecycle rewritten in Phase 5a |
 

@@ -18,12 +18,13 @@ class Keeper:
     def run(self) -> int        # take keeper.lock, start up, loop until an exit rule holds
     def tick(self) -> None      # one pass over the team
 
-def head_of(name: str, box: Box, ready: bool) -> tuple[dict | None, list[dict]]
-    # the next message for this recipient, and older briefs it supersedes
+def eligible_messages(name: str, box: Box, ready: bool, held: bool = False) -> tuple[list[dict], list[tuple[dict, str]]]
+    # this recipient's queued copies in committed order, and the copies to drop with their reasons (§3)
 def decide(name: str, msg: dict, view: View, box: Box, cfg: Config, now: float,
-           op_null_since: float | None, still_true: bool = True) -> tuple
+           op_null_since: float | None, still_true: bool = True, held: bool = False) -> tuple
     # pure: ("send", term) | ("queue", why) | ("drop", why) | ("hold",) | ("latch",)
-def quiet_now(view: View, box: Box, cfg: Config, now: float, inflight: dict, op_null_since) -> bool   # pure
+def quiet_now(view: View, box: Box, cfg: Config, wall_now: float, monotonic_now: float, inflight: dict,
+              op_null_since, held=()) -> bool   # pure; held: the names of held members
 
 def ensure_keeper(cfg: Config, state: pathlib.Path, hc: Hc, view: View, force: bool = False) -> str | None
     # the live keeper's terminal ID, or None when the team is stopped
@@ -312,9 +313,9 @@ Depends on: hc client, message log, `Config`. Used by: `up`, `say`, `brief`, `st
 
 All with the fake `hc`, a manual clock, and a `spawn` that queues jobs for the test to run, so a send can stay in flight across ticks.
 
-`decide`, `head_of`, `quiet_now` (pure; no keeper, no files)
+`decide`, `eligible_messages`, `quiet_now` (pure; no keeper, no files)
 - One test per row of §3's table: `test_decide_N1` … `test_decide_M6`, plus `test_decide_row_order` (a quiet note to a gone operator is dropped, not queued or latched).
-- `test_head_is_oldest_when_ready`, `test_head_is_newest_brief_when_not_ready`, `test_older_briefs_superseded`, `test_head_without_brief_is_queued_not_ready`.
+- `test_head_prefers_newest_startup_brief_then_preserves_order`.
 - `test_quiet_now_each_condition`: one case per clause.
 
 Delivery
