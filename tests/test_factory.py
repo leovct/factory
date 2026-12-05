@@ -3409,7 +3409,7 @@ class ReplaceTests(TeamCase):
         self.assertEqual(self.outcome(old)["o"], "dropped")
 
     def test_say_replaces_lines_for_dropped_and_an_unreadable_log(self):
-        reviewer = self.member("reviewer", app="codex", status="working")
+        self.member("reviewer", app="codex", status="working")
         self.member(app="codex", status="working")
         old = self.ident(self.send("lead-dev", "reviewer", "first")[1])
         _, box = self.log.read_box()

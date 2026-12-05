@@ -4422,7 +4422,7 @@ def case_6(run, role, harness, adapter_class):
             why = why if switched else unproved(why)
             receipt, tok = team.receipt("operator-switch"), token()
             said = _member_says(team, adapter.act_append(receipt, tok))
-            acted = team.until(lambda: receipt.exists() and tok in receipt.read_text(), 300)
+            team.until(lambda: receipt.exists() and tok in receipt.read_text(), 300)
             count = receipt.read_text().split().count(tok) if receipt.exists() else 0
             status = ("pass" if count == 1 else "fail") if switched else "not_run"   # an unproved switch proves nothing
             run.row(6, "operator-switch", role, harness, status,
