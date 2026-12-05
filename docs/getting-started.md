@@ -23,19 +23,21 @@ The pane where you run setup becomes the operator when you run `up`. These are t
 
 | Harness | Install the skill at | Enter in its conversation |
 |---|---|---|
-| Claude Code | `~/.claude/skills/factory2` | `/factory2 setup` |
-| Codex | `~/.agents/skills/factory2` | `$factory2 setup` |
-| pi | `~/.pi/agent/skills/factory2` | `/skill:factory2 setup` |
-| omp | `~/.omp/agent/skills/factory2` | `/skill:factory2 setup` with skill commands enabled |
-| [OpenCode](https://opencode.ai/docs/skills/#loading) | `~/.config/opencode/skills/factory2` | `@factory2 setup` |
-| Antigravity CLI (agy) | `.agents/skills/factory2` in the project or `~/.gemini/config/skills/factory2` | `/factory2 setup` |
+| Claude Code | `~/.claude/skills/factory` | `/factory setup` |
+| Codex | `~/.agents/skills/factory` | `$factory setup` |
+| pi | `~/.pi/agent/skills/factory` | `/skill:factory setup` |
+| omp | `~/.omp/agent/skills/factory` | `/skill:factory setup` with skill commands enabled |
+| [OpenCode](https://opencode.ai/docs/skills/#loading) | `~/.config/opencode/skills/factory` | `@factory setup` |
+| Antigravity CLI (agy) | `.agents/skills/factory` in the project or `~/.gemini/config/skills/factory` | `/factory setup` |
 
 From the factory clone, copy `skill/` to the corresponding path. For example, for a fresh Claude Code install:
 
 ```bash
 mkdir -p ~/.claude/skills
-cp -R skill ~/.claude/skills/factory2
+test ! -e ~/.claude/skills/factory && cp -R skill ~/.claude/skills/factory
 ```
+
+The copy needs a path that does not exist yet, and the second line does nothing when it does. Copying onto an existing folder would put `skill/` inside it and leave the old skill as the one that runs. If the folder is already there, decide that you want to replace it, move it away, and run the line again. If another tool installed it, change it with that tool.
 
 You can symlink the skill directory instead. After pulling an update, refresh a copied installation from the checkout. To load changed instructions for a running member, finish its current work, stop it with `factory.py down NAME`, and start it with `factory.py up NAME`.
 
@@ -62,7 +64,7 @@ From the project directory, run `rodeo --session first-factory`. Start your sign
 
 If your agy operator shows a trust dialog, accept it yourself only if you trust the workspace. Right after accepting, compare `trustedWorkspaces` with your backup, if you made one. Restore any missing entries and keep the new workspace entry.
 
-Enter `/factory2 setup` using the spelling for your harness. Give the operator your goal, the available harnesses and the work you want ready. For a first team, Small and the built-in `TODO.md` tracker are enough to start. Setup can use your existing team or offer Small, Standard and Elite for you to tailor. [Team starting points](../skill/references/cmd_setup.md#team-starting-points)
+Enter `/factory setup` using the spelling for your harness. Give the operator your goal, the available harnesses and the work you want ready. For a first team, Small and the built-in `TODO.md` tracker are enough to start. Setup can use your existing team or offer Small, Standard and Elite for you to tailor. [Team starting points](../skill/references/cmd_setup.md#team-starting-points)
 
 To turn off prompt suggestions for your Claude Code operator, set `"promptSuggestionEnabled": false` in your own `.claude/settings.local.json` in this project.
 
@@ -72,7 +74,7 @@ Commit the shared brief `FACTORY.md` and suggested formation `factory.toml.sampl
 
 Before `up` starts agy members in untrusted workspaces, [back up agy's trust settings](#back-up-agy-trust-settings).
 
-Enter `/factory2 up`. It marks your current pane as the operator and adds the members and a narrow keeper pane to the `team` tab. Your pane stays where it is. Check `/factory2 status` for members, pending messages and keeper state.
+Enter `/factory up`. It marks your current pane as the operator and adds the members and a narrow keeper pane to the `team` tab. Your pane stays where it is. Check `/factory status` for members, pending messages and keeper state.
 
 If a member's trust prompt remains open, answer it yourself in that pane only if you trust the workspace. For agy, have your operator compare `trustedWorkspaces` with your backup after accepting. Restore any missing entries, keep the new workspace entry and back up the resulting settings. Then have your operator run the printed `brief --send NAME` command.
 
@@ -92,9 +94,9 @@ Pushing, deploying, destructive actions, spending and sending anything outside t
 
 ## Stop and come back
 
-From the operator's pane, `/factory2 down` stops configured members and keeps their saved conversations, worktrees and message log. Pass a name to stop one member. To ask a member to stop its task without losing what was sent to it, use `/factory2 cancel NAME` (or `/factory2 down NAME --cancel`): its messages are held, it is asked to report and wait, and `/factory2 release NAME` delivers them after you have read its report. The stop key may not end a running turn (the command says whether it did), so wait for the report before reassigning its work. If it reports a live terminal for a removed member, use the command it gives to stop that terminal.
+From the operator's pane, `/factory down` stops configured members and keeps their saved conversations, worktrees and message log. Pass a name to stop one member. To ask a member to stop its task without losing what was sent to it, use `/factory cancel NAME` (or `/factory down NAME --cancel`): its messages are held, it is asked to report and wait, and `/factory release NAME` delivers them after you have read its report. The stop key may not end a running turn (the command says whether it did), so wait for the report before reassigning its work. If it reports a live terminal for a removed member, use the command it gives to stop that terminal.
 
-Detach rodeo with its prefix key then **q** to leave terminals running in `hc`. Reopen the same named session to return. After an `hc` restart, restart your operator harness if needed. Use `/factory2 up NAME` for the members you want back. Factory tries the saved compatible conversation and reports a fresh start. Use `/factory2 inbox` to reread messages.
+Detach rodeo with its prefix key then **q** to leave terminals running in `hc`. Reopen the same named session to return. After an `hc` restart, restart your operator harness if needed. Use `/factory up NAME` for the members you want back. Factory tries the saved compatible conversation and reports a fresh start. Use `/factory inbox` to reread messages.
 
 ## Limits
 

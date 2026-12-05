@@ -1,7 +1,5 @@
 # Factory
 
-> **This checkout is Factory for herdr-core.** Until v2 ships, install the current release from the [`v1` branch](https://github.com/pkieltyka/factory/tree/v1) (tag `v1.0.0`).
-
 ## What's new in v2
 
 Factory runs a team of coding agents in [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) and shows it in [rodeo](https://github.com/lukeed/rodeo). You set the direction. The operator assigns work, coordinates review and integrates approved changes. Members run in their own native harnesses and panes.
@@ -56,8 +54,8 @@ Install `hc` 0.1.20 or newer, rodeo, Python 3.11+, Git and a signed-in harness. 
 From your project directory, run `rodeo --session first-factory` and start your operator harness in its pane. In Claude Code, enter the commands below. [Other harness invocations](docs/getting-started.md#operator-harnesses)
 
 ```text
-/factory2 setup
-/factory2 up
+/factory setup
+/factory up
 ```
 
 The default member permissions assume a safe machine such as a sandbox or VM. Choose `guarded` during setup to keep the harness guard for Claude Code and Codex.

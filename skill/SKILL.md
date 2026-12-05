@@ -1,9 +1,9 @@
 ---
-name: factory2
+name: factory
 description: >
   Form, launch and lead a software team in herdr-core (hc) across Claude Code, Codex, pi, omp,
   OpenCode and Antigravity CLI (agy). Commands: setup, up, down, status, brief, say, inbox, or bare
-  /factory2. Use for team formation, delegation, peer review and session recovery.
+  /factory. Use for team formation, delegation, peer review and session recovery.
 ---
 
 # factory
@@ -42,7 +42,7 @@ Use `factory.py say` for every team message. Members send private drafts with `-
 | Review requests | With `say --review-branch BRANCH --review-commit OID`, Factory checks the local branch at delivery and warns if it moved or couldn't be checked. This check cannot detect a squash merge that leaves the branch unchanged. Reviewers still name the exact commit they reviewed. |
 | Reply and update flags | Use `say --needs-reply` for a question that needs an answer from each recipient. Link an answer with `--reply-to N`. The requester or operator can end a request with `factory.py waive-reply N [--for NAME]`. Use `say --no-wake` for routine updates to the operator. Only the operator's copy can wait, and it arrives in full. |
 
-Bare `/factory2` starts setup if either project file is missing. Otherwise run `status`. If no member runs, run `up`. Use `up <names>` for gone members and start extra members only when asked. Report blocked members by name. Reconcile unfinished work even if everyone is running. When the owner asks only to bring the team up (bare `/factory2` and `up` included), resume work that was already assigned and in progress, summarize the open items, and start no other item until the owner says so, even when a `ready work` note arrives. Never assign work that the tracker or `FACTORY.md` reserves for the owner.
+Bare `/factory` starts setup if either project file is missing. Otherwise run `status`. If no member runs, run `up`. Use `up <names>` for gone members and start extra members only when asked. Report blocked members by name. Reconcile unfinished work even if everyone is running. When the owner asks only to bring the team up (bare `/factory` and `up` included), resume work that was already assigned and in progress, summarize the open items, and start no other item until the owner says so, even when a `ready work` note arrives. Never assign work that the tracker or `FACTORY.md` reserves for the owner.
 
 ## Launch
 

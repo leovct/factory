@@ -36,7 +36,7 @@ Each check ran on a private core with the isolation above. The discoverable cand
 | OpenCode v2.4.1 | — | none: the driver has no installed-copy disable | none | — | owner gap |
 | agy 1.5.18 | — | none: the driver has no installed-copy disable | none | — | owner gap |
 
-The candidate SHA was `e7c2f26` for both passes. The five installed copies are under `~/.nix-config/extras/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills` and `~/.gemini/config/skills`. Discovering the real installed skill by name waits until the owner releases v2 and the installed copy is v2.
+The candidate SHA was `e7c2f26` for both passes. The five installed copies are under `~/.nix-config/extras/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills` and `~/.gemini/config/skills`. Discovering the real installed skill by name waits until the owner releases v2 and the installed copy is v2. At these commits, and in the install check below, the skill was named `factory2`. #228 renamed it to `factory`.
 
 ## Cross cases and the autonomy record
 

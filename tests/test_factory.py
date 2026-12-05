@@ -11969,17 +11969,16 @@ class ConfigTests(unittest.TestCase):
             text = path.read_text()
             for name in ("TEAM.md", "team.toml", "team-brief", "a-team", "ateam.py", "ATEAM_"):
                 self.assertNotIn(name, text, str(path))
-        self.assertIn("name: factory2\n", (factory.SKILL / "SKILL.md").read_text())   # beside v1 until v2's tag
+        self.assertIn("name: factory\n", (factory.SKILL / "SKILL.md").read_text())
         self.assertTrue((factory.SKILL / "templates/FACTORY.md").read_text().startswith("# Factory\n"))
 
-    def test_a_project_without_its_files_is_told_the_v2_invocation(self):
-        """@reviewer on #229: with v1 installed as factory and v2 as factory2, the hint must name factory2, or a user
-        following it would form the team with v1."""
+    def test_a_project_without_its_files_is_told_to_run_setup(self):
+        """The hint names the skill's own invocation, /factory since #228."""
         directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         with self.assertRaises(SystemExit) as stop:
             factory.Config(directory)
-        self.assertIn("Run `/factory2 setup`", str(stop.exception))
-        self.assertNotIn("`/factory setup`", str(stop.exception))
+        self.assertIn("Run `/factory setup`", str(stop.exception))
+        self.assertNotIn("factory2", str(stop.exception))
 
     def test_todo_item_format(self):
         first = "- [x] (1) First\n    * verdict: approved"
@@ -14644,6 +14643,29 @@ class E2ELocalEvidenceTests(unittest.TestCase):
 
 
 class SkillTextTests(unittest.TestCase):
+    def test_the_install_example_never_copies_into_an_existing_skill(self):
+        """The documented copy works for a fresh destination and keeps an existing installation intact."""
+        root = factory.SKILL.parent
+        page = (root / "docs" / "getting-started.md").read_text()
+        first = "mkdir -p ~/.claude/skills\n"
+        block = page.split("```bash\n" + first, 1)[1].split("```", 1)[0]
+        self.assertEqual(block, "test ! -e ~/.claude/skills/factory && cp -R skill ~/.claude/skills/factory\n")
+        self.assertIn("leave the old skill as the one that runs", page)
+        self.assertIn("decide that you want to replace it", page)
+        home = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        installed = home / ".claude/skills/factory"
+
+        def run():
+            return subprocess.run(["sh", "-c", first + block], cwd=root, capture_output=True, text=True,
+                                  env={"HOME": str(home), "PATH": os.environ["PATH"]}, check=False).returncode
+
+        self.assertEqual(run(), 0)
+        self.assertIn("name: factory\n", (installed / "SKILL.md").read_text())
+        (installed / "SKILL.md").write_text("an older skill\n")
+        self.assertNotEqual(run(), 0)
+        self.assertEqual((installed / "SKILL.md").read_text(), "an older skill\n")
+        self.assertFalse((installed / "skill").exists())
+
     def test_leading_names_the_sandbox_exclude(self):
         leading = (factory.SKILL / "references" / "leading.md").read_text()
         line = next(line for line in leading.splitlines() if "the sandbox's mount points" in line)
@@ -14738,8 +14760,7 @@ class SkillTextTests(unittest.TestCase):
 
     @classmethod
     def examples(cls):
-        invocation = re.compile(r"^((?:python3\s+)?(?:\S+/)?factory\.py|/factory2)\s+([a-z][a-z-]*)\b(.*)")
-        # factory2 until the v2 tag, beside v1 (the owner's request); a stale /factory example would be v1's
+        invocation = re.compile(r"^((?:python3\s+)?(?:\S+/)?factory\.py|/factory)\s+([a-z][a-z-]*)\b(.*)")
         for page in cls.pages():
             fenced = False
             for line in page.read_text().splitlines():
@@ -14758,15 +14779,11 @@ class SkillTextTests(unittest.TestCase):
 
     def test_no_removed_commands_or_stale_instructions(self):
         removed = re.compile(
-            r"\bherdr\b(?!-(?:core|app)\b)|\bHERDR_\w+|(?<!\w)(?:factory\.py|/factory2?)\s+(?:wait|prompt|continue)\b"
+            r"\bherdr\b(?!-(?:core|app)\b)|\bHERDR_\w+|(?<!\w)(?:factory\.py|/factory)\s+(?:wait|prompt|continue)\b"
             r"|(?<!\w)--(?:seen|restart|no-brief)\b|\bv1\b"
-            r"|(?<![\w.~/-])/factory(?![\w/-]|\.py)", re.IGNORECASE)    # v1's invocation, while v2 is factory2
-        banner = ("> **This checkout is Factory for herdr-core.** Until v2 ships, install the current release from "
-                  "the [`v1` branch](https://github.com/pkieltyka/factory/tree/v1) (tag `v1.0.0`).")
+            r"|factory2", re.IGNORECASE)
         for page in self.pages():
             for number, line in enumerate(page.read_text().splitlines(), 1):
-                if page == factory.SKILL.parent / "README.md" and line == banner:
-                    continue
                 prose = re.sub(r"https?://[^\s)>`]+", "", line)
                 prose = prose.replace("git status --porcelain=v1", "git status")  # Git's status format
                 self.assertIsNone(removed.search(prose), f"{page}:{number}: {line}")
@@ -14776,7 +14793,7 @@ class SkillTextTests(unittest.TestCase):
         private = {"keeper", "init", "harnesses", "check"}
         for page, invocation, command, _ in self.examples():
             with self.subTest(page=page.name, invocation=invocation, command=command):
-                supported = (commands - private) | {"setup"} if invocation == "/factory2" else commands
+                supported = (commands - private) | {"setup"} if invocation == "/factory" else commands
                 self.assertIn(command, supported)
 
     def test_flags_named_in_the_text_exist(self):

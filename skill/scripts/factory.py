@@ -49,8 +49,8 @@ TEAM_ROOT = None    # the checkout this process found its team in (Config), for 
 
 def factory_command(*args):
     """A Factory command an agent can run as printed: python3 and this script's absolute path, shell-quoted (#173 pi
-    case 8: a bare factory.py from a keeper note was not found, and with factory and factory2 installed side by side
-    it can name another copy). A command that acts on a team adds --cwd and the team's checkout once this process
+    case 8: a bare factory.py from a keeper note was not found, and with two copies installed side by side
+    it can name the other). A command that acts on a team adds --cwd and the team's checkout once this process
     knows it, so it reaches that team from any directory (@reviewer on #234). Prose keeps the name factory.py."""
     line = shlex.join(["python3", str(SCRIPT), *map(str, args)])
     if not args or args[0] not in TEAM_COMMANDS:
@@ -457,7 +457,7 @@ class Config:
         missing = [f.name for f in (self.brief_file, self.conf_file) if not f.is_file()]
         if missing and require:
             refuse_dangling_links(self.root)
-            raise SystemExit(f"no {' or '.join(missing)} in {self.root} or above. Run `/factory2 setup`, or"
+            raise SystemExit(f"no {' or '.join(missing)} in {self.root} or above. Run `/factory setup`, or"
                              f" `{factory_command('init')}`, which writes what is missing and copies the"
                              f" project's {SAMPLE} to"
                              f" {CONF} if there is one.")
