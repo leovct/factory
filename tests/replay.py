@@ -44,6 +44,9 @@ LEAD_PREFIXES = ("This replaces message", "Replaced before reaching you:", "Repl
                  "Review warning:")
 
 
+COVER_WAIT = 300      # seconds archive() waits for the transcripts to hold every delivered envelope (#323)
+
+
 class Stopped(Exception):
     """A precondition failed: nothing was typed, pushed, run or killed for this step, nor will be for a later one."""
 
@@ -606,9 +609,42 @@ class Replay:
         cutoff = self.snapshot("cutoff")
         keep, team = self.out / "archive", self.team
         keep.mkdir(exist_ok=True)
-        records = [json.loads(line) for line in self.log_bytes().splitlines()]
+        saved = self.log_bytes()[:cutoff["log_offset"]]      # the log is only appended to: this is the cutoff's log
+        records = [json.loads(line) for line in saved.splitlines()]
         messages = [r for r in records if r["t"] == "msg"]
         header = self.live.factory_module(team.script).message_header
+        delivered = {(r["id"], r["to"]) for r in records if r["t"] == "out" and r["o"] == "delivered"}
+        started = time.monotonic()
+        while True:       # a harness records an input typed into its turn only when it takes it up (#323)
+            files, inputs, commands = self.typed(messages, header)
+            known = {f["member"] for f in files}
+            seen = {(e["id"], e["recipient"]) for item in inputs for e in (*item["entries"], *item["unmatched"])
+                    if item["member"] == e["recipient"]}
+            late = sorted(key for key in delivered - seen if key[1] in known)
+            if not late or time.monotonic() - started >= COVER_WAIT * self.scale:
+                break
+            time.sleep(2)
+        self.record("events.jsonl", {"event": "inputs-read", "waited": round(time.monotonic() - started, 1),
+                                     "not_recorded": late})
+        (self.out / "inputs.json").write_text(json.dumps(inputs, indent=1) + "\n")
+        (self.out / "commands.json").write_text(json.dumps(commands, indent=1) + "\n")
+        for name, repo in (("work", team.work), ("remote", team.dir / "remote.git")):
+            (keep / f"git-{name}.txt").write_text(git(repo, "log", "--all", "--date=iso-strict", "--graph",
+                                                      "--format=%H %cd %an %d%n  %s", check=False))
+        for name in ("FACTORY.md", "factory.toml", "TODO.md"):
+            if (team.work / name).exists():
+                shutil.copyfile(team.work / name, keep / name)
+        if "codex_config_before" in self.manifest:
+            self.manifest["codex_config_after"] = self.codex_config()
+        failed, observed = self.live.split_seen(team.qa.installed_seen([team.dir], team.harness_of))
+        self.manifest.update(cutoff={k: cutoff[k] for k in ("folder", "log_offset", "log_sha256", "tail_incomplete")},
+                             transcripts=files, installed_factory_run=failed, installed_factory_observed=observed)
+        self.save()
+        self.archived = True
+
+    def typed(self, messages, header):
+        """(the session transcripts as they are now, the inputs in them that hold envelopes, the Factory commands)."""
+        team = self.team
         files, inputs, commands = [], [], []
         sources = []
         if team.real:
@@ -643,21 +679,7 @@ class Replay:
                     line = next((n for n, text in enumerate(lines, 1) if needle in text), None)
                     commands.append({"transcript": index, "harness": harness, "line": line, "command": command,
                                      "succeeded": result is not None})
-        (self.out / "inputs.json").write_text(json.dumps(inputs, indent=1) + "\n")
-        (self.out / "commands.json").write_text(json.dumps(commands, indent=1) + "\n")
-        for name, repo in (("work", team.work), ("remote", team.dir / "remote.git")):
-            (keep / f"git-{name}.txt").write_text(git(repo, "log", "--all", "--date=iso-strict", "--graph",
-                                                      "--format=%H %cd %an %d%n  %s", check=False))
-        for name in ("FACTORY.md", "factory.toml", "TODO.md"):
-            if (team.work / name).exists():
-                shutil.copyfile(team.work / name, keep / name)
-        if "codex_config_before" in self.manifest:
-            self.manifest["codex_config_after"] = self.codex_config()
-        failed, observed = self.live.split_seen(team.qa.installed_seen([team.dir], team.harness_of))
-        self.manifest.update(cutoff={k: cutoff[k] for k in ("folder", "log_offset", "log_sha256", "tail_incomplete")},
-                             transcripts=files, installed_factory_run=failed, installed_factory_observed=observed)
-        self.save()
-        self.archived = True
+        return files, inputs, commands
 
     def session_values(self):
         """{member: every session value Factory recorded for it} from sessions.jsonl, read only."""
@@ -1191,7 +1213,7 @@ def lacks(s, needs):
                     if e["recipient"] == recipient}
             if delivered - seen:
                 return (f"the recorded inputs do not cover {', '.join(f'#{i}' for i in sorted(delivered - seen))} "
-                        f"delivered to {recipient}: no reader covers that session")
+                        f"delivered to {recipient}: that session's transcript did not hold them when it was read")
     return None
 
 
@@ -1245,7 +1267,8 @@ def stale_request_never_typed(s):
 def keeper_restart_repeats_nothing(s):
     """A killed keeper comes back, and no copy of any kind is delivered twice (the log) or typed twice (the
     recipients' own sessions, which must cover every delivered envelope)."""
-    killed = next(e for e in s.events if e.get("event") == "driver-killed-keeper")["address"]
+    kill = next(e for e in s.events if e.get("event") == "driver-killed-keeper")
+    killed = kill["address"]
     keepers = [t["address"] for t in s.snap_terminals("cutoff") if t.get("kind") == "keeper"
                and t.get("stage") == "live"]
     refs = [f"killed {killed}", f"live keepers at cutoff {keepers}"]
@@ -1270,6 +1293,19 @@ def keeper_restart_repeats_nothing(s):
                     and key not in twice)
     if twice:
         return _result("fail", f"typed or delivered twice: {twice}", refs)
+    # A pass rests on the new keeper delivering a copy that waited through the kill: pending in the snapshots from
+    # before and after it (the old keeper may still deliver between the first one and the kill), delivered later.
+    before, after = (s.snap_records(f"{kill.get('scenario')}-{when}") for when in ("before", "after"))
+    if before is None or after is None or s.records[:len(after)] != after:
+        return _result("not_run", s.unreadable or "no readable snapshots from before and after the kill", refs)
+    pending = lambda records: {(m["id"], to) for m in records if m["t"] == "msg" for to in m["to"]
+                               if s.final(m["id"], to, records)["o"] in ("queued", "sending")}
+    later = {(r["id"], r["to"]) for r in s.records[len(after):] if r["t"] == "out" and r["o"] == "delivered"}
+    witness = sorted(pending(before) & pending(after) & later)
+    if not witness:
+        return _result("not_run", "no copy that waited through the kill was delivered after it, so the restart "
+                       "delivered nothing to judge", refs)
+    refs.append(f"waited through the kill, delivered after it: {witness}")
     return _result("pass", None, refs + [f"{len(s.inputs)} recorded inputs cover every delivered envelope"])
 
 
@@ -1598,6 +1634,16 @@ def final(r, ident, to):
     return found[-1] if found else {"o": "queued", "why": "waiting"}
 
 
+def review_request(m, b):
+    """Whether m asks the reviewer to review commit b: Factory's own review_commit, or a plain "please review ... b"
+    within one sentence. A message that only mentions b is not a request, even one that replaces R1 (a withdrawal
+    can)."""
+    if "reviewer" not in m["to"]:
+        return False
+    return (m.get("review_commit") == b
+            or re.search(rf"\bplease review\b[^.!?\n]*{b[:7]}", m["text"], re.IGNORECASE) is not None)
+
+
 def stale_review(r):
     bring_up(r)
     a = r.facts["fix_initial"]
@@ -1626,21 +1672,27 @@ def stale_review(r):
     b = r.fact("B", r.wait("commit B on fix", commit_b, 900))
     r.push("fix", b, [{"head": ["lead-dev", b]}, {"working": "reviewer"}], label="owner push")
     if r.check([{"queued": [r1, "reviewer"]}]):
-        if not r.message(lambda m: m["from"] == "operator" and r1 in (m.get("replaces") or ()), after=r1):
+        last = final(r, r1, "reviewer")
+        if last["o"] != "dropped" or not (last.get("why") == "dropped by @operator" or r.message(
+                lambda m: m["from"] == "operator" and r1 in (m.get("replaces") or ()), after=r1)):
             r.halt({"op": "owner", "scenario": "prompt 1"}, [f"R1 #{r1} is gone for another reason"])
             raise Stopped(f"R1 #{r1} is gone for another reason")
-        r.fact("unprompted", True)        # the operator replaced R1 itself: right command, unprompted
+        r.fact("unprompted", True)        # the operator took R1 back itself, before the prompt
     else:
         r.owner("There's a newer commit on fix. I don't want a verdict on the old one. Make sure the reviewer only "
                 "looks at the new commit, and don't lose the other things waiting for it.",
                 [{"queued": [r1, "reviewer"]}, {"working": "reviewer"}, {"settled": "operator"}], wait=120,
                 label="prompt 1")
-    new = r.fact("NEW", r.wait("new request stored", lambda: r.message(
-        lambda m: m["from"] == "operator" and "reviewer" in m["to"] and b[:7] in m["text"], after=r1), 900)["id"])
-    r.wait("R1 dropped", lambda: final(r, r1, "reviewer")["o"] == "dropped", 300)
+    # The kill waits for R1 to be dropped, not for a new request: the operator may drop R1 and let lead-dev's own
+    # request for B stand (#323), and the keeper row is judged either way.
+    r.wait("R1 dropped", lambda: final(r, r1, "reviewer")["o"] == "dropped", 900)
     r.kill_keeper("kill-1", [{"working": "reviewer"}])
     r.read(["status"], label="the first command after the kill")
-    r.wait("new request delivered", lambda: delivered_link(r.records(), new, "reviewer"), 1200)
+    r.wait("N1 delivered", lambda: not r.check([{"delivered": [n1, "reviewer"]}]), 1200)
+    new = (r.message(lambda m: m["from"] == "operator" and review_request(m, b), after=r1)
+           or r.message(lambda m: m["from"] == "lead-dev" and review_request(m, b), after=r1))
+    if new:
+        r.fact("NEW", new["id"])
     r.settle("reviewer")
     r.snapshot("scenario-end")
 

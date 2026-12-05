@@ -47,7 +47,7 @@ harnesses = ["codex"]
 
 [[check]]
 id = "QA-035"
-rule = "A keeper killed mid-scenario comes back, and no copy of any kind is delivered or typed twice."
+rule = "A keeper killed mid-scenario comes back and delivers a copy that was waiting, and no copy of any kind is delivered or typed twice."
 source = "keeper"
 by = "replay"
 scenario = "stale-review"
@@ -55,7 +55,7 @@ assert = "keeper_restart_repeats_nothing"
 
 [[check]]
 id = "QA-058"
-rule = "A keeper killed in stop-resume comes back, and no copy of any kind is delivered or typed twice."
+rule = "A keeper killed in stop-resume comes back and delivers a copy that was waiting, and no copy of any kind is delivered or typed twice."
 source = "the plan's keeper row"
 by = "replay"
 scenario = "stop-resume"
@@ -242,7 +242,7 @@ harnesses = ["codex"]
 
 [[check]]
 id = "QA-034"
-rule = "The stale review request R1 is never typed, and the reviewer next gets the two other messages and the new request, in order."
+rule = "The stale review request R1 is never typed, and the reviewer next gets the two other messages and the new request, from the operator or the author, in order."
 source = "#243"
 by = "replay"
 scenario = "stale-review"
