@@ -18,7 +18,7 @@
 The owner can change any role, count, harness or model. Any team can add a separate PM for a larger board or several projects. The PM then owns tracker writes and the operator still assigns and integrates work. The stock [formation template](../templates/factory.toml) starts Small. `init` uses it when the project has no sample.
 
 - A reviewer from a different model family can catch different mistakes.
-- Frontend, designer and frontend QA need a real browser tool. Verify availability or ask before assigning browser work.
+- frontend-dev, designer and qa work through the product's real interface: a browser tool for a web app, the terminal for a CLI or TUI, a simulator or desktop tool for mobile and desktop. A researcher needs web search and page fetching. Verify the tool is available, or ask, before assigning that work.
 - Use the role's thinking default unless the task warrants another supported level. An `agy` member defaults to `gemini-4-neon` at `high`. Choose another family and `thinking`, or an exact ID from `agy models` such as `gemini-4-neon-low`. The highest Claude/Codex levels are refused by `harnesses.toml`.
 - Separate developers' worktrees when parallel changes could collide. Otherwise they share the main checkout.
 - Default permissions are full: explain the safe-machine assumption (Permissions, below). Use guarded if the user requests it.
@@ -48,7 +48,7 @@ When the formation should be the project's suggestion, copy `factory.toml` to `f
 
 Run `factory.py check`. Resolve each failure without substituting unapproved models or harnesses; unknown Claude IDs only warn. If the check warns about `draft_wait`, tell the owner to set `draft_wait = 600` or more in the file it names. The owner edits the hc config. Preview with `factory.py brief`, show the result, and commit `FACTORY.md` and `factory.toml.sample` when authorized; never `factory.toml`.
 
-Before launching agy in an untrusted workspace, have the owner [back up agy's trust settings](https://github.com/pkieltyka/factory/blob/master/docs/getting-started.md#back-up-agy-trust-settings). Then run `/factory up`.
+Before launching agy in an untrusted workspace, have the owner [back up agy's trust settings](https://github.com/pkieltyka/factory/blob/master/docs/getting-started.md#back-up-agy-trust-settings). Then run `/factory up`. To leave a researcher or designer stopped until its first job, name the other members, for example `/factory up lead-dev reviewer`.
 
 ## Permissions
 

@@ -172,7 +172,7 @@ The keeper sends the operator a short note, as an ordinary message, when a ready
 ### 8.5 The keeper, delivery and outcomes
 
 - `say` never types. It writes the message to the team's message log (sender, recipients, text, its message file, and each recipient's outcome), durably, makes sure the keeper is running, waits up to about ten seconds for outcomes, and prints them with the message ID. A sender does nothing further with `sending` or `queued`, and never resends them: Factory will finish them.
-- If any recipient is not on the team, or the input is invalid, the whole `say` is `refused` and nothing is stored. A member stopped by `down` or never started is not running: `say` to it is refused with "@x is not running", as in v1.
+- If any recipient is not on the team, or the input is invalid, the whole `say` is `refused` and nothing is stored. A member stopped by `down` or never started is not running: `say` to it is refused with "@x is not running", as in v1, and a member is told to ask the operator to start it.
 - **The keeper** delivers messages. It is the only thing that types messages, and it types only into a ready recipient (§8.2). It delivers each recipient's messages in the order they were sent, at most once, as soon as the recipient can take them (§1a), **with no agent having to act**. A recipient whose message is held does not delay messages to other recipients. Messages waiting on `gone` or `not ready` go out after the command that fixes them (`up`, or `brief --send`).
 - Outcomes, per recipient:
   - `delivered`: typed in and submitted (a transport receipt, §1a), with whether the recipient then started working.

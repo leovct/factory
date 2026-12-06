@@ -66,7 +66,7 @@ Refusals exit 2 and print `nothing sent: <reason>`. A storage failure has the di
 | a recipient is a disabled member | the same refusal, naming the recipient |
 | a name is not the operator's or a configured member's | `NAME is not on the team (members: …)` |
 | a name is the sender | `choose another teammate as the recipient` |
-| a named member's state is `not started` | `NAME is not running` |
+| a named member's state is `not started` | `NAME is not running`; a member is also told `ask OPERATOR to start it` |
 | `all` and no other member is live | `no other member is running` |
 | a member passes inline text | `members send with --file` |
 | neither `--file` nor text; unreadable file; empty text | `give a message or --file`; `cannot read message file <path>: <error>`; `give a non-empty message` |

@@ -1187,15 +1187,13 @@ def assert_todo_items(case, text):
 
 CATALOG_MEMBERS = {
     "architect": {"harness": "claude", "model": "claude-fable-5-2", "thinking": "high"},
-    "product": {"harness": "claude", "model": "claude-opus-5-5", "thinking": "medium"},
+    "researcher": {"harness": "claude", "model": "claude-opus-5-5", "thinking": "medium"},
     "lead-dev": {"harness": "codex", "model": "gpt-6-astra", "thinking": "high"},
-    "backend-dev": {"harness": "pi", "model": "z-ai/glm-5.3", "thinking": "medium"},
     "frontend-dev": {"harness": "claude", "model": "claude-opus-5-5", "thinking": "medium"},
     "designer": {"harness": "claude", "model": "claude-sonnet-5-5", "thinking": "high"},
     "reviewer": {"harness": "codex", "model": "gpt-6-luna", "thinking": "high"},
     "pm": {"harness": "pi", "model": "deepseek/deepseek-v4.1-flash-1017", "thinking": "low"},
-    "qa-frontend": {"harness": "claude", "model": "claude-sonnet-5-5", "thinking": "medium"},
-    "qa-backend": {"harness": "pi", "model": "z-ai/glm-5.3-flash", "thinking": "medium"},
+    "qa": {"harness": "claude", "model": "claude-sonnet-5-5", "thinking": "medium"},
 }
 CATALOG = formation(CATALOG_MEMBERS)
 UI = formation({n: CATALOG_MEMBERS[n] for n in ("lead-dev", "frontend-dev", "reviewer", "pm")})
@@ -1274,7 +1272,7 @@ class UpTests(unittest.TestCase):
 
     def test_failed_check_launches_nothing_and_explains_the_fix(self):
         with Env(team_brief('''
-            [members.backend-dev]
+            [members.frontend-dev]
             harness = "pi"
             model = "z-ai/glm-9"
             [members.lead-dev]
@@ -1339,10 +1337,10 @@ class UpTests(unittest.TestCase):
     def test_local_model_and_ambiguous_providers(self):
         with Env(formation({
             'pm': {'harness': 'omp', 'model': 'nvidia/Qwen3.8-Flash-Next-NVFP4'},
-            'backend-dev': {'harness': 'pi', 'model': 'z-ai/glm-5.3'},
-            'qa-backend': {'harness': 'omp', 'model': 'z-ai/glm-5.3'},
+            'lead-dev': {'harness': 'pi', 'model': 'z-ai/glm-5.3'},
+            'qa': {'harness': 'omp', 'model': 'z-ai/glm-5.3'},
         }), models=MODELS + "ollama z-ai/glm-5.3\n") as e:
-            out = e.run("check", "pm", "backend-dev", "qa-backend", check=False).stdout
+            out = e.run("check", "pm", "lead-dev", "qa", check=False).stdout
             self.assertIn("pax-vllm/nvidia/Qwen3.8-Flash-Next-NVFP4", out)  # omp's box table keeps the provider
             self.assertIn("pi serves z-ai/glm-5.3 from several providers: ollama/z-ai/glm-5.3, openrouter/z-ai/glm-5.3", out)
             self.assertIn("omp serves z-ai/glm-5.3 from several providers", out)
@@ -1468,14 +1466,14 @@ class WorktreeTests(unittest.TestCase):
     PORCELAIN = ("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
 
     BRIEF = '''
-        [members.backend-dev]
+        [members.lead-dev]
         harness = "codex"
-        role = "backend-dev"
+        role = "lead-dev"
         model = "gpt-6-luna"
         worktree = true
-        [members.backend-dev-2]
+        [members.lead-dev-2]
         harness = "pi"
-        role = "backend-dev"
+        role = "lead-dev"
         model = "z-ai/glm-5.3"
         worktree = "feature/login"
         [members.frontend-dev]
@@ -1491,23 +1489,23 @@ class WorktreeTests(unittest.TestCase):
         with Env(team_brief(self.BRIEF), git=True) as e:
             cfg = factory.Config(e.repo)
             with contextlib.redirect_stdout(io.StringIO()) as printed:
-                for name in ("backend-dev", "backend-dev-2", "frontend-dev", "reviewer"):
+                for name in ("lead-dev", "lead-dev-2", "frontend-dev", "reviewer"):
                     m = factory.plan(cfg, name)
                     if m["branch"]:
                         self.assertIsNone(factory.ensure_worktree(cfg, m))
             out = printed.getvalue()
             trees = e.root / "repo.worktrees"
-            self.assertEqual(sorted(p.name for p in trees.iterdir()), ["ada-backend-dev", "feature-login"])  # one is shared
+            self.assertEqual(sorted(p.name for p in trees.iterdir()), ["ada-lead-dev", "feature-login"])  # one is shared
             self.assertEqual(out.count("created worktree"), 2)
             branch = lambda d: subprocess.run([GIT, "-C", str(d), "rev-parse", "--abbrev-ref", "HEAD"],
                                               capture_output=True, text=True).stdout.strip()
-            self.assertEqual((branch(trees / "ada-backend-dev"), branch(trees / "feature-login")),
-                             ("ada/backend-dev", "feature/login"))
-            names = ("backend-dev", "backend-dev-2", "frontend-dev", "reviewer")
+            self.assertEqual((branch(trees / "ada-lead-dev"), branch(trees / "feature-login")),
+                             ("ada/lead-dev", "feature/login"))
+            names = ("lead-dev", "lead-dev-2", "frontend-dev", "reviewer")
             where = {n: factory.plan(cfg, n)["dir"] for n in names}
-            self.assertEqual(where, {"backend-dev": str(trees / "ada-backend-dev"), "backend-dev-2": str(trees / "feature-login"),
+            self.assertEqual(where, {"lead-dev": str(trees / "ada-lead-dev"), "lead-dev-2": str(trees / "feature-login"),
                                      "frontend-dev": str(trees / "feature-login"), "reviewer": str(e.repo)})
-            prompt = e.run("brief", "backend-dev").stdout
+            prompt = e.run("brief", "lead-dev").stdout
             self.assertIn("Commit small changes on the assigned branch", prompt)
             self.assertIn("`git switch --no-track --no-overwrite-ignore -c <branch> <base-sha>`", prompt)
             self.assertNotIn("`git merge main`", prompt)
@@ -1520,17 +1518,17 @@ class WorktreeTests(unittest.TestCase):
             self.assertIn("Do not stage files. Never run `git commit`, `git merge` or `git push`. "
                           "operator stages only task files and commits.", shared)
             self.assertNotIn(staging, shared)
-            pinned = e.run("brief", "backend-dev-2").stdout
+            pinned = e.run("brief", "lead-dev-2").stdout
             self.assertIn("Stay on your configured branch `feature/login`", pinned)
             self.assertIn("push your own assigned ticket branch without force", pinned)
             self.assertNotIn("git switch", pinned)
             brief = e.run("brief").stdout
             self.assertIn("| branch `feature/login` in `" + str(trees / "feature-login") + "` |", brief)
-            self.assertIn("| worktree `" + str(trees / "ada-backend-dev") + "` |", brief)
+            self.assertIn("| worktree `" + str(trees / "ada-lead-dev") + "` |", brief)
             self.assertIn("`git diff main...<branch>`", brief)
             self.assertIn("| the main checkout |", brief)
             with contextlib.redirect_stdout(io.StringIO()) as again:
-                self.assertIsNone(factory.ensure_worktree(cfg, factory.plan(cfg, "backend-dev")))
+                self.assertIsNone(factory.ensure_worktree(cfg, factory.plan(cfg, "lead-dev")))
             self.assertEqual(again.getvalue(), "")                          # the checkout is kept
 
     def test_architects_get_commit_guidance_and_developers_keep_their_rules(self):
@@ -1587,13 +1585,13 @@ class WorktreeTests(unittest.TestCase):
         env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "branch.autoSetupMerge", "GIT_CONFIG_VALUE_0": "always"}
         with Env(team_brief(self.BRIEF), git=True) as e, patch.dict(os.environ, {**e.env, **env}):
             cfg = factory.Config(e.repo)
-            member = factory.plan(cfg, "backend-dev")
+            member = factory.plan(cfg, "lead-dev")
             config = e.repo / ".git/config"
             before = config.read_bytes()
             with patch.object(factory.subprocess, "run", wraps=subprocess.run) as run, contextlib.redirect_stdout(io.StringIO()):
                 self.assertIsNone(factory.ensure_worktree(cfg, member))
                 self.assertEqual(run.call_args.args[0], [
-                    "git", "-C", str(e.repo), "worktree", "add", "-b", "ada/backend-dev", "--no-track", member["dir"],
+                    "git", "-C", str(e.repo), "worktree", "add", "-b", "ada/lead-dev", "--no-track", member["dir"],
                 ])
                 git_env = run.call_args.kwargs["env"]
                 self.assertEqual({k: v for k, v in git_env.items() if k.startswith("GIT_")}, {"GIT_NO_LAZY_FETCH": "1"})
@@ -1610,17 +1608,17 @@ class WorktreeTests(unittest.TestCase):
             self.assertIs(factory.Config(e.repo).members["reviewer-2"]["worktree"], True)
         with Env(team_brief(self.BRIEF)) as e:  # not a git repository
             (e.root / "bin/git").symlink_to(GIT)
-            p = e.run("check", "backend-dev", check=False)
+            p = e.run("check", "lead-dev", check=False)
             self.assertEqual(p.returncode, 2)
             self.assertIn("a worktree needs a git repository with a commit", p.stdout)
 
     def test_distinct_branches_cannot_share_a_worktree_path(self):
         brief = formation({
-            'backend-dev': {'harness': 'codex', 'model': 'gpt-6-luna', 'worktree': 'feature/a'},
-            'backend-dev-2': {'role': 'backend-dev', 'harness': 'codex', 'model': 'gpt-6-luna', 'worktree': 'feature-a'},
+            'lead-dev': {'harness': 'codex', 'model': 'gpt-6-luna', 'worktree': 'feature/a'},
+            'lead-dev-2': {'role': 'lead-dev', 'harness': 'codex', 'model': 'gpt-6-luna', 'worktree': 'feature-a'},
         })
         with Env(brief, git=True) as e:
-            result = e.run("check", "backend-dev", "backend-dev-2", check=False)
+            result = e.run("check", "lead-dev", "lead-dev-2", check=False)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             for needle in ("worktree", "feature/a", "feature-a"):
                 self.assertIn(needle, result.stdout)
@@ -1689,7 +1687,7 @@ class WorktreeTests(unittest.TestCase):
                 self.assertIn(expected, factory.ensure_worktree(cfg, member))
 
     def test_worktree_rejects_main_alias_and_other_members_reserved_branch(self):
-        brief = formation({name: {**CATALOG_MEMBERS[name], "worktree": True} for name in ("lead-dev", "backend-dev")})
+        brief = formation({name: {**CATALOG_MEMBERS[name], "worktree": True} for name in ("lead-dev", "frontend-dev")})
         with Env(brief, git=True) as e:
             cfg = factory.Config(e.repo)
             target = pathlib.Path(factory.plan(cfg, "lead-dev")["dir"])
@@ -1700,17 +1698,17 @@ class WorktreeTests(unittest.TestCase):
             self.assertIn("aliases the main checkout", refused.stdout)
             target.unlink()
             _, _, directory = self.checkout(e)
-            e2e.git(directory, *self.SWITCH, "ada/backend-dev", "HEAD")
+            e2e.git(directory, *self.SWITCH, "ada/frontend-dev", "HEAD")
             refused = e.run("check", "lead-dev", check=False)
             self.assertEqual(refused.returncode, 2)
-            self.assertIn("@backend-dev's reserved worktree", refused.stdout)
+            self.assertIn("@frontend-dev's reserved worktree", refused.stdout)
             e.write_brief(formation({
                 "lead-dev": {**CATALOG_MEMBERS["lead-dev"], "worktree": True},
-                "backend-dev": {**CATALOG_MEMBERS["backend-dev"], "worktree": True, "disabled": True},
+                "frontend-dev": {**CATALOG_MEMBERS["frontend-dev"], "worktree": True, "disabled": True},
             }))
             refused = e.run("check", "lead-dev", check=False)
             self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-            self.assertIn("@backend-dev's reserved worktree", refused.stdout)
+            self.assertIn("@frontend-dev's reserved worktree", refused.stdout)
 
     def test_launch_rechecks_registration_after_same_repo_git_pointer_changes(self):
         with Env(self.REUSABLE, git=True) as e:
@@ -7994,7 +7992,8 @@ class CliTests(TeamCase):
             (former, ["operator", "text"], "@departed is no longer in factory.toml"),
             (operator, ["lead-dev", "stranger", "text"], "@stranger is not on the team"),
             (operator, ["operator", "text"], "choose another teammate as the recipient"),
-            (operator, ["reviewer", "text"], "@reviewer is not running"),
+            (operator, ["reviewer", "text"], "@reviewer is not running\n"),
+            (member, ["reviewer", "--file", "missing.md"], "@reviewer is not running; ask @operator to start it\n"),
             (member, ["operator", "text"], "members send with --file"),
             (operator, ["lead-dev"], "give a message or --file"),
             (operator, ["lead-dev", "--file", "missing.md"], "cannot read message file missing.md"),
@@ -12480,9 +12479,9 @@ class ConfigTests(unittest.TestCase):
             (team_brief('[members.wizard]\nharness = "claude"'), "no role 'wizard'"),
             (team_brief('[members.Bad]\nharness = "claude"\nrole = "pm"'), "role"),
             (team_brief('[tabs]\nteam = "crew"'), "unknown top-level key(s): ['tabs']"),
-            (formation({"backend-dev-" + "2" * 25: {"role": "backend-dev", "harness": "codex"}}), "member"),
+            (formation({"lead-dev-" + "2" * 25: {"role": "lead-dev", "harness": "codex"}}), "member"),
             (team_brief("members = [unclosed"), "factory.toml:"),
-            (team_brief('[members.dev]\nrole = "backend-dev"\nharness = "codex"'), "role"),
+            (team_brief('[members.dev]\nrole = "lead-dev"\nharness = "codex"'), "role"),
         ]
         for brief, error in cases:
             with self.subTest(error=error), Env(brief) as e:
@@ -12490,10 +12489,10 @@ class ConfigTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(error, result.stderr)
         with Env(formation({
-            "backend-dev": {"harness": "codex", "model": "gpt-6-luna"},
-            "backend-dev-2": {"harness": "codex", "role": "backend-dev", "model": "gpt-6-luna"},
+            "lead-dev": {"harness": "codex", "model": "gpt-6-luna"},
+            "lead-dev-2": {"harness": "codex", "role": "lead-dev", "model": "gpt-6-luna"},
         })) as e:
-            self.assertIn("@backend-dev-2", e.run("check", "backend-dev", "backend-dev-2").stdout)
+            self.assertIn("@lead-dev-2", e.run("check", "lead-dev", "lead-dev-2").stdout)
 
     @unittest.skipUnless(GIT, "git is not installed")
     def test_init(self):
@@ -12589,7 +12588,7 @@ class ConfigTests(unittest.TestCase):
     def test_brief_preview_and_member_prompt(self):
         with Env() as e:
             text = e.run("brief").stdout
-            self.assertIn("| **product** | Claude Code, claude-opus-5-5, medium |", text)
+            self.assertIn("| **researcher** | Claude Code, claude-opus-5-5, medium |", text)
             self.assertIn("No reply needed.", text)
             self.assertIn("Use the send command in your standing instructions", text)
             self.assertNotIn("`factory.py say`", text)          # the standing instructions have the full command
@@ -12600,7 +12599,7 @@ class ConfigTests(unittest.TestCase):
             self.assertIn("/messages/reviewer/FILENAME", prompt)
             self.assertIn("Start a task only when operator or the user assigns it to you; an item the brief or "
                           "tracker marks ready is not an assignment. A teammate's request for a review or advice "
-                          "needs none.", prompt)
+                          "needs none, and neither does a job your role says a teammate may give you.", prompt)
             self.assertIn("You are read-only", prompt)
             self.assertIn("build and run", prompt)  # read-only permits builds/tests
             self.assertIn("## Reports", prompt)
@@ -12628,6 +12627,61 @@ class ConfigTests(unittest.TestCase):
         ):
             with self.subTest(expected=expected), Env(brief) as e:
                 self.assertIn(f"| **operator** | {expected} |", e.run("brief").stdout)
+
+    def test_the_role_set(self):
+        """#334: eight roles, each with the thinking default and read-only mark it launches with."""
+        roles = {p.stem: factory.parse_role(p) for p in (factory.SKILL / "roles").glob("*.md")}
+        self.assertEqual({name: (meta["thinking"], meta["readonly"]) for name, (meta, _) in roles.items()}, {
+            "architect": ("high", "false"), "designer": ("high", "true"), "frontend-dev": ("medium", "false"),
+            "lead-dev": ("medium", "false"), "pm": ("high", "false"), "qa": ("medium", "false"),
+            "researcher": ("high", "true"), "reviewer": ("high", "true")})
+        self.assertEqual(factory.DEVELOPER_ROLES, {"lead-dev", "frontend-dev"})
+        for name in ("frontend-dev", "designer", "qa"):                  # not only a browser
+            body = roles[name][1]
+            self.assertIn("real interface", body, name)
+            self.assertNotIn("real browser", body, name)
+        self.assertIn("dark mode if supported", roles["qa"][1])
+
+    def test_a_removed_role_is_refused_with_what_replaced_it(self):
+        table = 'use {0}, in a table named [members.{0}], or [members.{0}-2] with role = "{0}" for a second one'
+        cases = {"backend-dev": table.format("lead-dev"), "qa-backend": table.format("qa"),
+                 "qa-frontend": table.format("qa"), "product": "the operator writes the criteria and checks acceptance"}
+        for role, hint in cases.items():
+            for brief in (formation({role: {"harness": "codex"}}),
+                          team_brief(f'[members.lead-dev]\nrole = "{role}"\nharness = "codex"')):
+                with self.subTest(role=role, brief=brief), Env(brief) as e:
+                    result = e.run("check", check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"no role {role!r}; roles are ['architect', 'designer', 'frontend-dev', 'lead-dev',"
+                                  f" 'pm', 'qa', 'researcher', 'reviewer']. The {role} role was removed: {hint}\n",
+                                  result.stderr)
+        with Env(team_brief('[members.wizard]\nharness = "claude"')) as e:
+            self.assertNotIn("was removed", e.run("check", check=False).stderr)
+        for heir in ("lead-dev", "qa"):                                  # the tables the refusal names load
+            brief = team_brief(f'[members.{heir}]\nharness = "codex"\n[members.{heir}-2]\nrole = "{heir}"\nharness = "codex"')
+            with self.subTest(heir=heir), Env(brief) as e:
+                self.assertEqual(list(factory.Config(e.repo).members), [heir, heir + "-2"])
+
+    def test_researcher_and_designer_take_jobs_from_their_requesters(self):
+        names = ("researcher", "designer", "reviewer")
+        with Env(formation({name: CATALOG_MEMBERS[name] for name in names})) as e:
+            prompts = {name: e.run("brief", name).stdout for name in names}
+        for name, prompt in prompts.items():
+            self.assertIn("A teammate's request for a review or advice needs none, and neither does a job your role"
+                          " says a teammate may give you.", prompt, name)
+            self.assertIn("Teammates advise and may give you jobs your role permits. operator assigns other work"
+                          " and decides scope and architecture. Resolve conflicting requests with operator",
+                          prompt, name)
+            self.assertIn("or a document you are asked for.", prompt, name)      # read-only, and files are its job
+            self.assertNotIn("{operator}", prompt, name)
+            self.assertEqual("Such a request needs no other assignment." in prompt, name != "reviewer", name)
+        self.assertIn("Review when operator or a developer asks.", prompts["reviewer"])
+        self.assertIn("a question from operator, an architect or pm", prompts["researcher"])
+        self.assertIn("(`/spec research`, or `$spec research` where skills start with `$`)", prompts["researcher"])
+        self.assertIn("6. Stop at the size limit and say what is left.", prompts["researcher"])
+        self.assertIn("Ask for a path when you have neither.", prompts["researcher"])
+        self.assertIn("Ask for a path when the request names none.", prompts["designer"])
+        self.assertIn("from operator or an architect", prompts["designer"])
 
     def test_every_role_has_the_same_four_parts(self):
         for path in sorted((factory.SKILL / "roles").glob("*.md")):

@@ -36,7 +36,7 @@ Or run GLM 5.3 as a pi member, with a Fable architect, an Opus lead developer an
 ## Why Factory
 
 - **Your harnesses, natively.** Members run the real Claude Code, Codex, pi, omp, OpenCode or agy, with your plans and subscriptions. Mix model families on one team.
-- **Real roles.** Architect, lead developer, frontend and backend developers, designer, product, project manager, QA and reviewer. Add your own responsibilities, and give any role any harness and model.
+- **Real roles.** Architect, lead developer, frontend developer, designer, researcher, project manager, QA and reviewer. Add your own responsibilities, and give any role any harness and model.
 - **Autonomous, but close to the harness.** The team plans, builds, reviews and integrates on its own, but nothing is hidden: every member is a live pane you can watch, talk to and steer, and the factory itself is a few plain files you can reshape.
 - **Unix philosophy.** Small, direct tools composed together: `hc` for terminals and messaging, rodeo for panes, git for history, your tracker for tasks, a single script for the team. Simple to understand, powerful in combination.
 - **Pluggable.** The issue tracker is a choice, not a lock-in: a Markdown `TODO.md` punch list, GitHub Issues via `gh`, or the `todos` CLI with a kanban board. Review, pull requests, specs and browser testing plug in the same way, through short sections in `FACTORY.md`.

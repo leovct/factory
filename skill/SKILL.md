@@ -42,7 +42,7 @@ Use `factory.py say` for every team message. Members send private drafts with `-
 | Review requests | With `say --review-branch BRANCH --review-commit OID`, Factory checks the local branch at delivery and warns if it moved or couldn't be checked. This check cannot detect a squash merge that leaves the branch unchanged. Reviewers still name the exact commit they reviewed. |
 | Reply and update flags | Use `say --needs-reply` for a question that needs an answer from each recipient. Link an answer with `--reply-to N`. The requester or operator can end a request with `factory.py waive-reply N [--for NAME]`. Use `say --no-wake` for routine updates to the operator. Only the operator's copy can wait, and it arrives in full. |
 
-Bare `/factory` starts setup if either project file is missing. Otherwise run `status`. If no member runs, run `up`. Use `up <names>` for gone members and start extra members only when asked. Report blocked members by name. Reconcile unfinished work even if everyone is running. When the owner asks only to bring the team up (bare `/factory` and `up` included), resume work that was already assigned and in progress, summarize the open items, and start no other item until the owner says so, even when a `ready work` note arrives. Never assign work that the tracker or `FACTORY.md` reserves for the owner.
+Bare `/factory` starts setup if either project file is missing. Otherwise run `status`. If no member runs, run `up`, by name when a researcher or designer has no job (see Launch). Use `up <names>` for gone members and start extra members only when asked. Report blocked members by name. Reconcile unfinished work even if everyone is running. When the owner asks only to bring the team up (bare `/factory` and `up` included), resume work that was already assigned and in progress, summarize the open items, and start no other item until the owner says so, even when a `ready work` note arrives. Never assign work that the tracker or `FACTORY.md` reserves for the owner.
 
 ## Launch
 
@@ -51,7 +51,7 @@ factory.py up
 factory.py up reviewer pm
 ```
 
-`up` marks your pane as operator, places members and the keeper in the `team` tab, prepares worktrees and sends briefs when members are ready. Running members stay running. For stopped members, `up` tries compatible saved conversations. Use `factory.py up NAME --fresh` for a new conversation.
+`up` marks your pane as operator, places members and the keeper in the `team` tab, prepares worktrees and sends briefs when members are ready. Without names it starts every enabled member. To leave a researcher or designer stopped until its first job, name the others. Running members stay running. For stopped members, `up` tries compatible saved conversations. Use `factory.py up NAME --fresh` for a new conversation.
 
 Read the [leading guide](references/leading.md) before assigning the first task. After `up` starts or resumes a member, wait for that member's `ready` or pickup report before assigning work to them. A delivered brief has reached their pane, and the member may still be reading it. End your turn while waiting for the report.
 

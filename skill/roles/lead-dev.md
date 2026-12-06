@@ -10,6 +10,7 @@ readonly: false
 
 **You output**
 - Working code in existing patterns, with integration tests for changed contracts and material failure cases.
+- For backend work: tests for invalid input, auth and dependency failures; data-safe migrations with a working down step, or the reason there is none; no secrets or personal data in logs or errors.
 
 **Done when**
 - You checked every criterion; tests, linter and type-checker pass after the last edit.

@@ -62,7 +62,8 @@ SKILL = SCRIPT.parent.parent
 TABLE = tomllib.loads((SKILL / "harnesses.toml").read_text())  # harness -> its data
 HARNESSES = tuple(TABLE)
 LEVELS = ("full", "guarded")
-DEVELOPER_ROLES = {"lead-dev", "backend-dev", "frontend-dev"}
+DEVELOPER_ROLES = {"lead-dev", "frontend-dev"}
+REMOVED_ROLES = {"backend-dev": "lead-dev", "qa-backend": "qa", "qa-frontend": "qa", "product": None}    # #334
 PROBE_TIMEOUT = 60
 BRIEF = "FACTORY.md"              # the brief: shared and committed
 CONF = "factory.toml"             # one person's formation: not committed
@@ -500,7 +501,13 @@ class Config:
         for name, m in self.members.items():
             role = m.get("role", name)
             if role not in self.roles:
-                raise SystemExit(f"member {name!r}: no role {role!r}; roles are {sorted(self.roles)}")
+                gone = ""
+                if role in REMOVED_ROLES:            # say what took its place (#334)
+                    heir = REMOVED_ROLES[role]
+                    gone = f". The {role} role was removed: " + (
+                        f'use {heir}, in a table named [members.{heir}], or [members.{heir}-2] with role = "{heir}"'
+                        " for a second one" if heir else "the operator writes the criteria and checks acceptance")
+                raise SystemExit(f"member {name!r}: no role {role!r}; roles are {sorted(self.roles)}{gone}")
             if len(name) > 32 or not re.fullmatch(re.escape(role) + r"(-[1-9]\d*)?", name):  # names never change
                 raise SystemExit(f"{self.conf_file}: member {name!r} has role {role!r}. A role's first member is named"
                                  f" @{role}; more of that role are @{role}-2, @{role}-3, ... (32 characters at most)")
@@ -4077,7 +4084,7 @@ def cmd_say(args):
         if name == sender:
             refuse("choose another teammate as the recipient")
         if name != operator and view.state(name) == "not started":
-            refuse(f"@{name} is not running")
+            refuse(f"@{name} is not running" + (f"; ask @{operator} to start it" if kind == "member" else ""))
     try:
         text, recorded = _say_payload(args, state, sender, kind == "member")
     except ValueError as error:
@@ -5102,7 +5109,7 @@ def member_prompt(m, operator, cfg, *, include_push_precedence=True):
                        f" {operator} stages only task files and commits."])
     if m["readonly"]:
         rules.append("- You are read-only: do not edit the project's files. You may read anything, build and run"
-                     f" tests. Write only scratch files outside the repo, or a document {operator} asks you for.")
+                     " tests. Write only scratch files outside the repo, or a document you are asked for.")
     if include_push_precedence:
         rules.insert(0, f"- {PUSH_PRECEDENCE}")
     text = (SKILL / "templates/member-prompt.md").read_text()

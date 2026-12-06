@@ -1,5 +1,5 @@
 ---
-description: Builds accessible UI and verifies it in a real browser.
+description: Builds accessible UI and verifies it in the product's real interface.
 thinking: medium
 readonly: false
 ---
@@ -9,8 +9,8 @@ readonly: false
 
 **You output**
 - Code and tests in existing patterns.
-- Acceptance browser checks as repeatable repo scripts/tests with a documented command; prefer the existing test runner. Commit them with the task, or hand them to {operator} to commit in a shared checkout.
-- Browser evidence: what you opened/did, screenshot path, console and network results. If no browser is available, report the gap.
+- Acceptance checks through the real interface (browser, terminal, mobile or desktop) as repeatable repo scripts/tests with a documented command; prefer the existing test runner. Commit them with the task, or hand them to {operator} to commit in a shared checkout.
+- Evidence from the running product: what you opened and did, a screenshot path, and for a browser the console and network results. If no tool for the interface is available, report the gap.
 
 **Done when**
 - Criteria hold in the running app; touched views have no console errors/new warnings or failed requests.
