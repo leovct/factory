@@ -13498,6 +13498,39 @@ class QaGateTests(unittest.TestCase):
     REPLACE_WAITING = {"held_as": "busy", "old": 3, "new": 4, "queued_before_replace": True, "say_line": True,
                        "outcomes": {"old": ["dropped", "replaced by message 4"], "new": ["delivered", None]},
                        "receipt": ["tok-new"]}
+    PENDING_RESTART = {"keeper_replaced": True, "typed_while_blocked": False, "counts": [1, 1],
+                       "queued_blocked_before_kill": True, "queued_after_restart": True,
+                       "final_outcomes": [["delivered", None], ["delivered", None]], "notes": {"before": 1, "after": 1}}
+
+    def test_the_blocked_restart_row_is_judged_from_the_omp_member(self):
+        """#327, QA-092: QA-059 needs a real member that reports blocked. The Codex member did not in this profile,
+        so the row names omp, and it is judged from the omp member's saved row alone."""
+        row = next(check for check in qa.load() if check["id"] == "QA-059")
+        self.assertEqual((row["by"], row["case"], row["subcase"], row["role"], row["harnesses"]),
+                         ("live", 7, "pending-restart", "member", ["omp"]))
+        self.assertNotIn("observed", row)
+
+        def saved(harness, status, proof=None, reason=None):
+            return harness, {"case": 7, "subcase": "pending-restart", "role": "member", "harness": harness,
+                             "status": status, "proof": proof, "reason": reason}
+        codex_pass = saved("codex", "pass", self.PENDING_RESTART)
+        cases = [([saved("omp", "pass", self.PENDING_RESTART),
+                   saved("codex", "not_run", None, "never reported blocked")], "pass", None),
+                 ([saved("omp", "not_run", None, "the lead-dev never reported blocked (last idle)"), codex_pass],
+                  "not_run", "omp: the lead-dev never reported blocked (last idle)"),
+                 ([codex_pass], "not_run", "omp: no saved row"),
+                 ([saved("omp", "fail", {**self.PENDING_RESTART, "counts": [2, 1]}, "acted twice")], "fail",
+                  "omp: acted twice")]
+        for rows, expected, reason in cases:
+            with self.subTest(saved=[(harness, r["status"]) for harness, r in rows]), \
+                    tempfile.TemporaryDirectory() as directory:
+                (pathlib.Path(directory) / "live").mkdir()
+                for harness, saved_row in rows:
+                    (pathlib.Path(directory) / "live" / f"member-{harness}.json").write_text(
+                        json.dumps({"rows": [saved_row]}))
+                judged = qa.judge_live(row, directory)
+                self.assertEqual((judged["verdict"], judged.get("reason")), (expected, reason))
+                self.assertEqual(judged["refs"], ["member-omp.json: case 7 pending-restart omp"])
 
     def test_new_live_rows_are_judged_from_their_saved_proofs(self):
         resume = _qa_check(id="QA-1", by="live", case=6, subcase="resume", role="member", harnesses=["c"])
@@ -13505,9 +13538,7 @@ class QaGateTests(unittest.TestCase):
         latency = _qa_check(id="QA-3", by="live", case=10, subcase="idle-latency", role="member", harnesses=["c"])
         mentions = _qa_check(id="QA-4", by="live", case=13, subcase="claude-mentions", role="member", harnesses=["c"])
         cycled = {"down_exit": 0, "up_exit": 0, "replaced": True, "resumed": True}
-        restart = {"keeper_replaced": True, "typed_while_blocked": False, "counts": [1, 1],
-                   "queued_blocked_before_kill": True, "queued_after_restart": True,
-                   "final_outcomes": [["delivered", None], ["delivered", None]], "notes": {"before": 1, "after": 1}}
+        restart = self.PENDING_RESTART
         trials = {"trials": [{"idle": True, "seconds": 1.2, "outcome": "delivered"}] * 3}
         facts = {k: {"peer_mention": k == "legacy_header", "literal": True, "native_send": False}
                  for k in ("legacy_header", "sole_body_mention", "bare_header", "bare_body_with_literals")}

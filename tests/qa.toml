@@ -38,12 +38,19 @@ test = "CancelTests.test_cancel_and_down_cancel_refused_while_an_older_keeper_se
 [[check]]
 id = "QA-059"
 rule = "Work queued for a blocked real member across a keeper restart is still queued after the restart and is then delivered and acted on once."
-source = "the plan: loses nothing"
+source = "the plan: loses nothing; #327"
 by = "live"
 case = 7
 subcase = "pending-restart"
 role = "member"
-harnesses = ["codex"]
+harnesses = ["omp"]
+
+[[check]]
+id = "QA-092"
+rule = "QA-059 is judged from the omp member's saved row: its pass with the full proof is the verdict, and a member that did not report blocked leaves the row not_run."
+source = "#327"
+by = "unit"
+test = "QaGateTests.test_the_blocked_restart_row_is_judged_from_the_omp_member"
 
 [[check]]
 id = "QA-035"
