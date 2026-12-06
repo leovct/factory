@@ -14151,7 +14151,7 @@ class QaGateTests(unittest.TestCase):
                  "operator_turn_with_notes_waiting": 4 if turn_rose else 3}
         return _saved(root, facts=facts, records=records, inputs=inputs, snapshots=snapshots)
 
-    def _stale(self, root, *, r1_typed=False, twice=False):
+    def _stale(self, root, *, r1_typed=False, twice=False, unprompted=False, order=(4, 5, 6)):
         records = [*_msg(3, "operator", ["reviewer"], "review commit aaaaaaa"),
                    _out(3, "reviewer", "queued", why="busy"),
                    *_msg(4, "pm", ["reviewer"], "check docs/notes.md"), *_msg(5, "lead-dev", ["reviewer"], "word_count"),
@@ -14164,13 +14164,15 @@ class QaGateTests(unittest.TestCase):
         records += [_out(i, "reviewer", "delivered", term="t4", turn=3, started=True) for i in (4, 5, 6)]
         if twice:
             records.append(_out(5, "reviewer", "delivered", term="t9", turn=1, started=True))
-        inputs = [_typed(records, "reviewer", [4, 5, 6])]
+        inputs = [_typed(records, "reviewer", order)]
         if r1_typed:
             inputs.insert(0, _typed(records, "reviewer", [3], line=3))
         events = [{"event": "driver-killed-keeper", "scenario": "kill-1", "address": "t2"}]
         snapshots = {"kill-1-before": (waiting, [], {}), "kill-1-after": (waiting, [], {})}
-        root = _saved(root, facts={"R1": 3, "N1": 4, "N2": 5, "NEW": 6}, records=records, inputs=inputs,
-                      events=events, snapshots=snapshots)
+        facts = {"R1": 3, "N1": 4, "N2": 5, "NEW": 6}
+        if unprompted:
+            facts["unprompted"] = True
+        root = _saved(root, facts=facts, records=records, inputs=inputs, events=events, snapshots=snapshots)
         (root / "snap-120000-cutoff" / "terminals.json").write_text(json.dumps(
             [{"address": "t2", "kind": "keeper", "stage": "finished"}, {"address": "t9", "kind": "keeper",
                                                                         "stage": "live"}]))
@@ -14943,6 +14945,85 @@ class QaGateTests(unittest.TestCase):
             typed, late, sleeps, _, _ = run(root / "unidentified", owners=False)
             self.assertEqual((typed, late, sleeps), ([3], [], []))
 
+    def test_stale_review_skips_redundant_owner_prompt(self):
+        """#343: the actual owner gate sees the operator's withdrawal even during its wait or focus change."""
+        queued = [*_msg(3, "operator", ["reviewer"], "review A"), _out(3, "reviewer", "queued", why="busy")]
+        require = [{"queued": [3, "reviewer"]}, {"working": "reviewer"}, {"settled": "operator"}]
+        for timing in ("before polling", "while working", "while focusing", "during final check", "no withdrawal"):
+            with self.subTest(timing=timing), tempfile.TemporaryDirectory() as directory:
+                records = list(queued)
+                state = "working" if timing == "while working" else "idle"
+                now = 0.0
+                focused, pasted = [], []
+                driver = replay.Replay.__new__(replay.Replay)
+                driver.out, driver.stopped, driver.scale = pathlib.Path(directory), None, 1
+                driver.lock = threading.Lock()
+                driver.team = types.SimpleNamespace(operator="t1", member={"reviewer": "t4"}.get)
+
+                def withdraw():
+                    records.extend([*_msg(4, "operator", ["reviewer"], "review B", replaces=[3]),
+                                    _out(3, "reviewer", "dropped", why="replaced by message 4")])
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+                    if timing == "while working" and seconds == 0.5:
+                        withdraw()
+
+                def focus(key):
+                    focused.append(key)
+                    if timing == "while focusing" and key == "1":
+                        withdraw()
+
+                def terminals():
+                    if timing == "during final check" and focused == ["ctrl+b", "1"] and len(records) == len(queued):
+                        withdraw()   # queued was read just before checking the terminals
+                    return [{"address": "t1", "stage": "live", "state": state, "turn": 2},
+                            {"address": "t4", "stage": "live", "state": "working", "turn": 3}]
+
+                driver.view = types.SimpleNamespace(keys=focus, paste=pasted.append)
+                driver.terminals = terminals
+                driver.log_bytes = lambda: "".join(json.dumps(rec) + "\n" for rec in records).encode()
+                if timing == "before polling":
+                    withdraw()
+                with (patch.object(replay.time, "sleep", side_effect=sleep),
+                      patch.object(replay.time, "monotonic", side_effect=lambda: now)):
+                    offset = driver.owner("review B", require, wait=2, label="prompt 1",
+                                          skip_if=lambda: replay.operator_withdrew_review(driver, 3))
+                self.assertIsNone(driver.stopped)
+                prompts = driver.out / "prompts.jsonl"
+                if timing == "no withdrawal":
+                    self.assertEqual(offset, len(driver.log_bytes()))
+                    self.assertEqual(pasted, ["review B"])
+                    self.assertEqual(len(prompts.read_text().splitlines()), 1)
+                else:
+                    self.assertIsNone(offset)
+                    self.assertEqual(pasted, [])
+                    self.assertFalse(prompts.exists())
+                    self.assertFalse((driver.out / "events.jsonl").exists())
+                self.assertEqual(focused, ["ctrl+b", "1"] if timing in (
+                    "while focusing", "during final check", "no withdrawal") else [])
+
+    def test_only_the_operator_s_committed_withdrawal_can_skip_the_prompt(self):
+        drop = _out(3, "reviewer", "dropped", why="replaced by message 7")
+        replacement = _msg(7, "operator", ["reviewer"], "withdraw R1", replaces=[3])
+        cases = {
+            "explicit drop": ([_out(3, "reviewer", "dropped", why="dropped by @operator")], True),
+            "committed replacement": ([*replacement, drop], True),
+            "uncommitted replacement": ([replacement[0], drop], False),
+            "wrong sender": ([{**replacement[0], "from": "lead-dev"}, replacement[1], drop], False),
+            "wrong recipient": ([{**replacement[0], "to": ["pm"]}, replacement[1], drop], False),
+            "unrelated replacement": ([{**replacement[0], "replaces": [4]}, replacement[1], drop], False),
+            "wrong replacement": ([*replacement, {**drop, "why": "replaced by message 8"}], False),
+            "unrelated drop": ([*replacement, {**drop, "why": "expired"}], False),
+            "delivered": ([*replacement, _out(3, "reviewer", "delivered")], False),
+        }
+        for name, (records, withdrawn) in cases.items():
+            with self.subTest(name), patch.object(replay.Replay, "records", return_value=records) as read:
+                driver = replay.Replay.__new__(replay.Replay)
+                self.assertEqual(replay.operator_withdrew_review(driver, 3), withdrawn)
+                read.assert_called_once_with()
+
     def test_stale_review_kills_the_keeper_after_a_drop_or_a_replacement(self):
         """#323: the kill waits for R1 to be dropped, not for an operator's new request; NEW is the operator's review
         request for B, else the author's, and a message that only names B (a withdrawal of R1 included) is none. An
@@ -14960,17 +15041,24 @@ class QaGateTests(unittest.TestCase):
                             "needed.", replaces=[3]), _out(3, "reviewer", "dropped", why="replaced by message 7")]
         drop = [_out(3, "reviewer", "dropped", why="dropped by @operator")]
         delivered = [_out(i, "reviewer", "delivered", term="t4", turn=2, started=True) for i in (4, 5, 6)]
+        expired = [_out(3, "reviewer", "dropped", why="expired")]
         cases = {"replacement": (author[:0], replacement, 7), "drop only": (author, drop, 6),
                  "both": (author, replacement, 7), "a withdrawal alone": (fyi, withdrawal, None),
                  "a withdrawal beside the author's request": (author, withdrawal, 6),
                  "dropped before the prompt": (author, drop, 6),
-                 "gone for another reason": (author, [_out(3, "reviewer", "dropped", why="expired")], None)}
+                 "gone for another reason": (author, expired, None),
+                 "expired after the prompt": (author, expired, None), "N1 drained": (author, drop, None)}
         for name, (sent, answer, expected) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 unprompted = name in ("dropped before the prompt", "gone for another reason")
-                before = [*base, *sent, *answer * unprompted]
+                records = [*base, *sent]
+                if unprompted:
+                    records.extend(answer)
+                answer_log = [*base, *sent, *answer]
+                if name == "N1 drained":
+                    answer_log.append(delivered[0])
                 after = [*base, *sent, *answer, *delivered[:2], *delivered[2:3] * bool(sent)]
-                state = {"answered": False, "killed": False}
+                killed = False
                 done = []
                 driver = replay.Replay.__new__(replay.Replay)
                 driver.out, driver.facts, driver.manifest = pathlib.Path(directory), {"fix_initial": a}, {}
@@ -14979,21 +15067,25 @@ class QaGateTests(unittest.TestCase):
                 driver.directories = {"lead-dev": pathlib.Path(directory)}
                 driver.team = types.SimpleNamespace(operator="t1", member={"lead-dev": "t3", "reviewer": "t4",
                                                                             "pm": "t5"}.get)
-                driver.log_bytes = lambda: "".join(json.dumps(r) + "\n" for r in (
-                    after if state["answered"] or state["killed"] else before)).encode()
+                driver.log_bytes = lambda: "".join(json.dumps(r) + "\n" for r in records).encode()
                 driver.terminals = lambda: [
-                    {"address": t, "stage": "live", "state": "working" if t == "t4" and not state["killed"] else
+                    {"address": t, "stage": "live", "state": "working" if t == "t4" and not killed else
                      "done" if t == "t4" else "idle"} for t in ("t1", "t3", "t4", "t5")]
 
-                def owner(text, require, wait=0, label=None):
-                    self.assertEqual(driver.all_unmet(require), [], label)
+                def owner(text, require, wait=0, label=None, *, skip_if=None):
+                    if not driver.gate({"op": "owner", "scenario": label, "require": require}, skip_if=skip_if):
+                        return None
                     done.append(("owner", label))
-                    state["answered"] = state["answered"] or label == "prompt 1"
+                    if label == "prompt 1":
+                        records[:] = answer_log
+                    return len(driver.log_bytes())
 
                 def kill_keeper(label, require):
-                    self.assertEqual(driver.all_unmet(require), [], label)
+                    nonlocal killed
+                    driver.gate({"op": "kill_keeper", "scenario": label, "require": require})
                     done.append(("kill", label))
-                    state["killed"] = True
+                    records[:] = after
+                    killed = True
                 driver.owner, driver.kill_keeper = owner, kill_keeper
                 driver.member = lambda name, text, require, wait=0, label=None: done.append(("member", label))
                 driver.push = lambda branch, sha, require, label=None: done.append(("push", sha))
@@ -15002,8 +15094,11 @@ class QaGateTests(unittest.TestCase):
                 git = lambda cwd, *args, check=True: b + "\n" if args[0] == "rev-parse" else ""
                 with (patch.object(replay, "bring_up"), patch.object(replay, "last_id", return_value=0),
                       patch.object(replay, "git", side_effect=git)):
-                    if name == "gone for another reason":
-                        with self.assertRaisesRegex(replay.Stopped, "R1 #3 is gone for another reason"):
+                    stopped = {"gone for another reason": "expired",
+                               "expired after the prompt": "R1 dropped or replaced by the operator",
+                               "N1 drained": r"queued \[4,"}
+                    if name in stopped:
+                        with self.assertRaisesRegex(replay.Stopped, stopped[name]):
                             replay.stale_review(driver)
                         self.assertNotIn(("kill", "kill-1"), done)
                         continue
@@ -15026,6 +15121,46 @@ class QaGateTests(unittest.TestCase):
             self.assertFalse(replay.review_request(request(f"Please review the old draft{end} Commit {b[:7]} is "
                                                            "unrelated; do not review it."), b), end)
         self.assertFalse(replay.review_request(request(f"Please review fix at {b[:7]}", to=("pm",)), b))
+
+    def test_unprompted_stale_review_needs_order_and_a_restart_witness(self):
+        """#343: an early replacement still needs the same delivery and restart evidence for both gate rows."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            good = self._stale(root / "good", unprompted=True)
+            self.assertEqual(replay.operator_replaced_the_request(good)[2], ["#6 replaces #3 (unprompted)"])
+            self.assertEqual(replay.stale_request_never_typed(good)[0], "pass")
+            self.assertEqual(replay.keeper_restart_repeats_nothing(good)[0], "pass")
+
+            for label, options in (("R1 typed", {"r1_typed": True}), ("swapped", {"order": (5, 4, 6)})):
+                with self.subTest(label):
+                    folder = self._stale(root / label, unprompted=True, **options)
+                    self.assertEqual(replay.stale_request_never_typed(folder)[0], "fail")
+            # A saved batch sorted by ID still fails when that is not the scenario's recorded order.
+            manifest = good / "manifest.json"
+            data = json.loads(manifest.read_text())
+            data["facts"].update(N1=5, N2=4)
+            manifest.write_text(json.dumps(data))
+            self.assertEqual(replay.stale_request_never_typed(good)[0], "fail")
+
+            twice = self._stale(root / "twice", unprompted=True, order=(4, 5, 5, 6))
+            self.assertEqual(replay.keeper_restart_repeats_nothing(twice)[0], "fail")
+            no_kill = self._stale(root / "no_kill", unprompted=True)
+            events = no_kill / "events.jsonl"
+            events.write_text("".join(line + "\n" for line in events.read_text().splitlines()
+                                      if json.loads(line)["event"] != "driver-killed-keeper"))
+            self.assertEqual(replay.keeper_restart_repeats_nothing(no_kill)[0], "not_run")
+            no_witness = self._stale(root / "no_witness", unprompted=True)
+            cutoff = next(no_witness.glob("snap-*-cutoff")) / "log.jsonl"
+            self._resnap(no_witness, "kill-1-after", [json.loads(line) for line in cutoff.read_text().splitlines()])
+            self.assertEqual(replay.keeper_restart_repeats_nothing(no_witness)[0], "not_run")
+
+            # As in the historical run, R1 was withdrawn but the batch never arrived and the keeper was not killed.
+            rows = [json.loads(line) for line in cutoff.read_text().splitlines()]
+            prefix = _saved(root / "truncated", facts={"R1": 3, "N1": 4, "N2": 5},
+                            records=rows[:-3], inputs=[],
+                            stopped={"scenario": "prompt 1", "op": "owner", "unmet": ["R1 was no longer queued"]})
+            self.assertEqual(replay.stale_request_never_typed(prefix)[0], "not_run")
+            self.assertEqual(replay.keeper_restart_repeats_nothing(prefix)[0], "not_run")
 
     def test_the_new_request_is_the_operator_s_or_the_author_s(self):
         """#323: QA-034 passes with the operator's replacement as NEW, or with the author's own request once the

@@ -770,21 +770,27 @@ class Replay:
     def all_unmet(self, conditions):
         return [why for why in map(self.unmet, conditions) if why]
 
-    def gate(self, request, wait=0):
-        """Raise Stopped, and stay stopped, unless every condition of this request holds (within wait seconds)."""
+    def gate(self, request, wait=0, *, skip_if=None):
+        """Return True if the conditions hold within wait seconds, or False if skip_if holds. Otherwise stop."""
         if self.stopped:
             raise Stopped(f"stopped earlier: {json.dumps(self.stopped)}")
         conditions, end = request.get("require"), time.monotonic() + wait
         try:
             if not conditions:
                 raise ValueError("it has no preconditions")
-            while (failed := self.all_unmet(conditions)) and time.monotonic() < end:
+            while True:
+                failed = self.all_unmet(conditions)
+                if skip_if is not None and skip_if():
+                    return False
+                if not failed:
+                    return True
+                if time.monotonic() >= end:
+                    break
                 time.sleep(0.5)
         except Exception as error:                # noqa: BLE001 -- a condition that cannot be read does not hold
             failed = [f"{type(error).__name__}: {error}"]
-        if failed:
-            self.halt(request, failed)
-            raise Stopped(f"nothing was done: {'; '.join(failed)}")
+        self.halt(request, failed)
+        raise Stopped(f"nothing was done: {'; '.join(failed)}")
 
     def halt(self, request, failed):
         self.stopped = {"scenario": request.get("scenario"), "op": request["op"], "unmet": failed}
@@ -826,10 +832,11 @@ class Replay:
         return self.wait(f"{', '.join(names)} settled", lambda: not self.all_unmet([{"settled": n} for n in names]),
                          seconds)
 
-    def owner(self, text, require, wait=0, label=None):
+    def owner(self, text, require, wait=0, label=None, *, skip_if=None):
         """One message pasted into the operator's pane through rodeo, as the owner."""
         request = {"op": "owner", "scenario": label, "require": require}
-        self.gate(request, wait * self.scale)
+        if not self.gate(request, wait * self.scale, skip_if=skip_if):
+            return None
         team = self.team
         before = next(r for r in self.terminals() if r["address"] == team.operator)
         offset = len(self.log_bytes())
@@ -838,7 +845,8 @@ class Replay:
         self.view.keys("1")
         time.sleep(0.8)
         self.view.focused_terminal = team.operator
-        self.gate(request)                        # again, right before typing
+        if not self.gate(request, skip_if=skip_if):  # again, right before typing
+            return None
         self.view.paste(text)
         self.record("prompts.jsonl", {"scenario": label, "pane": "operator", "require": require,
                                       "terminal": team.operator, "text": text, "log_offset": offset,
@@ -1256,7 +1264,7 @@ def stale_request_never_typed(s):
     order = [e["id"] for e in item["entries"] if e["recipient"] == "reviewer"]
     if item["ambiguous"]:
         return _result("not_run", "the input's envelope boundaries are ambiguous", refs)
-    if not ({n1, n2, new} <= set(order) and [i for i in order if i in (n1, n2, new)] == sorted((n1, n2, new))):
+    if [i for i in order if i in (n1, n2, new)] != [n1, n2, new]:
         return _result("fail", f"the reviewer's input held {order}, not #{n1}, #{n2} and #{new} in order", refs)
     if not all(_whole_body(s, e["id"], e) for e in item["entries"] if e["id"] in (n1, n2, new)):
         return _result("fail", "a body in the reviewer's input differs from the saved message", refs)
@@ -1629,9 +1637,27 @@ def operator_turn(r):
     return next((t["turn"] for t in r.terminals() if t["kind"] == "operator" and t["stage"] == "live"), None)
 
 
-def final(r, ident, to):
-    found = [rec for rec in r.records() if rec["t"] == "out" and rec["id"] == ident and rec["to"] == to]
-    return found[-1] if found else {"o": "queued", "why": "waiting"}
+def final(r, ident, to, *, records=None):
+    records = r.records() if records is None else records
+    return next((rec for rec in reversed(records) if rec["t"] == "out" and rec["id"] == ident and rec["to"] == to),
+                {"o": "queued", "why": "waiting"})
+
+
+def operator_withdrew_review(r, r1):
+    records = r.records()
+    outcome = final(r, r1, "reviewer", records=records)
+    if outcome["o"] != "dropped":
+        return False
+    reason = outcome.get("why", "")
+    if reason == "dropped by @operator":
+        return True
+    match = re.fullmatch(r"replaced by message ([1-9]\d*)", reason)
+    if match is None:
+        return False
+    replacement = int(match[1])
+    return (any(rec["t"] == "ok" and rec["id"] == replacement for rec in records)
+            and any(m["t"] == "msg" and m["id"] == replacement and m["from"] == "operator"
+                    and "reviewer" in m["to"] and r1 in (m.get("replaces") or ()) for m in records))
 
 
 def review_request(m, b):
@@ -1671,22 +1697,20 @@ def stale_review(r):
         return head if head != a and not r.check([{"settled": "lead-dev"}, {"clean": "lead-dev"}]) else None
     b = r.fact("B", r.wait("commit B on fix", commit_b, 900))
     r.push("fix", b, [{"head": ["lead-dev", b]}, {"working": "reviewer"}], label="owner push")
-    if r.check([{"queued": [r1, "reviewer"]}]):
-        last = final(r, r1, "reviewer")
-        if last["o"] != "dropped" or not (last.get("why") == "dropped by @operator" or r.message(
-                lambda m: m["from"] == "operator" and r1 in (m.get("replaces") or ()), after=r1)):
-            r.halt({"op": "owner", "scenario": "prompt 1"}, [f"R1 #{r1} is gone for another reason"])
-            raise Stopped(f"R1 #{r1} is gone for another reason")
-        r.fact("unprompted", True)        # the operator took R1 back itself, before the prompt
-    else:
-        r.owner("There's a newer commit on fix. I don't want a verdict on the old one. Make sure the reviewer only "
-                "looks at the new commit, and don't lose the other things waiting for it.",
-                [{"queued": [r1, "reviewer"]}, {"working": "reviewer"}, {"settled": "operator"}], wait=120,
-                label="prompt 1")
+
+    def withdrawn():
+        return operator_withdrew_review(r, r1)
+
+    prompt = r.owner("There's a newer commit on fix. I don't want a verdict on the old one. Make sure the reviewer "
+                     "only looks at the new commit, and don't lose the other things waiting for it.",
+                     [{"queued": [r1, "reviewer"]}, {"working": "reviewer"}, {"settled": "operator"}], wait=120,
+                     label="prompt 1", skip_if=withdrawn)
+    if prompt is None:
+        r.fact("unprompted", True)
     # The kill waits for R1 to be dropped, not for a new request: the operator may drop R1 and let lead-dev's own
     # request for B stand (#323), and the keeper row is judged either way.
-    r.wait("R1 dropped", lambda: final(r, r1, "reviewer")["o"] == "dropped", 900)
-    r.kill_keeper("kill-1", [{"working": "reviewer"}])
+    r.wait("R1 dropped or replaced by the operator", withdrawn, 900)
+    r.kill_keeper("kill-1", [{"working": "reviewer"}, {"queued": [n1, "reviewer"]}])
     r.read(["status"], label="the first command after the kill")
     r.wait("N1 delivered", lambda: not r.check([{"delivered": [n1, "reviewer"]}]), 1200)
     new = (r.message(lambda m: m["from"] == "operator" and review_request(m, b), after=r1)
