@@ -32,7 +32,7 @@ Use `factory.py say` for every team message. Members send private drafts with `-
 |---|---|
 | `setup` | Read [cmd_setup.md](references/cmd_setup.md) to form or change the team. |
 | `up` | Start or resume the team. For unfinished work, [reconcile before assigning](references/cmd_continue.md#reconcile-before-assigning). |
-| `down` | `factory.py down [names]` stops the named members or all configured members. If it reports a removed member still running, use the named terminal to stop it. |
+| `down` | `factory.py down [names]` stops the named members or all enabled members. If it reports a disabled member still running, use `down NAME`. For a removed member, use the named terminal to stop it. |
 | `status` | `factory.py status` shows members, pending messages, the keeper and the operator. See [messages and status](references/leading.md#messages-and-status). |
 | `brief` | `factory.py brief` previews the team brief and `factory.py brief NAME` previews a member's instructions. `factory.py brief --send NAME` sends the brief to a running member. |
 | `say` | `factory.py say NAME --file PATH`. Separate recipients with spaces or commas. `all` selects other live members. The operator can pass quoted text in place of the file. |
@@ -58,3 +58,5 @@ Read the [leading guide](references/leading.md) before assigning the first task.
 Exit 2 gives the reason the launch was refused or failed preflight. Resolve it before retrying and keep the owner's chosen harnesses, models and thinking. Exit 3 names a member that failed to start, get ready or receive its brief. Follow its recovery command. If a trust prompt remains, ask the owner to answer it in the member's pane. Do not press keys there. For agy, [compare and restore saved trust entries](https://github.com/pkieltyka/factory/blob/master/docs/getting-started.md#launch) after the owner accepts. Then run the printed `brief --send NAME` command.
 
 Add members in `factory.toml` using the role's next name and an explicit harness and model. Set `role` for numbered names. Run `check` and `up NAME`. For changed settings, run `down NAME` and then `up NAME`. Keep member names stable.
+
+To take a member off the team and keep its entry, set `disabled = true` in its table and run `down NAME`. Remove the line and run `up NAME` to bring it back with its conversation.

@@ -36,7 +36,7 @@ def find_team(args) -> tuple[Config, pathlib.Path | None, dict | None]
 | `brief` | `[NAME]` | no | anyone | 0 |
 | `brief --send` | `[all | names…]` | yes | operator | 0; 1 a brief not `delivered`; 2 refused |
 | `up` | `[names…] [--fresh] [--timeout S]` | yes | operator pane | 0; 2 refused, preflight failed or the team lock is held (nothing changed); 3 a member not started, not ready or not briefed |
-| `down` | `[names…] [--cancel]` | yes | operator | 0; 1 a member could not be stopped or a removed member is still running after shutdown; 2 refused or the team lock is held |
+| `down` | `[names…] [--cancel]` | yes | operator | 0; 1 a member could not be stopped or a removed or disabled member is still running after shutdown; 2 refused or the team lock is held |
 | `status` | | yes | anyone | 0; 2 `hc` unreachable |
 | `say` | `NAME [NAME…] (--file PATH | TEXT) [--replaces N]… [--needs-reply] [--reply-to N]… [--no-wake]` | yes | operator or member | 0; 1; 2 (below) |
 | `cancel` | `NAME [TEXT | --file PATH]` | yes | operator pane | 0 the turn ended or the member was not working, and the notice is delivered or waiting; 1 otherwise; 2 refused (nothing held) |
@@ -62,6 +62,8 @@ Refusals exit 2 and print `nothing sent: <reason>`. A storage failure has the di
 | no `HC_TERMINAL_ID`, or the terminal has no team labels, or its kind is `operator-lost` | `run up first` |
 | the caller is the keeper | `the keeper cannot send` |
 | the caller is a member no longer configured | `NAME is no longer in factory.toml` |
+| the caller is a disabled member | `@NAME is disabled in factory.toml` with the flag and how to enable it. Capture its session ID before refusing. |
+| a recipient is a disabled member | the same refusal, naming the recipient |
 | a name is not the operator's or a configured member's | `NAME is not on the team (members: …)` |
 | a name is the sender | `choose another teammate as the recipient` |
 | a named member's state is `not started` | `NAME is not running` |

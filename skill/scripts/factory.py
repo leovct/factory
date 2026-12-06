@@ -506,6 +506,11 @@ class Config:
                                  f" @{role}; more of that role are @{role}-2, @{role}-3, ... (32 characters at most)")
             if m.get("harness") not in TABLE:
                 raise SystemExit(f"{self.conf_file}: member {name!r} needs `harness`, one of: {', '.join(TABLE)}")
+            if type(m.get("disabled", False)) is not bool:
+                raise SystemExit(f"{self.conf_file}: member {name!r}: `disabled` must be true or false")
+        # A disabled member keeps its table, its name and its saved conversation, and is not on the team (#265).
+        self.disabled = {name: m for name, m in self.members.items() if m.get("disabled")}
+        self.members = {name: m for name, m in self.members.items() if name not in self.disabled}
 
 
     @property
@@ -527,7 +532,7 @@ class Config:
 def plan(cfg, name, state=None):
     """A member's settings from factory.toml, before availability checks. state: the team's state directory, when
     known; without it the paths are None and previews show placeholders."""
-    m = cfg.members[name]
+    m = cfg.members.get(name) or cfg.disabled[name]     # a disabled member's settings still reserve its worktree
     role = m.get("role", name)
     meta, _ = cfg.roles[role]
     permissions = m.get("permissions") or cfg.team.get("permissions") or "full"
@@ -4044,12 +4049,15 @@ def cmd_say(args):
     if kind not in ("member", "operator") or not isinstance(sender, str) or not sender:
         refuse("run up first")
     operator = cfg.operator["name"]
-    if kind == "member" and sender not in cfg.members:
-        refuse(f"@{sender} is no longer in factory.toml")
     if kind == "member":   # before anything else can refuse: a refused say still saves the session (§3)
+        disabled = sender in cfg.disabled
+        if sender not in cfg.members and not disabled:
+            refuse(f"@{sender} is no longer in factory.toml")
         warning = record_session(cfg, state, sender, me["address"], model=labels.get("factory.model"))
         if warning:
             print(warning, file=sys.stderr)
+        if disabled:
+            refuse(disabled_note(sender))
     names = list(dict.fromkeys(name.lstrip("@") for name in re.findall(r"[^,\s]+", " ".join(args.to))))
     try:
         view = team_view(hc, labels["factory.team"])
@@ -4062,6 +4070,8 @@ def cmd_say(args):
     if not names:
         refuse("give a recipient")
     for name in names:
+        if name in cfg.disabled:
+            refuse(disabled_note(name))
         if name != operator and name not in cfg.members:
             refuse(f"@{name} is not on the team (members: {', '.join(cfg.members)})")
         if name == sender:
@@ -4344,7 +4354,7 @@ class Checker:
                           f"Inspect it with the owner, or set `worktree_dir` in {CONF}.")
 
         pin = self.cfg.members[p["name"]].get("worktree")
-        for name, settings in self.cfg.members.items():
+        for name, settings in (*self.cfg.members.items(), *self.cfg.disabled.items()):   # disabled: still reserved
             if name == p["name"] or not settings.get("worktree"):
                 continue
             if isinstance(pin, str) and settings["worktree"] == pin:
@@ -4774,7 +4784,7 @@ def _member_model(m):
 def record_session(cfg, state, member, term, environ=os.environ, model=None):
     """Called by say for a member: save the harness's session_env value when it should, with the model its
     terminal was launched with (its factory.model label). -> a warning or None."""
-    m = cfg.members[member]
+    m = cfg.members.get(member) or cfg.disabled[member]
     harness, t = m["harness"], TABLE[m["harness"]]
     value = environ.get(t["session_env"]) if t.get("session_env") else None
     if not value or not SESSION_VALUE.fullmatch(value):
@@ -5288,10 +5298,16 @@ def cfg_of(args, require=True):
     return Config(pathlib.Path(args.cwd or os.getcwd()), require)
 
 
-def selected_names(cfg, names):
-    """The named members, or every member in factory.toml."""
+def disabled_note(name):
+    return f"@{name} is disabled in {CONF} (`disabled = true`): it is not on the team until that line is removed"
+
+
+def selected_names(cfg, names, off=False):
+    """The named members, or every member of the team. off: a disabled member may be named too (down)."""
     names = [n.lstrip("@") for n in names] or list(cfg.members)
-    strangers = [n for n in names if n not in cfg.members]
+    if not off and (disabled := [n for n in names if n in cfg.disabled]):
+        raise SystemExit(". ".join(disabled_note(n) for n in disabled) + ".")
+    strangers = [n for n in names if n not in cfg.members and n not in cfg.disabled]
     if strangers:
         raise SystemExit(f"{', '.join(strangers)}: not a member in {CONF} (members: {', '.join(cfg.members)})."
                          f" To add a member, add its table to {CONF}.")
@@ -5514,6 +5530,8 @@ def cmd_cancel(args):
     """Stop a member's turn, hold its queue and tell it to report and wait (#244, plan B §5.3)."""
     hc, cfg, state, team = _team_command(args, "cancel")
     name = args.name.lstrip("@")
+    if name in cfg.disabled:
+        stop_with(disabled_note(name))
     if name not in cfg.members:
         stop_with(f"@{name} is not on the team (members: {', '.join(cfg.members)})")
     lock = lifecycle_lock(state)
@@ -5838,7 +5856,7 @@ def settle_launches(cfg, state, hc, view, box):
     """Save the launch facts owed by live or finished members. Return unsaved members and warning lines."""
     failed, warnings = {}, []
     briefed = box.briefed()
-    for name in cfg.members:
+    for name in (*cfg.members, *cfg.disabled):       # a disabled member's conversation is kept too (#265)
         record = view.terminal(name) or view.finished(name)
         raw = record["labels"].get("factory.launch") if record else None
         if not raw:
@@ -5968,10 +5986,17 @@ def _remove_record(hc, record):
             print(f"warning: could not remove {record['address']}: {error}", file=sys.stderr)
 
 
+def report_disabled_running(cfg, view):
+    """up never stops a disabled member silently: it names each one that still runs, and the command (#265)."""
+    for name in cfg.disabled:
+        if view.terminal(name) is not None:
+            print(f"@{name} is disabled in {CONF} but still running: stop it with {factory_command('down', name)}")
+
+
 def cmd_up(args):
     cfg = cfg_of(args)
     names = selected_names(cfg, args.names)
-    if not names:
+    if not names and not cfg.disabled:
         raise SystemExit(f"no members in {CONF}; add one, then run `{factory_command('up')}`")
     if args.timeout <= 0:
         stop_with("--timeout must be a positive number of seconds")
@@ -5979,6 +6004,12 @@ def cmd_up(args):
     if not me_id:
         stop_with("run the operator inside an hc terminal, such as a rodeo pane")
     hc, team, operator = Hc(), team_key(cfg.root), cfg.operator["name"]
+    if not names:                                    # every member is disabled: look, and start nothing (#265)
+        try:
+            report_disabled_running(cfg, team_view(hc, team))
+        except (HcDown, HcError) as error:
+            stop_with(f"hc is not reachable: {error}")
+        stop_with(f"every member in {CONF} is disabled; nothing was started")
     try:
         state = state_for(cfg, hc)
     except HcDown as error:
@@ -6027,6 +6058,7 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
     if running:
         print("already running: " + ", ".join("@" + n for n in running)
               + (" (--fresh starts only members that are not running)" if args.fresh else ""))
+    report_disabled_running(cfg, view)
     plans = checked(cfg, [plan(cfg, n, state) for n in targets]) if targets else []
     # Preflight passed: from here on up changes things.
     mark_operator(cfg, hc, team, me, view, state)
@@ -6244,7 +6276,7 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
 
 def cmd_down(args):
     hc, cfg, state, team = _team_command(args, "down")
-    names = selected_names(cfg, args.names)
+    names = selected_names(cfg, args.names, off=True)
     lock = lifecycle_lock(state)
     try:
         if getattr(args, "cancel", False):           # #244: hold first, so nothing ordinary reaches them later
@@ -6384,8 +6416,12 @@ def _down(cfg, hc, team, state, names):
         for record in members:
             if record["state"] == "live":
                 name, address = record["labels"].get("factory.member"), record["address"]
-                print(f"@{name} ({address}) is still running outside factory.toml. Run hc kill {address} to stop it.",
-                      file=sys.stderr)
+                if name in cfg.disabled:
+                    print(f"@{name} ({address}) is disabled in {CONF} but still running. Run"
+                          f" {factory_command('down', name)} to stop it.", file=sys.stderr)
+                else:
+                    print(f"@{name} ({address}) is still running outside factory.toml. Run hc kill {address} to stop"
+                          " it.", file=sys.stderr)
                 code = 1
         try:
             update_team(state, up=False)
@@ -6447,6 +6483,11 @@ def cmd_status(args):
                      str(live["turn"]) if live else "", (live or finished or {}).get("address", "")))
     print_table(rows)
     print(f"@{operator}'s row is from factory.toml; Factory cannot see what its pane runs.")   # #277
+    if cfg.disabled:                                 # they exist, and are off (#265)
+        running = [n for n in cfg.disabled if view.terminal(n) is not None]
+        print(f"disabled in {CONF}: " + ", ".join("@" + n for n in cfg.disabled)
+              + (f". Still running: {', '.join('@' + n for n in running)}; stop with {factory_command('down', *running)}"
+                 if running else ""))
     for name in cfg.members:
         if view.state(name) == "gone":
             print(interrupted_line(name, view.terminal(name) or view.finished(name), box))

@@ -1704,6 +1704,13 @@ class WorktreeTests(unittest.TestCase):
             refused = e.run("check", "lead-dev", check=False)
             self.assertEqual(refused.returncode, 2)
             self.assertIn("@backend-dev's reserved worktree", refused.stdout)
+            e.write_brief(formation({
+                "lead-dev": {**CATALOG_MEMBERS["lead-dev"], "worktree": True},
+                "backend-dev": {**CATALOG_MEMBERS["backend-dev"], "worktree": True, "disabled": True},
+            }))
+            refused = e.run("check", "lead-dev", check=False)
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn("@backend-dev's reserved worktree", refused.stdout)
 
     def test_launch_rechecks_registration_after_same_repo_git_pointer_changes(self):
         with Env(self.REUSABLE, git=True) as e:
@@ -4094,6 +4101,132 @@ class TeamCommandTests(TeamCase):
     def mutations(self):
         changes = ("terminal.run", "terminal.label", "terminal.kill", "terminal.rm", "doc.set")
         return [c for c in self.fake.received() if c.get("method") in changes]
+
+    def test_a_disabled_member_is_off_the_team_until_enabled_again(self):
+        members = {n: CATALOG_MEMBERS[n].copy() for n in ("lead-dev", "reviewer")}
+        self.env.write_brief(formation(members))
+        code, out, err = self.cmd(self.operator, "up")
+        self.assertEqual(code, 0, out + err)
+        terms = self.member_terms()
+        reviewer = terms["reviewer"]
+        entry = factory.saved_sessions(self.state_dir)[0]["reviewer"]
+        self.assertEqual((entry["how"], entry["value"]), ("new", None))
+        members["reviewer"]["disabled"] = True
+        self.env.write_brief(formation(members))
+
+        code, out, err = self.cmd(self.operator, "up")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("already running: @lead-dev", out)
+        self.assertIn(f"@reviewer is disabled in factory.toml but still running: stop it with {CMD('down', 'reviewer')}", out)
+        self.assertEqual(self.member_terms(), terms)
+        code, out, err = self.cmd(self.operator, "status")
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(any(line.startswith("@reviewer") for line in out.splitlines()), out)
+        self.assertIn(f"disabled in factory.toml: @reviewer. Still running: @reviewer; stop with {CMD('down', 'reviewer')}", out)
+
+        before = self.log.path.read_bytes()
+        refusal = "@reviewer is disabled in factory.toml (`disabled = true`): it is not on the team until that line is removed"
+        for argv in (("up", "reviewer"), ("check", "reviewer"), ("brief", "reviewer"),
+                     ("brief", "--send", "reviewer"), ("cancel", "reviewer"),
+                     ("say", "reviewer", "message"), ("say", "lead-dev", "reviewer", "message")):
+            with self.subTest(argv=argv):
+                code, out, err = self.cmd(self.operator, *argv)
+                if argv[0] in ("say", "cancel"):
+                    self.assertEqual(code, 2, out + err)
+                else:
+                    self.assertEqual(code, refusal + ".")   # SystemExit with a string reports exit 1
+                self.assertIn(refusal, str(code) + err)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "saved-review"}):
+            self.assertEqual(self.say(reviewer, "operator", "message"), (2, "", f"nothing sent: {refusal}\n"))
+        self.assertEqual(self.log.path.read_bytes(), before)
+        entry = factory.saved_sessions(self.state_dir)[0]["reviewer"]
+        self.assertEqual((entry["how"], entry["value"]), ("env", "saved-review"))
+
+        wait = factory.wait_outcomes
+
+        def deliver(log, ident, recipients, offset, timeout):
+            self.deliver()
+            return wait(log, ident, recipients, offset, timeout=0)
+
+        with patch.object(factory, "wait_outcomes", deliver):
+            code, out, err = self.say(self.operator, "all", "team update")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("@lead-dev: delivered", out)
+        self.assertNotIn("@reviewer", out)
+        for command in ("check", "brief"):
+            code, out, err = self.cmd(self.operator, command)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("lead-dev", out)
+            self.assertNotIn("reviewer", out)
+        code, out, err = self.cmd(self.operator, "brief", "--send", "all")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("@lead-dev: brief", out)
+        self.assertNotIn("@reviewer", out)
+
+        waiting = self.add("reviewer", "waiting before down")
+        code, out, err = self.cmd(self.operator, "down", "reviewer")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("stopped @reviewer", out)
+        self.assertEqual(self.member_terms(), {"lead-dev": terms["lead-dev"]})
+        self.assertEqual(self.outcome(waiting, "reviewer")["o"], "dropped")
+        code, out, err = self.cmd(self.operator, "status")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("disabled in factory.toml: @reviewer", out.splitlines())
+        code, out, err = self.cmd(self.operator, "up")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("reviewer", out + err)
+
+        del members["reviewer"]["disabled"]
+        self.env.write_brief(formation(members))
+        code, out, err = self.cmd(self.operator, "up", "reviewer")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("resumed @reviewer", out)
+        self.assertEqual(factory.saved_sessions(self.state_dir)[0]["reviewer"]["value"], "saved-review")
+
+    def test_up_with_every_member_disabled_starts_nothing(self):
+        reviewer = CATALOG_MEMBERS["reviewer"]
+        self.env.write_brief(formation({"reviewer": reviewer}))
+        code, out, err = self.cmd(self.operator, "up")
+        self.assertEqual(code, 0, out + err)
+        terms = self.member_terms()
+        self.env.write_brief(formation({"reviewer": {**reviewer, "disabled": True}}))
+        expected = "every member in factory.toml is disabled; nothing was started\n"
+
+        before = self.mutations()
+        code, out, err = self.cmd(self.operator, "up")
+        self.assertEqual((code, err), (2, expected))
+        self.assertIn(f"@reviewer is disabled in factory.toml but still running: stop it with {CMD('down', 'reviewer')}", out)
+        self.assertEqual(self.member_terms(), terms)
+        self.assertEqual(self.mutations(), before)
+
+        code, out, err = self.cmd(self.operator, "down", "reviewer")
+        self.assertEqual(code, 0, out + err)
+        before = self.mutations()
+        self.assertEqual(self.cmd(self.operator, "up"), (2, "", expected))
+        self.assertEqual(self.member_terms(), {})
+        self.assertEqual(self.mutations(), before)
+
+        self.env.write_brief(formation({}, operator={"harness": "claude"}))
+        code, _, _ = self.cmd(self.operator, "up")
+        self.assertIn("no members in factory.toml; add one", code)
+
+    def test_down_reports_a_disabled_member_that_still_runs(self):
+        members = {n: CATALOG_MEMBERS[n].copy() for n in ("lead-dev", "reviewer")}
+        self.env.write_brief(formation(members))
+        code, out, err = self.cmd(self.operator, "up")
+        self.assertEqual(code, 0, out + err)
+        reviewer = self.member_terms()["reviewer"]
+        members["reviewer"]["disabled"] = True
+        self.env.write_brief(formation(members))
+
+        code, out, err = self.cmd(self.operator, "down")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn(f"@reviewer ({reviewer}) is disabled in factory.toml but still running. Run"
+                      f" {CMD('down', 'reviewer')} to stop it.", err)
+        self.assertEqual(self.member_terms(), {"reviewer": reviewer})
+        code, out, err = self.cmd(self.operator, "down", "reviewer")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.member_terms(), {})
 
     def test_up_starts_briefs_and_saves_each_launch(self):
         code, out, err = self.cmd(self.operator, "up", "lead-dev", "frontend-dev")
@@ -12112,6 +12245,24 @@ class ConfigTests(unittest.TestCase):
     def test_new_keys_default(self):
         cfg = self.load_config("")
         self.assertEqual((cfg.quiet_grace, cfg.ready_check, cfg.ready_every), (120, None, 300))
+
+    def test_a_disabled_member_keeps_its_table_and_name(self):
+        settings = ('[members.lead-dev]\nharness = "codex"\n'
+                    '[members.lead-dev-2]\nrole = "lead-dev"\nharness = "codex"\n')
+        cfg = self.load_config(settings + "disabled = true\n")
+        self.assertEqual(list(cfg.members), ["lead-dev"])
+        self.assertEqual(list(cfg.disabled), ["lead-dev-2"])
+        self.assertEqual(cfg.team["members"]["lead-dev-2"], cfg.disabled["lead-dev-2"])
+        cfg = self.load_config(settings + "disabled = false\n")
+        self.assertEqual(list(cfg.members), ["lead-dev", "lead-dev-2"])
+        self.assertEqual(cfg.disabled, {})
+        for value in ('"true"', "1"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, r"member 'lead-dev-2': `disabled` must be true or false"):
+                self.load_config(settings + f"disabled = {value}\n")
+        with self.assertRaisesRegex(SystemExit, "not a member's name"):
+            self.load_config('[operator]\nname = "lead-dev-2"\n' + settings + "disabled = true\n")
+        with self.assertRaisesRegex(SystemExit, r"member 'lead-dev-2' needs `harness`"):
+            self.load_config('[members.lead-dev-2]\nrole = "lead-dev"\ndisabled = true\n')
 
     def test_new_keys_accepted(self):
         cfg = self.load_config('quiet_grace = 30\nready_check = "printf todo"\nready_check_every = 60\n')
