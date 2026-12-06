@@ -3415,9 +3415,18 @@ def _subject(team, role):
     return team.operator if role == "operator" else team.member("lead-dev")
 
 
-def _ask(team, role, text):
+def _ask(team, role, text, view=None):
     """Deliver a request to the subject the way Factory does: say from the operator to the member, or the
-    member's own say to the operator."""
+    member's own say to the operator. With a view, a real member gets it from the owner instead, typed in its
+    own pane: the member rule (#329) lets it use its question tool only when the user asks for it there."""
+    if role == "member" and view is not None and team.real:
+        view.keys("ctrl+b")
+        time.sleep(0.2)
+        view.keys("1")
+        time.sleep(0.8)
+        view.focus("@lead-dev")
+        view.type(text)
+        return view.keys("enter")
     if role == "member":
         return team.call("say", "lead-dev", text, timeout=60)
     return _member_says(team, text)
@@ -3747,7 +3756,7 @@ def _case_7_pending_restart(run, role, harness, adapter_class):
         subject = _subject(team, role)
         recipient = "operator" if role == "operator" else "lead-dev"
         view = _rodeo(team, ["operator", "team"] if role == "operator" else ["team", "@lead-dev"])   # before faults
-        _ask(team, role, team.adapter.blocked_request())
+        _ask(team, role, team.adapter.blocked_request(), view)
         if not team.until(lambda: team.state(subject) == "blocked", 300):
             run.row(7, "pending-restart", role, harness, "not_run", "case 7 pending-restart",
                     reason=f"the {recipient} never reported blocked (last {team.state(subject)})")

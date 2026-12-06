@@ -10749,6 +10749,80 @@ class StartMemberTests(unittest.TestCase):
         self.assertTrue(run["no_parent"])
         self.assertFalse(any(k.startswith("herdr.") for k in record["labels"]))
 
+    def test_a_claude_member_is_launched_without_its_question_tool(self):
+        """#329: a member's question goes to the operator. The switch is in the member's own launch command."""
+        name = next(n for n, m in self.cfg.members.items() if m["harness"] == "claude")
+        self.start(name, {"args": ["--resume", "abc"], "resume": True})
+        run = self.fake.calls("terminal.run")[-1]["params"]
+        at = run["argv"].index("--disallowedTools")
+        self.assertEqual(run["argv"][at - 2:at + 3],      # after the session's own; an option ends the tool list
+                         ["--resume", "abc", "--disallowedTools", "AskUserQuestion", "--permission-mode"])
+        self.assertEqual(run["labels"]["factory.kind"], "member")
+        self.assertNotIn("AskUserQuestion", (self.state / f"{name}.settings.json").read_text())
+        for other in ("codex", "pi", "omp", "opencode", "agy"):      # no switch is known for the others: the rule
+            m = {"name": "x", "role": "lead-dev", "harness": other, "model": "m", "thinking": "high", "dir": "/w",
+                 "state_dir": self.state, "permissions": "full", "args": []}
+            argv, env = factory.launch_argv(m, self.state / "x.md")
+            self.assertNotIn("request_user_input", json.dumps([argv, env]), other)
+            self.assertNotIn("member_args", factory.TABLE[other], other)
+
+    def test_a_members_own_disallowed_tools_takes_the_question_tool_too(self):
+        """#329: Claude Code gets one deny option, holding every tool the owner denied and the question tool once."""
+        name = next(n for n, m in self.cfg.members.items() if m["harness"] == "claude")
+        m = factory.plan(self.cfg, name)
+        for own, merged in (
+                (["--disallowedTools", "Bash(git push:*)", "Edit", "--verbose"],
+                 ["--disallowedTools", "AskUserQuestion", "Bash(git push:*)", "Edit", "--verbose"]),
+                (["--verbose", "--disallowed-tools", "Bash(git push:*) Edit"],             # the dashed alias
+                 ["--verbose", "--disallowed-tools", "AskUserQuestion", "Bash(git push:*) Edit"]),
+                (["--add-dir", "/x", "--disallowedTools=Bash(git push:*),Write"],
+                 ["--add-dir", "/x", "--disallowedTools=Bash(git push:*),Write,AskUserQuestion"]),
+                (["--disallowed-tools="], ["--disallowed-tools=AskUserQuestion"]),
+                (["--disallowedTools", "Edit", "AskUserQuestion", "--verbose"],            # already there: unchanged
+                 ["--disallowedTools", "Edit", "AskUserQuestion", "--verbose"]),
+                (["--disallowed-tools", "AskUserQuestion Edit"], ["--disallowed-tools", "AskUserQuestion Edit"]),
+                (["--disallowedTools=AskUserQuestion,Edit"], ["--disallowedTools=AskUserQuestion,Edit"])):
+            argv, _ = factory.launch_argv({**m, "args": own}, self.state / f"{name}.md")
+            at = argv.index("--permission-mode")
+            self.assertEqual(argv[at + 2:], merged, own)                    # the member's args, after the preset
+            self.assertEqual(" ".join(argv).count("AskUserQuestion"), 1, own)
+            self.assertEqual(sum(arg.startswith(("--disallowedTools", "--disallowed-tools")) for arg in argv), 1, own)
+        flag = ["--disallowedTools", "AskUserQuestion"]
+        for own in (["--name", "disallowedTools"], ["--name", "disallowed-tools", "x"],     # another option's value
+                    ["--", "--disallowedTools", "Edit"], ["--disallowedtools", "Edit"]):     # past the options; not it
+            self.assertEqual(factory.member_args(flag, own), (flag, own), own)
+        self.assertEqual(factory.member_args([], ["--disallowedTools", "Edit"]), ([], ["--disallowedTools", "Edit"]))
+        self.assertEqual(m["args"], [])                                     # the member's own table is not changed
+
+    def test_the_operator_keeps_its_question_tool(self):
+        """#329, the owner's rule: only what Factory passes when it launches a member changes. Factory starts no
+        operator, shares only the permission presets with one, and writes nothing in a harness's own settings."""
+        self.assertEqual({h: t["member_args"] for h, t in factory.TABLE.items() if "member_args" in t},
+                         {"claude": ["--disallowedTools", "AskUserQuestion"]})
+        for harness, table in factory.TABLE.items():
+            for level, flags in table["permissions"].items():       # what an operator's launch shares with a member's
+                self.assertFalse({"--disallowedTools", "AskUserQuestion"} & set(flags), (harness, level))
+        home = pathlib.Path(self.env.env["HOME"])       # the owner's own harness settings, which no launch may touch
+        for path, text in ((".claude/settings.json", '{"permissions": {"deny": []}}\n'), (".claude.json", "{}\n"),
+                           (".codex/config.toml", "[features]\n"), (".omp/agent/config.yml", "a: 1\n")):
+            (home / path).parent.mkdir(parents=True, exist_ok=True)
+            (home / path).write_text(text)
+
+        def owned():
+            return {str(p.relative_to(home)): p.read_bytes() if p.is_file() else None for p in home.rglob("*")}
+        before = owned()
+        roots = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"), "CODEX_HOME": str(home / ".codex")}
+        with patch.dict(os.environ, roots):
+            for name in self.cfg.members:
+                self.start(name)
+        self.assertEqual(owned(), before)               # the same paths with the same bytes
+        runs = [call["params"] for call in self.fake.calls("terminal.run")]
+        self.assertEqual(sorted(run["labels"]["factory.member"] for run in runs), sorted(self.cfg.members))
+        self.assertTrue(all(run["labels"]["factory.kind"] == "member" for run in runs))      # never the operator
+        self.assertNotIn("question tool", (factory.SKILL / "SKILL.md").read_text())           # the rule is a member's
+        leading = (factory.SKILL / "references/leading.md").read_text()
+        self.assertIn("in your own pane, where your harness's question tool still works", leading)
+
     def test_files_are_private_and_rewritten_at_each_launch(self):
         name = next(n for n, m in self.cfg.members.items() if m["harness"] == "claude")
         self.start(name)
@@ -11962,10 +12036,34 @@ esac
         self.assertEqual(settings["trustedWorkspaces"], [str(work)])
         self.assertEqual(adapter.operator_argv("pi"), launches["pi"][0])            # argv-only callers
         self.assertEqual(adapter.operator_launch("pi", "openai-codex/x")[0][3], "openai-codex/x")
+        for h, (argv, env) in launches.items():      # #329: the operator keeps its question tool on every harness
+            self.assertFalse({"--disallowedTools", "AskUserQuestion"} & set(argv), h)
+            self.assertNotIn("AskUserQuestion", json.dumps(env), h)
         adapter.team.skills_exempt = ("claude",)
         self.assertEqual(adapter.operator_launch("claude")[0][:2], ["/bin/claude", "--model"])
         self.assertEqual(live.operator_model_selected("agy", "gemini-4-neon"), "gemini-4-neon-high")   # the evidence
         self.assertEqual(live.operator_model_selected("pi", "openai-codex/x"), "openai-codex/x")
+
+    def test_a_real_member_is_asked_to_block_by_the_owner_in_its_own_pane(self):
+        """#329: a member uses its question tool only when the user asks in its pane, so QA-059's request is typed
+        there. Fake agents and an operator subject keep the say."""
+        import live
+        typed, said = [], []
+        view = types.SimpleNamespace(keys=lambda *k: typed.append(("keys", *k)),
+                                     type=lambda t: typed.append(("type", t)),
+                                     focus=lambda pane: typed.append(("focus", pane)))
+        team = types.SimpleNamespace(real=True, call=lambda *a, **k: said.append(a))
+        with patch.object(live.time, "sleep", lambda s: None):
+            live._ask(team, "member", "ask me", view)
+            self.assertEqual((typed[-3:], said), ([("focus", "@lead-dev"), ("type", "ask me"), ("keys", "enter")], []))
+            team.real = False
+            live._ask(team, "member", "ask me", view)
+            live._ask(types.SimpleNamespace(real=True, call=team.call), "member", "ask me")
+        self.assertEqual(said, [("say", "lead-dev", "ask me")] * 2)
+        self.assertIn("_ask(team, role, team.adapter.blocked_request(), view)",       # QA-059's case passes the view
+                      inspect.getsource(live._case_7_pending_restart))
+        request = live.RealAdapter.blocked_request(None)
+        self.assertRegex(request, r"\A[A-Za-z0-9 ,.'/-]+\Z")      # what rodeo can type key by key
 
     def test_the_handoff_judge_refuses_polling_and_an_earlier_note(self):
         """phase_10.md §2's negative controls: an operator that keeps working after the assignment, a quiet note
@@ -12682,6 +12780,19 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("Ask for a path when you have neither.", prompts["researcher"])
         self.assertIn("Ask for a path when the request names none.", prompts["designer"])
         self.assertIn("from operator or an architect", prompts["designer"])
+
+    def test_members_send_their_questions_to_the_operator(self):
+        """#329: a question asked with a harness's own tool shows only in the member's pane."""
+        with Env(formation(CATALOG_MEMBERS)) as e:
+            prompts = {name: e.run("brief", name).stdout for name in CATALOG_MEMBERS}
+        self.assertEqual(set(prompts), {p.stem for p in (factory.SKILL / "roles").glob("*.md")})
+        for name, prompt in prompts.items():
+            self.assertIn("- Never ask the user a question with your harness's own question tool, such as Codex's"
+                          " `request_user_input_async`, unless the user tells you to in this pane:", prompt, name)
+            self.assertIn("Send it to operator with `--needs-reply`, with the options and your recommendation,"
+                          " and carry on with whatever does not depend on the answer. operator answers, or asks the"
+                          " user and relays the answer. What the user asks you in this pane, answer here.",
+                          prompt, name)
 
     def test_members_learn_the_review_request_flags(self):
         """A member asking a reviewer directly is told the flags that let Factory check the branch at delivery."""
@@ -16121,7 +16232,7 @@ class LiveFlags(unittest.TestCase):
     """Harness flags drift between releases. Each installed harness's --help must still name what we pass."""
     FLAGS = {
         "claude": (["--help"], ["--model", "--effort", "--append-system-prompt", "--name", "--settings", "--permission-mode",
-                                '"auto"', '"bypassPermissions"', "--resume"]),
+                                '"auto"', '"bypassPermissions"', "--resume", "--disallowedTools"]),
         "codex": (["--help"], ["--model", "--config", "--cd", "--approve-for-me", "--add-dir",
                                "--dangerously-bypass-approvals-and-sandbox", "resume"]),
         "pi": (["--help"], ["--model", "--thinking", "--append-system-prompt", "--name", "--session", "--list-models"]),

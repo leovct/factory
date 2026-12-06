@@ -22,6 +22,8 @@
 #                (keeper.md §9)
 #   unstarted    `note`: a delivery that starts no turn may sit unsent in its input; the operator is told
 #                (keeper.md §5), or status shows it for an operator
+#   member_args  flags only a member's launch gets. The operator's harness is the owner's own: Factory never
+#                launches or configures it, and nothing here applies to it
 #   [x.permissions]  native flags per permission level. `full` (default) never stops for approval and adds no
 #                sandbox. `guarded` keeps the harness's own guard; only Claude Code and Codex have one.
 
@@ -36,6 +38,7 @@ prompt = "file"
 session_env = "CLAUDE_CODE_SESSION_ID"
 status_app = "claude-code"   # its OSC 7501 app (hc-capabilities.md)
 session_follow = true    # LC-3 and LC-12 (db85120): a sub-agent's say carries the parent's ID, so follow a switch
+member_args = ["--disallowedTools", "AskUserQuestion"]   # a member's question goes to the operator (#329)
 
 # Both questions start on "No, exit". The bypass warning is normally skipped by a setting `up` passes.
 dialogs = [["Yes, I trust this folder", ["down", "enter"]], ["Yes, I accept", ["down", "enter"]]]
@@ -54,6 +57,7 @@ session_env = "CODEX_THREAD_ID"
 deliver = "idle"   # keeper.md §9, both roles: a working Codex ignored a report typed into its turn (#173)
 session_follow = false   # LC-12 not shown yet
 dialogs = [["Trust and continue", []]]   # owner only if per-launch trust does not avoid it
+# No member_args: codex-cli 0.174.0 has no switch that removes request_user_input_async (#329). The member rule covers it.
 
 # guarded: workspace-write sandbox with automatic review. Network access lets the member reach the hc socket.
 [codex.permissions]

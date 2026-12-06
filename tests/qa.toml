@@ -634,6 +634,41 @@ source = "#322"
 by = "unit"
 test = "QualifyFrameworkTests.test_omp_qualification_checks_the_selected_model"
 
+[[check]]
+id = "QA-093"
+rule = "Every member's standing instructions send its question to the operator with --needs-reply, and allow a harness question tool only when the user asks for it in that member's pane."
+source = "#329"
+by = "unit"
+test = "ConfigTests.test_members_send_their_questions_to_the_operator"
+
+[[check]]
+id = "QA-094"
+rule = "A Claude Code member is launched without its question tool, and no other harness's launch changes."
+source = "#329"
+by = "unit"
+test = "StartMemberTests.test_a_claude_member_is_launched_without_its_question_tool"
+
+[[check]]
+id = "QA-095"
+rule = "The operator keeps its question tool: Factory starts no operator, gives none its member-only flags and writes nothing in a harness's own settings."
+source = "#329, the owner's rule"
+by = "unit"
+test = "StartMemberTests.test_the_operator_keeps_its_question_tool"
+
+[[check]]
+id = "QA-096"
+rule = "QA-059's request to block is typed by the owner in the real member's own pane, the one place the member rule allows its question tool."
+source = "#329"
+by = "unit"
+test = "QualifyFrameworkTests.test_a_real_member_is_asked_to_block_by_the_owner_in_its_own_pane"
+
+[[check]]
+id = "QA-098"
+rule = "A Claude Code member whose own args already pass --disallowedTools gets the flag once, with the question tool added to its list."
+source = "#329, the operator"
+by = "unit"
+test = "StartMemberTests.test_a_members_own_disallowed_tools_takes_the_question_tool_too"
+
 # ---------------------------------------------------------------- Agent choices (observed: reported, never gating)
 
 [[check]]

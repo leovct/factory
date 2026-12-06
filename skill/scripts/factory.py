@@ -4666,13 +4666,34 @@ CODE = {
 
 
 def launch_argv(m, prompt_file, sess=None):
-    """-> (native argv, env): the harness's own arguments with the session plan's, then the member's permission
-    level and any extra `args` from factory.toml."""
+    """-> (native argv, env): the harness's own arguments with the session plan's, then what only a member's launch
+    gets (#329), the member's permission level and any extra `args` from factory.toml."""
+    table = TABLE[m["harness"]]
     argv, env = CODE[m["harness"]].argv(m, prompt_file, sess)
-    permissions = list(TABLE[m["harness"]]["permissions"][m["permissions"]])
+    permissions = list(table["permissions"][m["permissions"]])
     if m["harness"] == "agy":
         permissions = agy_trusted(permissions, m["dir"])
-    return argv + permissions + m["args"], env
+    member_only, args = member_args(table.get("member_args", []), m["args"])
+    return argv + member_only + permissions + args, env
+
+
+def member_args(extra, args):
+    """-> (what a member's launch adds before its permission flags, the member's own args). extra is the harness's
+    `member_args`, a flag and its values. When the member's args already pass that flag, in either spelling, the
+    values join it there, so the harness gets the flag once (#329)."""
+    spellings = {extra[0], re.sub(r"(?<=[a-z])(?=[A-Z])", "-", extra[0]).lower()} if extra else set()
+    for at, arg in enumerate(args):         # exactly --disallowedTools or --disallowed-tools, as an option
+        if arg == "--":
+            break
+        flag, equals, values = arg.partition("=")
+        if flag in spellings:
+            end = next((i for i in range(at + 1, len(args)) if args[i].startswith("-")), len(args))
+            own = re.split(r"[,\s]+", values if equals else " ".join(args[at + 1:end]))
+            missing = [value for value in extra[1:] if value not in own]
+            if equals:          # --flag=a,b
+                return [], args[:at] + [flag + "=" + ",".join(filter(None, [values, *missing]))] + args[at + 1:]
+            return [], args[:at + 1] + missing + args[at + 1:]
+    return list(extra), list(args)
 
 
 def agy_trusted(args, folder):

@@ -132,7 +132,7 @@ def await_ready(hc, started: dict[str, dict], timeout: float = LAUNCH_TIMEOUT, c
 
 1. Make `<state>`, `messages/<member>` and, for `dir` harnesses, the session directory: mode 0700, refuse a symbolic link (v1's check and message).
 2. Write `<state>/<member>.md` from `member_prompt` and, for Claude Code, `<member>.settings.json` (§7). Both are rewritten at every launch (§9.4).
-3. `argv, env = launch_argv(m, prompt_file, sess)`; `exe = shutil.which(m["harness"])`.
+3. `argv, env = launch_argv(m, prompt_file, sess)`; `exe = shutil.which(m["harness"])`. `launch_argv` puts the harness's `member_args` from `harnesses.toml` between the harness's own arguments and the permission flags: for Claude Code, `--disallowedTools AskUserQuestion`, so a member's question goes to the operator (#329). When the member's own `args` already pass that flag, the tool joins its list there instead. Factory launches no operator, and nothing it passes or writes reaches the operator's harness or the owner's harness settings.
 4. Run the harness with its own argv and working directory. Set the Factory identity labels and, when owed, the `factory.launch` fact from §3.
 
 No `herdr.*` label is set here. A terminal that carries `herdr.space` and is not yet in the layout doc is adopted by a client after about two seconds, and adoption turns `keep` on, which §9.2 forbids. The layout labels are written only after the pane is in the doc (§5).
