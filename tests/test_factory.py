@@ -921,18 +921,19 @@ class HcBackendTests(HcBackend, HcAssertions, unittest.TestCase):
         })["address"]
         self.addCleanup(self.remove, plain)
         self.checked_call(hc, "terminal.send", {"terminal": plain, "text": "hello"})
-        term, _ = self.launch()
+        term, _ = self.launch("works_forever")      # idle until its first input, then working for good (#184)
         target = {"terminal": term}
         self.checked_call(hc, "terminal.list", {"all": True, "labels": {"factory.team": self.team}})
         self.checked_call(hc, "terminal.get", target)
+        self.assert_hc_error("status_mismatch", hc.call, "terminal.send", {**target, "text": "x", "if": "working"})
         self.checked_call(hc, "terminal.send", {**target, "text": "hello"})
         self.checked_call(hc, "terminal.keys", {**target, "keys": ["enter"]})
         self.checked_call(hc, "terminal.read", {**target, "lines": 0})
         self.checked_call(hc, "terminal.label", {**target, "labels": {"extra": "one"}})
         self.checked_call(hc, "terminal.keep", {**target, "keep": False})
         self.assert_hc_error("invalid_params", hc.call, "terminal.send", target)
-        self.state(term, "idle")
-        self.assert_hc_error("status_mismatch", hc.call, "terminal.send", {**target, "text": "x", "if": "working"})
+        self.state(term, "working")
+        self.assert_hc_error("status_mismatch", hc.call, "terminal.send", {**target, "text": "x", "if": "idle"})
         for word in ("done", "error", "blocked"):      # if takes idle or working only (@architect-2 on hc 0.1.20)
             with self.subTest(guard=word):
                 self.assert_hc_error("invalid_params", hc.call, "terminal.send", {**target, "text": "x", "if": word})
