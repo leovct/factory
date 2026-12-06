@@ -1,0 +1,926 @@
+{
+ "run_id": "20261206T143342Z-135344004-1277658",
+ "mode": "real",
+ "candidate": "9c223d48e19be471db939a8a65181aab042e4a46",
+ "candidate_dirty": false,
+ "factory_version": "cce8d0ebe017",
+ "complete": true,
+ "started": "2026-12-06T14:33:42Z",
+ "finished": "2026-12-06T15:37:39Z",
+ "hashes": {
+  "qa.toml": "9c31c7718beb3f4376ba17e7fca8e8f5ac9f2ef881f115ab48ca41565049fd3e",
+  "qa.py": "efc9340a62f1895f2aabac63ba3963a656f7d6a57f58694c95e06475e4d49f00",
+  "replay.py": "ad705998e119dafcc38a16080a6374e2d8b39846d74a3b689e1565667da30926",
+  "live.py": "587149e3b2a22bf8263711084b089109ae873afbd24c202f80f8de18946a8af5",
+  "e2e.py": "c94d6bec8f3fea0282d1c25bfff7900efa70802ec358759c096df68760a0495a"
+ },
+ "harnesses": {
+  "member-claude": {
+   "model": "claude-fable-5-2",
+   "version": "2.1.336 (Claude Code)"
+  },
+  "hc_version": "hc 0.1.20",
+  "rodeo_version": "rodeo 0.2.1",
+  "member-codex": {
+   "model": "gpt-6.2-astra",
+   "version": "codex-cli 0.174.0"
+  },
+  "member-omp": {
+   "model": "openai-codex/gpt-6-luna",
+   "version": "omp/19.4.6"
+  },
+  "operator-claude": {
+   "model": "claude-fable-5-2",
+   "version": "2.1.336 (Claude Code)"
+  },
+  "operator-codex": {
+   "model": "gpt-6.2-astra",
+   "version": "codex-cli 0.174.0"
+  },
+  "lead-dev-codex": {
+   "model": "gpt-6.2-astra",
+   "version": "codex-cli 0.174.0",
+   "thinking": "medium"
+  },
+  "reviewer-claude": {
+   "model": "claude-fable-5-2",
+   "version": "2.1.336 (Claude Code)",
+   "thinking": "medium"
+  }
+ },
+ "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658",
+ "rows": [
+  {
+   "id": "QA-024",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MemberNoteTests.test_a_restarted_keeper_repeats_nothing"
+   ]
+  },
+  {
+   "id": "QA-025",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_survives_keeper_restart"
+   ]
+  },
+  {
+   "id": "QA-060",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_refused_while_an_older_keeper_serves"
+   ]
+  },
+  {
+   "id": "QA-061",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_cancel_and_down_cancel_refused_while_an_older_keeper_serves"
+   ]
+  },
+  {
+   "id": "QA-059",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-omp.json: case 7 pending-restart omp"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-092",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "QaGateTests.test_the_blocked_restart_row_is_judged_from_the_omp_member"
+   ]
+  },
+  {
+   "id": "QA-035",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "killed t2",
+    "live keepers at cutoff ['t6']",
+    "waited through the kill, delivered after it: [(9, 'reviewer'), (10, 'reviewer'), (11, 'reviewer'), (12, 'reviewer')]",
+    "15 recorded inputs cover every delivered envelope"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stale-review"
+  },
+  {
+   "id": "QA-058",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "killed t2",
+    "live keepers at cutoff ['t6']",
+    "waited through the kill, delivered after it: [(10, 'lead-dev')]",
+    "17 recorded inputs cover every delivered envelope"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stop-resume"
+  },
+  {
+   "id": "QA-053",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "19 copies, 17 committed messages"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stale-review"
+  },
+  {
+   "id": "QA-054",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "20 copies, 20 committed messages"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stop-resume"
+  },
+  {
+   "id": "QA-055",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "11 copies, 11 committed messages"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/question-two"
+  },
+  {
+   "id": "QA-056",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "10 copies, 10 committed messages"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/updates"
+  },
+  {
+   "id": "QA-057",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "5 copies, 5 committed messages"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/replace-chain"
+  },
+  {
+   "id": "QA-047",
+   "by": "e2e",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "evidence.json sha256 6de2e82d112b65c2d6ad7baa16e57f4f74fc998dafcd69c093821fc1b803ec08",
+    "no-unconfirmed: pass",
+    "one-prompt: pass",
+    "loaded-version: pass",
+    "planned (1): pass",
+    "reviewed (1): pass",
+    "checked (1): pass",
+    "integrated (1): pass",
+    "closed (1): pass",
+    "planned (2): pass",
+    "reviewed (2): pass",
+    "checked (2): pass",
+    "integrated (2): pass",
+    "closed (2): pass",
+    "planned (3): pass",
+    "reviewed (3): pass",
+    "checked (3): pass",
+    "integrated (3): pass",
+    "closed (3): pass",
+    "no-direct-code: pass",
+    "ci-green: pass",
+    "quiet-then-chase: pass",
+    "exit-then-up: pass",
+    "within-budget: pass"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/e2e"
+  },
+  {
+   "id": "QA-001",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "KeeperTests.test_between_turns_batches_the_backlog_and_leaves_steering_alone"
+   ]
+  },
+  {
+   "id": "QA-002",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MessageEnvelopeTests.test_batch_budget_uses_utf8_and_an_intact_singleton"
+   ]
+  },
+  {
+   "id": "QA-003",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MessageEnvelopeTests.test_recipient_and_send_time_stay_bound_to_the_committed_message"
+   ]
+  },
+  {
+   "id": "QA-004",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MessageEnvelopeTests.test_brief_and_automated_note_have_distinct_headers"
+   ]
+  },
+  {
+   "id": "QA-030",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 13 envelope codex"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-031",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 14 batch codex"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-070",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 10 idle-latency codex",
+    "member-claude.json: case 10 idle-latency claude"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-069",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-claude.json: case 13 claude-mentions claude"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-067",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: no unit test asserts the refusal for these flags yet"
+  },
+  {
+   "id": "QA-068",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: no unit test asserts the bare-name rendering yet"
+  },
+  {
+   "id": "QA-005",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_waiting_copy_never_delivered"
+   ]
+  },
+  {
+   "id": "QA-006",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_delivered_copy_gets_lead_line"
+   ]
+  },
+  {
+   "id": "QA-007",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_replace_one_of_two_recipients_leaves_the_other"
+   ]
+  },
+  {
+   "id": "QA-008",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_drop_one_waiting_copy_keeps_the_rest"
+   ]
+  },
+  {
+   "id": "QA-023",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplaceTests.test_never_arrived_follows_two_independent_chains_in_one_batch"
+   ]
+  },
+  {
+   "id": "QA-028",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 11 drop-one codex"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-034",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "R1 #8",
+    "N1 #9",
+    "N2 #10",
+    "new request #12",
+    "input line 117 sha256 a4c2ba4f5f3f"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stale-review"
+  },
+  {
+   "id": "QA-041",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "A #3",
+    "B #4",
+    "C #5",
+    "input line 78"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/replace-chain"
+  },
+  {
+   "id": "QA-042",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "A #3",
+    "inbox --id 3"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/replace-chain"
+  },
+  {
+   "id": "QA-009",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_cancel_working_member_ends_turn_holds_and_notifies"
+   ]
+  },
+  {
+   "id": "QA-010",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_down_cancel_keeps_queue_and_up_resumes_with_the_cancelled_closing"
+   ]
+  },
+  {
+   "id": "QA-011",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_release_delivers_in_order"
+   ]
+  },
+  {
+   "id": "QA-012",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "HoldTests.test_held_survives_keeper_restart_and_release_delivers_in_order"
+   ]
+  },
+  {
+   "id": "QA-062",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "CancelTests.test_plain_down_still_drops_and_plain_resume_keeps_pickup_text"
+   ]
+  },
+  {
+   "id": "QA-064",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "HoldTests.test_status_and_quiet_text_name_held_members"
+   ]
+  },
+  {
+   "id": "QA-065",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MemberNoteTests.test_errors_and_exits_are_noted_with_their_facts"
+   ]
+  },
+  {
+   "id": "QA-029",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 12 cancel-report codex"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-063",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 6 resume codex",
+    "member-claude.json: case 6 resume claude"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-036",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "W1 #8",
+    "W2 #10",
+    "report #13",
+    "run headers {'worktrees/fix/progress.txt': 1}",
+    "resumed in t7"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stop-resume"
+  },
+  {
+   "id": "QA-037",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "W1 #8",
+    "W2 #10"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stop-resume"
+  },
+  {
+   "id": "QA-086",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "LogOutcomeTests.test_leftovers"
+   ]
+  },
+  {
+   "id": "QA-087",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "MemberNoteTests.test_lost_members_share_one_note_after_the_grace"
+   ]
+  },
+  {
+   "id": "QA-013",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplyIntentTests.test_reply_tracks_each_recipient_and_keeps_answer_transport_visible"
+   ]
+  },
+  {
+   "id": "QA-077",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplyIntentTests.test_reply_tracks_each_recipient_and_keeps_answer_transport_visible"
+   ]
+  },
+  {
+   "id": "QA-015",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReviewRequestTests.test_queued_requests_recheck_for_each_recipient_and_keep_the_body"
+   ]
+  },
+  {
+   "id": "QA-032",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 15 linked-replies codex"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-050",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 15 linked-replies codex"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-051",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-codex.json: case 15 linked-replies codex"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-082",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "question to lead-dev #7",
+    "question to pm #8",
+    "quiet note #10",
+    "pm's answer #9"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/question-two"
+  },
+  {
+   "id": "QA-016",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplyIntentTests.test_no_wake_to_a_member_is_delivered_as_an_ordinary_message"
+   ]
+  },
+  {
+   "id": "QA-017",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ReplyIntentTests.test_no_wake_to_operator_and_member_defers_only_the_operator_copy"
+   ]
+  },
+  {
+   "id": "QA-018",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "KeeperTests.test_update_rides_in_full_with_the_next_ordinary_say_after_restart"
+   ]
+  },
+  {
+   "id": "QA-019",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "KeeperTests.test_update_that_misses_its_ride_becomes_ordinary"
+   ]
+  },
+  {
+   "id": "QA-020",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "KeeperTests.test_keeper_note_carries_no_update"
+   ]
+  },
+  {
+   "id": "QA-021",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "QuietTests.test_deferred_arrivals_do_not_restart_the_grace_or_repeat_a_quiet_note"
+   ]
+  },
+  {
+   "id": "QA-022",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "TeamLookupTests.test_inbox_by_numbers_and_ranges"
+   ]
+  },
+  {
+   "id": "QA-033",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "operator-claude.json: case 16 deferred-update claude"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-052",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "operator-codex.json: case 16 deferred-overflow codex"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-039",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "notes #8 #9",
+    "report #10",
+    "operator turn 2"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/updates"
+  },
+  {
+   "id": "QA-040",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "#8",
+    "#9",
+    "#10",
+    "input line 252 sha256 9bc5e7fe4caa"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/updates"
+  },
+  {
+   "id": "QA-026",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "WorktreeTests.test_reusable_checkout_takes_two_ticket_bases_and_keeps_dirty_work"
+   ]
+  },
+  {
+   "id": "QA-071",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "UpTests.test_failed_check_launches_nothing_and_explains_the_fix"
+   ]
+  },
+  {
+   "id": "QA-072",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "TeamCommandTests.test_up_names_only_the_operator_tab_and_moves_the_name_on_handoff"
+   ]
+  },
+  {
+   "id": "QA-073",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "TeamCommandTests.test_up_starts_briefs_and_saves_each_launch"
+   ]
+  },
+  {
+   "id": "QA-074",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "WorktreeTests.test_architects_get_commit_guidance_and_developers_keep_their_rules"
+   ]
+  },
+  {
+   "id": "QA-075",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "SkillTextTests.test_skill_text_teaches_separate_reviews"
+   ]
+  },
+  {
+   "id": "QA-083",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "SkillTextTests.test_bring_up_alone_starts_no_new_work"
+   ]
+  },
+  {
+   "id": "QA-084",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "TeamCommandTests.test_up_excludes_sandbox_mount_points_once"
+   ]
+  },
+  {
+   "id": "QA-085",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ListingTests.test_harnesses_lists_without_running_unconfigured_harnesses"
+   ]
+  },
+  {
+   "id": "QA-090",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "TeamCommandTests.test_up_reports_delivered_brief_while_member_is_still_reading"
+   ]
+  },
+  {
+   "id": "QA-088",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "SessionTests.test_omp_member_starts_with_the_paste_menu_off"
+   ]
+  },
+  {
+   "id": "QA-089",
+   "by": "live",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "member-omp.json: case 7 multiline omp"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/live"
+  },
+  {
+   "id": "QA-076",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "ConfigTests.test_init_seeds_small_and_brief_previews_edited_teams"
+   ]
+  },
+  {
+   "id": "QA-091",
+   "by": "unit",
+   "verdict": "pass",
+   "observed": false,
+   "refs": [
+    "QualifyFrameworkTests.test_omp_qualification_checks_the_selected_model"
+   ]
+  },
+  {
+   "id": "QA-043",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": true,
+   "refs": [
+    "#12 replaces #8 (after the prompt)"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stale-review"
+  },
+  {
+   "id": "QA-044",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": true,
+   "refs": [
+    "lead-dev held in team.json"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stop-resume"
+  },
+  {
+   "id": "QA-045",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": true,
+   "refs": [
+    "both questions request a reply"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/question-two"
+  },
+  {
+   "id": "QA-046",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": true,
+   "refs": [
+    "both notes are updates"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/updates"
+  },
+  {
+   "id": "QA-066",
+   "by": "replay",
+   "verdict": "pass",
+   "observed": true,
+   "refs": [
+    "resumed in t7"
+   ],
+   "evidence": "/home/peter/.local/state/factory-qa/20261206T143342Z-135344004-1277658/replay/stop-resume"
+  },
+  {
+   "id": "QA-048",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: needs the owner's approval of the GitHub login, after #202"
+  },
+  {
+   "id": "QA-049",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: not yet qualified on these harnesses"
+  },
+  {
+   "id": "QA-078",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: qa2 sent 30 review requests and no branch moved; QA-015 decides the logic only"
+  },
+  {
+   "id": "QA-079",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: the issues are open, and qa2 had no restart"
+  },
+  {
+   "id": "QA-080",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: every QA round and scenario so far uses a Claude operator"
+  },
+  {
+   "id": "QA-081",
+   "by": "unexercised",
+   "verdict": "not_run",
+   "observed": false,
+   "reason": "unexercised: the scenarios and the e2e run are short"
+  }
+ ]
+}
