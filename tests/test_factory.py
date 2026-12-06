@@ -15302,7 +15302,8 @@ class SkillTextTests(unittest.TestCase):
 
     def test_no_removed_commands_or_stale_instructions(self):
         removed = re.compile(
-            r"\bherdr\b(?!-(?:core|app)\b)|\bHERDR_\w+|(?<!\w)(?:factory\.py|/factory)\s+(?:wait|prompt|continue)\b"
+            r"\bherdr\b(?!-(?:core|app|select)\b|(?: desktop)? app\b)"   # v1's herdr; not hc, the app or herdr-select
+            r"|\bHERDR_\w+|(?<!\w)(?:factory\.py|/factory)\s+(?:wait|prompt|continue)\b"
             r"|(?<!\w)--(?:seen|restart|no-brief)\b|\bv1\b"
             r"|factory2", re.IGNORECASE)
         for page in self.pages():
