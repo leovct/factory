@@ -74,6 +74,10 @@ Pluggable project context (notes, specs and knowledge per project), and cost and
 
 To add a harness, add its table in `skill/harnesses.toml`, its code block and a test fake.
 
+## Tips
+
+- [herdr-select](https://github.com/pkieltyka/herdr-select) is an optional launcher that organises your projects by `hc` session, which fits Factory's one team per session. Run `herdr-select --app=rodeo` to open the chosen session in rodeo. It also works with the Herdr desktop app.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
