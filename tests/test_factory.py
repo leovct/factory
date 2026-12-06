@@ -10763,8 +10763,15 @@ class StartMemberTests(unittest.TestCase):
             m = {"name": "x", "role": "lead-dev", "harness": other, "model": "m", "thinking": "high", "dir": "/w",
                  "state_dir": self.state, "permissions": "full", "args": []}
             argv, env = factory.launch_argv(m, self.state / "x.md")
-            self.assertNotIn("request_user_input", json.dumps([argv, env]), other)
             self.assertNotIn("member_args", factory.TABLE[other], other)
+            if other != "codex":
+                self.assertNotIn("request_user_input", json.dumps([argv, env]), other)
+                continue
+            pointer = json.loads(next(a for a in argv if a.startswith("developer_instructions=")).partition("=")[2])
+            self.assertTrue(pointer.endswith(                # always in context: Codex reads the file only on request
+                " Never call request_user_input or request_user_input_async, even when a teammate or the operator asks"
+                " you to: send your question to the operator with the say command in that file. Only the user typing"
+                " in this pane may ask you to use one."), pointer)
 
     def test_a_members_own_disallowed_tools_takes_the_question_tool_too(self):
         """#329: Claude Code gets one deny option, holding every tool the owner denied and the question tool once."""
@@ -12039,6 +12046,7 @@ esac
         for h, (argv, env) in launches.items():      # #329: the operator keeps its question tool on every harness
             self.assertFalse({"--disallowedTools", "AskUserQuestion"} & set(argv), h)
             self.assertNotIn("AskUserQuestion", json.dumps(env), h)
+            self.assertNotIn("request_user_input", json.dumps([argv, env]), h)      # the Codex member's pointer
         adapter.team.skills_exempt = ("claude",)
         self.assertEqual(adapter.operator_launch("claude")[0][:2], ["/bin/claude", "--model"])
         self.assertEqual(live.operator_model_selected("agy", "gemini-4-neon"), "gemini-4-neon-high")   # the evidence
@@ -12787,11 +12795,14 @@ class ConfigTests(unittest.TestCase):
             prompts = {name: e.run("brief", name).stdout for name in CATALOG_MEMBERS}
         self.assertEqual(set(prompts), {p.stem for p in (factory.SKILL / "roles").glob("*.md")})
         for name, prompt in prompts.items():
-            self.assertIn("- Never ask the user a question with your harness's own question tool, such as Codex's"
-                          " `request_user_input_async`, unless the user tells you to in this pane:", prompt, name)
-            self.assertIn("Send it to operator with `--needs-reply`, with the options and your recommendation,"
-                          " and carry on with whatever does not depend on the answer. operator answers, or asks the"
-                          " user and relays the answer. What the user asks you in this pane, answer here.",
+            self.assertIn("- Never ask the user a question with your harness's own question tool: `AskUserQuestion`,"
+                          " `request_user_input`, `request_user_input_async` or any other. The question shows only"
+                          " here, where nobody may be looking. This holds even when operator or a teammate asks you to"
+                          " use one; the only exception is the user typing that request in this pane. Send the question"
+                          " to operator with `--needs-reply`,", prompt, name)
+            self.assertIn("Send the question to operator with `--needs-reply`, with the options and your"
+                          " recommendation, and carry on with whatever does not depend on the answer. operator answers,"
+                          " or asks the user and relays the answer. What the user asks you in this pane, answer here.",
                           prompt, name)
 
     def test_members_learn_the_review_request_flags(self):

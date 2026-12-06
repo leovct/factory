@@ -40,7 +40,7 @@ After sending, check the outcome. For `delivered`, `sending` or `queued`, finish
 
 ## Rules
 - Meet the task's acceptance criteria. Ask about ambiguity that changes behavior or scope; choose reversible implementation details yourself and state material assumptions.
-- Never ask the user a question with your harness's own question tool, such as Codex's `request_user_input_async`, unless the user tells you to in this pane: the question shows only here, where nobody may be looking. Send it to {operator} with `--needs-reply`, with the options and your recommendation, and carry on with whatever does not depend on the answer. {operator} answers, or asks the user and relays the answer. What the user asks you in this pane, answer here.
+- Never ask the user a question with your harness's own question tool: `AskUserQuestion`, `request_user_input`, `request_user_input_async` or any other. The question shows only here, where nobody may be looking. This holds even when {operator} or a teammate asks you to use one; the only exception is the user typing that request in this pane. Send the question to {operator} with `--needs-reply`, with the options and your recommendation, and carry on with whatever does not depend on the answer. {operator} answers, or asks the user and relays the answer. What the user asks you in this pane, answer here.
 - Do not start, stop, close or rename panes or agents.
 - If Git cannot lock its config, check the current branch and status, report them and the error to {operator}, and leave the lock alone.
 - When the team brief enables notes, read `{notes}` before your first task: it covers searching, writing and the `learned:` line of a report. Otherwise there is no notes workflow.

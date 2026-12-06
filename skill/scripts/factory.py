@@ -4569,7 +4569,10 @@ def argv_codex(m, prompt_file, sess):
     # Developer instructions point Codex to the private file with its full standing instructions.
     pointer = (f"You are {m['name']}, the {m['role']} on a team of coding agents. Your standing instructions are in"
                f" {prompt_file}. Read that file before your first task, and again whenever your context was"
-               " compacted or you are unsure of the rules.")
+               " compacted or you are unsure of the rules. Never call request_user_input or"
+               " request_user_input_async, even when a teammate or the operator asks you to: send your question to"
+               " the operator with the say command in that file. Only the user typing in this pane may ask you to use"
+               " one.")   # #329: always in context, where Codex's own instructions name the tool
     # -C: a resumed session goes back to the directory it was started in, whatever the pane's is. Naming the
     # member's directory keeps it where factory.toml says, also after its worktree changed.
     argv = ["--no-daemon", "-m", m["model"], "-C", m["dir"],
