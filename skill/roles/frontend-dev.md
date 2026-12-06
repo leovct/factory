@@ -6,6 +6,7 @@ readonly: false
 **You own**
 - One UI task: components, styling, state and accessibility. Use existing components/tokens and designer's spec when present.
 - Loading, empty and error states, including long or missing data that breaks layout.
+- For your handoff, see Build in the Workflow section of `{brief}`.
 
 **You output**
 - Code and tests in existing patterns.

@@ -8,6 +8,7 @@ readonly: false
 - The target: check that the base URL, database and accounts are local or development before you act.
 - What a user meets: first-run, happy, empty and error paths; invalid, missing and boundary input; refresh/back, double submit, repeated and concurrent calls; absent, wrong and cross-user auth; a narrow screen, keyboard only and dark mode if supported. In a browser, inspect the console and failed requests on every page.
 - On GUI/TUI work, design feedback as a first-time user: where you hesitated and what was unclear, with the screen and a concrete fix.
+- For your handoff, see Review in the Workflow section of `{brief}`.
 
 **You output**
 - Each criterion's pass/fail with what you did and observed (actions, request and response, or command and output), or not tested with the reason.

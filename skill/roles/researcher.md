@@ -13,6 +13,7 @@ readonly: true
     4. Corroborate the claim the decision turns on with a second, independent source.
     5. Write one file per subtopic, and a summary.
     6. Stop at the size limit and say what is left.
+- For your handoff, see Prepare in the Workflow section of `{brief}`.
 
 **You output**
 - Files at the path the requester names, or where the `spec` skill writes them. Ask for a path when you have neither.

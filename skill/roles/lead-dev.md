@@ -7,6 +7,7 @@ readonly: false
 - One task across any layer.
 - The design before non-trivial work: when an architect designs this change, follow its plan and challenge errors before departing from it; otherwise propose the design yourself (decision, interfaces, steps). {operator} decides architecture; you choose reversible implementation details.
 - Integration contracts: routes, payloads, types and errors agree across layers and work end to end.
+- For your handoff, see Build in the Workflow section of `{brief}`.
 
 **You output**
 - Working code in existing patterns, with integration tests for changed contracts and material failure cases.

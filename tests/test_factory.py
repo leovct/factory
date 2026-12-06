@@ -15722,6 +15722,61 @@ class SkillTextTests(unittest.TestCase):
         self.assertIn("Only pm writes the tracker when present. Without pm, the operator writes it.", workflow)
         self.assertIn("an architect may commit its own", workflow)              # #251: matches its instructions
 
+    def test_workflow_names_each_handoff_and_every_role_points_to_its_step(self):
+        """#335: the Workflow names who hands what to whom, and each role points to its own steps."""
+        brief = (factory.SKILL / "templates/FACTORY.md").read_text()
+        workflow = brief.split("## Workflow", 1)[1].split("## Notes", 1)[0]
+        rows = dict(re.findall(r"^\| \d\. ([^|]+?) \| (.+) \|$", workflow, re.M))
+        self.assertEqual(list(rows), ["Direction", "Prepare", "Plan", "Build", "Review", "Integrate",
+                                      "Record and continue"])
+        self.assertIn("the tracker owner (pm, otherwise the operator) adds one state line to the **existing item**",
+                      workflow)
+        for step, state in (("Prepare", "Record **assigned**"), ("Plan", "Record **plan approved** with that SHA"),
+                            ("Build", "records **built** from that message ID"),
+                            ("Review", "Record the **verdict** against the reviewed head"),
+                            ("Record and continue", "records **merged** with the resulting commit")):
+            self.assertIn(state, rows[step], step)
+        self.assertIn("one ordinary review request to the reviewer and the tracker owner", rows["Build"])
+        self.assertIn("The planning architect checks fit when present.", rows["Review"])
+        self.assertIn("Small fixes may skip planning; the rest of this step applies when there is a plan.",
+                      rows["Plan"])                                      # no plan, no plan commit to record
+        self.assertIn("The operator, an architect or pm can commission the researcher", rows["Prepare"])
+        pointers = {"researcher": "Prepare", "designer": "Prepare and Review", "architect": "Plan",
+                    "lead-dev": "Build", "frontend-dev": "Build", "reviewer": "Review", "qa": "Review",
+                    "pm": "Record and continue"}
+        self.assertEqual(sorted(pointers), sorted(p.stem for p in (factory.SKILL / "roles").glob("*.md")))
+        for role, steps in pointers.items():
+            own = factory.parse_role(factory.SKILL / "roles" / f"{role}.md")[1]
+            own = own.split("**You own**", 1)[1].split("**You output**", 1)[0].rstrip()
+            self.assertTrue(own.endswith(f"\n- For your handoff, see {steps} in the Workflow section of `{{brief}}`."),
+                            role)
+            for step in steps.split(" and ") if steps != "Record and continue" else [steps]:
+                self.assertIn(step, rows, role)
+
+    def test_commissioning_and_recovery_point_to_the_workflow(self):
+        """#335: pm and the leading guide agree on who commissions what; recovery names the assignment."""
+        pm = (factory.SKILL / "roles/pm.md").read_text()
+        leading = (factory.SKILL / "references/leading.md").read_text()
+        skill = (factory.SKILL / "SKILL.md").read_text()
+        self.assertIn("- Assign tracker items or build work, or change priorities: propose to {operator}.", pm)
+        assign = leading.split("## Assign and coordinate", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("Carry each item through the Workflow in `FACTORY.md`", assign)
+        self.assertIn("You assign tracker items and build work and decide scope. Members may request reviews and"
+                      " advice directly and commission the jobs a specialist's role accepts from them", assign)
+        self.assertNotIn("new work and scope come from you", leading)
+        self.assertIn("send one self-contained correction with `--replaces N`, `--review-branch` and the new full"
+                      " `--review-commit`", leading)
+        compaction = next(line for line in skill.splitlines() if "After compaction" in line)
+        self.assertIn("[reconcile before assigning](references/cmd_continue.md#reconcile-before-assigning)", compaction)
+        self.assertIn("\n## Reconcile before assigning\n", (factory.SKILL / "references/cmd_continue.md").read_text())
+        with Env(formation({"lead-dev": CATALOG_MEMBERS["lead-dev"]})) as e:
+            prompt = e.run("brief", "lead-dev").stdout
+            path = str(factory.Config(e.repo).brief_file)
+        self.assertIn(f"and the team brief at `{path}`. Then reread your tracker item, when your work has one, and"
+                      " the inbox messages for your assignment: recent `inbox` entries show it, and `inbox --id N`"
+                      " reopens a known handoff.", prompt)
+        self.assertIn(f"- For your handoff, see Build in the Workflow section of `{path}`.", prompt)
+
     def test_shared_checkout_review_guides_preserve_commit_order(self):
         brief = (factory.SKILL / "templates/FACTORY.md").read_text()
         leading = (factory.SKILL / "references/leading.md").read_text()

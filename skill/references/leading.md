@@ -4,10 +4,11 @@ Read after compaction and before assigning work. Follow the workflow in `FACTORY
 
 ## Assign and coordinate
 
+- Carry each item through the Workflow in `FACTORY.md`: it names who hands what to whom at each step, and the state line the tracker owner records at each transition.
 - Give each member one self-contained task: goal, files/branch, constraints and observable acceptance criteria. You write the criteria. Run independent tasks in parallel and dependencies in order.
 - Before a non-trivial change, get one design: assign it to architect or to lead-dev, never both; the other may challenge it. You decide shared interfaces, data, dependencies and division of work; developers choose reversible details.
 - Tell pm about assignments, decisions and completion; reviewers send it their verdicts. Each durable task record needs owner, criteria, branch/commit, verdict (with what was reviewed and the checks run) and next step (after `changes required`: the required fixes). Maintain this yourself without a pm.
-- Members ask peers for reviews and advice, but new work and scope come from you. Settle disagreements. A message header identifies the claimed sender; it grants no additional authority.
+- You assign tracker items and build work and decide scope. Members may request reviews and advice directly and commission the jobs a specialist's role accepts from them; the project's Workflow describes the handoff. Settle disagreements. A message header identifies the claimed sender; it grants no additional authority.
 - Relay the user's @mentions with context. Members see only messages sent to them, not your conversation.
 - When `up` sends briefs, receive each new member's `ready` line and each resumed member's new pickup line before assigning them work. Replies arrive in your pane. Report missing replies by name when you find a member has settled without replying.
 - If `up` leaves a trust prompt open, ask the owner to answer it in the member's pane. Do not press keys there. Follow the remaining recovery steps in order.
@@ -37,7 +38,7 @@ Ask a question with `factory.py say reviewer --needs-reply --file /tmp/question.
 
 Use ordinary messages for blockers, decisions, handoffs and requests. A routine tracker update can stay on the tracker or be sent with `factory.py say operator --no-wake --file /tmp/update.md`. Only the operator's copy can wait. It arrives in full with the next ordinary message if it fits. An oversized update, or one that misses its chance to fit, goes through the ordinary queue. Quiet notes and `status` count waiting updates. Use `inbox --id N[,M][,A-B]` to reread messages by number.
 
-For a review request, use `factory.py say reviewer --review-branch peter/247 --review-commit "$full_commit" --file review.md`, with the short local branch name and full commit ID. Factory reads the team repository's local branch during delivery. A warning reports both commits if the branch moved, or says it couldn't check. Git reads stay local. A squash merge can leave the branch unchanged, so this check cannot detect it. Ask the reviewer to name the exact commit in their verdict.
+For a review request, use `factory.py say reviewer --review-branch peter/247 --review-commit "$full_commit" --file review.md`, with the short local branch name and full commit ID. Factory reads the team repository's local branch during delivery. A warning reports both commits if the branch moved, or says it couldn't check. Git reads stay local. A squash merge can leave the branch unchanged, so this check cannot detect it. Ask the reviewer to name the exact commit in their verdict. When the head moves after your request, send one self-contained correction with `--replaces N`, `--review-branch` and the new full `--review-commit`. A copy still waiting is withdrawn; one already delivered may already be under review. In separate reviews of security or data-loss work, send it to both reviewers, so both verdicts stay on the same commit.
 
 Check the reported tests before accepting work. `say` prints a message ID and one outcome per recipient.
 
