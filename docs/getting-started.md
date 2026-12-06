@@ -64,7 +64,7 @@ From the project directory, run `rodeo --session first-factory`. Start your sign
 
 If your agy operator shows a trust dialog, accept it yourself only if you trust the workspace. Right after accepting, compare `trustedWorkspaces` with your backup, if you made one. Restore any missing entries and keep the new workspace entry.
 
-Enter `/factory setup` using the spelling for your harness. Give the operator your goal, the available harnesses and the work you want ready. For a first team, Small and the built-in `TODO.md` tracker are enough to start. Setup can use your existing team or offer Small, Standard and Elite for you to tailor. [Team starting points](../skill/references/cmd_setup.md#team-starting-points)
+Enter `/factory setup` using the spelling for your harness. Give the operator your goal, the available harnesses and the work you want ready. For a first team, Small and the built-in `TODO.md` tracker are enough to start. Setup can use your existing team or offer Small, Standard and Elite for you to tailor. It asks whether people will use screens, whether a decision needs research and what proves the work is done. Then it checks which harnesses are installed and suggests a model for each role. [Team starting points](../skill/references/cmd_setup.md#team-starting-points)
 
 To turn off prompt suggestions for your Claude Code operator, set `"promptSuggestionEnabled": false` in your own `.claude/settings.local.json` in this project.
 

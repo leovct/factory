@@ -47,7 +47,7 @@ guarded = ["--permission-mode", "auto"]   # a classifier reviews each action; it
 [codex]
 label = "Codex"
 install = "Install the Codex CLI (`npm i -g @openai/codex`) and log in once by running `codex`."
-models = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-sol"]
+models = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-sol"]
 never = ["max", "ultra"]
 prompt = "pointer"
 session_env = "CODEX_THREAD_ID"

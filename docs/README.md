@@ -28,7 +28,7 @@ With pull requests enabled, a task flows like this:
 | @lead-dev | Plans and builds changes across layers and tests how they work together. |
 | @reviewer | Checks the exact change against its criteria and reports findings. |
 
-This is the Small starting point. Standard adds an architect to plan. Elite has two architects and two developers, with an optional second reviewer. Add a PM to own tracker writes for a larger board or several projects. Add other roles as the work requires. [Team starting points](../skill/references/cmd_setup.md#team-starting-points) · [Role descriptions](../skill/roles/)
+This is the Small starting point. Standard adds an architect to plan. Elite has two architects, two developers and a PM who owns tracker writes. A project with screens adds a frontend developer, a designer on Standard and Elite, and QA on Elite. Add a researcher when a decision needs research. [Team starting points](../skill/references/cmd_setup.md#team-starting-points) · [Role descriptions](../skill/roles/)
 
 ## Commands
 

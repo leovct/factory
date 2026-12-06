@@ -12398,7 +12398,7 @@ class ConfigTests(unittest.TestCase):
             self.assertRegex(example.group(1), r"(?m)^        (?:\* |\d+\. )")
             self.assertNotIn("tracker", cfg.team)
             self.assertEqual(list(cfg.members), ["lead-dev", "reviewer"])
-            self.assertEqual(cfg.members["lead-dev"]["model"], "gpt-6-astra")
+            self.assertEqual(cfg.members["lead-dev"]["model"], "claude-opus-5-5")
             self.assertEqual(cfg.members["reviewer"]["model"], "gpt-6-luna")
             self.assertIn("## Project", cfg.body)
         self.assertFalse(any("/" in m for m in factory.TABLE["codex"]["models"]), "Codex takes bare model names")
@@ -15606,6 +15606,82 @@ class SkillTextTests(unittest.TestCase):
                 self.assertIn(f"`{word}`", page, name)
         for diagnostic in diagnostics:
             self.assertIn(diagnostic, inspect.getsource(factory.cmd_say))
+
+    def template_formation(self):
+        """The stock formation with every commented member table uncommented, and its favourites by role."""
+        text = (factory.SKILL / "templates/factory.toml").read_text()
+        table = r"\[members\.[a-z0-9-]+\]|(?:role|harness|model|thinking) = \".*\"|worktree = true"
+        members = tomllib.loads(re.sub(rf"(?m)^# ({table})$", r"\1", text))["members"]
+        block = text.split("# Favourite models by role", 1)[1].split("\n\n", 1)[0]
+        joined = re.sub(r"\n#     \|", " |", block)                 # a role's list may run over several lines
+        favourites = {role: [choice.split() for choice in choices.split(" | ")]
+                      for role, choices in re.findall(r"(?m)^#   ([a-z0-9-]+): (.+)$", joined)}
+        return members, favourites
+
+    def test_template_holds_every_starting_point(self):
+        """#333: Small is live, and the tables for Standard, Elite, screens and the optional members load."""
+        live = tomllib.loads((factory.SKILL / "templates/factory.toml").read_text())["members"]
+        self.assertEqual(list(live), ["lead-dev", "reviewer"])
+        members, favourites = self.template_formation()
+        self.assertEqual(set(members), {"lead-dev", "reviewer", "architect", "architect-2", "lead-dev-2", "pm",
+                                        "frontend-dev", "designer", "qa", "researcher", "reviewer-2"})
+        with Env(formation(members)) as e:
+            cfg = factory.Config(e.repo)
+            self.assertEqual(set(cfg.members), set(members))
+            for name in ("lead-dev", "frontend-dev"):                    # Small: the shared checkout
+                self.assertFalse(factory.plan(cfg, name)["reusable"], name)
+        for name in ("lead-dev", "frontend-dev"):                        # Standard and Elite, as its comments say
+            self.assertNotIn("worktree", members[name])
+            members[name]["worktree"] = True
+        template = (factory.SKILL / "templates/factory.toml").read_text()
+        self.assertIn("\n# worktree = true         # Standard and Elite:", template.split("[members.reviewer]")[0])
+        self.assertIn("add worktree = true to frontend-dev\n# as to lead-dev.", template)
+        with Env(formation(members)) as e:
+            cfg = factory.Config(e.repo)
+            for name in ("architect", "architect-2", "lead-dev", "lead-dev-2", "frontend-dev"):
+                self.assertTrue(factory.plan(cfg, name)["reusable"], name)
+        for name, m in members.items():      # each table is a first favourite; architect-2 is its role's second
+            expected = (favourites["architect"][1] if name == "architect-2"
+                        else favourites[name if name in favourites else m["role"]][0])
+            self.assertEqual([m["harness"], m["model"], m["thinking"]], expected, name)
+        def family(name):                                # the model's vendor, whichever harness runs it
+            return re.fullmatch(r"(?:[a-z0-9-]+/)*([a-z]+)[-0-9.].*", members[name]["model"])[1]
+        self.assertEqual([family(n) for n in ("architect", "lead-dev", "reviewer")], ["claude", "claude", "gpt"])
+        self.assertNotEqual(family("architect"), family("architect-2"))  # the model-family rule
+        for reviewer in ("reviewer", "reviewer-2"):                      # against every developer it checks
+            for developer in ("lead-dev", "lead-dev-2", "frontend-dev"):
+                self.assertNotEqual(family(reviewer), family(developer), (reviewer, developer))
+        self.assertIn("a reviewer from a different family than every developer whose work it checks",
+                      (factory.SKILL / "references/cmd_setup.md").read_text())
+
+    def test_template_favourites_are_models_factory_knows(self):
+        _, favourites = self.template_formation()
+        roles = {p.stem for p in (factory.SKILL / "roles").glob("*.md")}
+        self.assertEqual(set(favourites), roles | {"operator", "lead-dev-2", "reviewer-2"})
+        for role, choices in favourites.items():
+            for harness, model, *thinking in choices:
+                with self.subTest(role=role, harness=harness, model=model):
+                    self.assertIn(model, factory.TABLE[harness]["models"])
+                    self.assertLessEqual(len(thinking), 1)
+                    self.assertLessEqual(set(thinking), {"low", "medium", "high"})
+
+    def test_setup_asks_its_questions_in_order(self):
+        setup = (factory.SKILL / "references/cmd_setup.md").read_text()
+        steps = ["1. **Team shape.**", '"Will people use graphical screens or an interactive terminal screen?"',
+                 '"Is there a decision you\'d like research to inform?"', '"What proves the work is done?"',
+                 'Say "checking which harnesses are installed", then run `factory.py harnesses --list-only`',
+                 "ask which of them the team may use",                 # #315: the owner chooses before any probe
+                 "Then run `factory.py harnesses NAME ...` with only those names",
+                 "from the favourites at the top of the [formation template](../templates/factory.toml)"]
+        self.assertIn("Never run a harness the owner has not chosen.", setup)
+        self.assertEqual(sorted(steps, key=setup.index), steps)
+        rows = dict(re.findall(r"(?m)^\| \*\*(Small|Standard|Elite)\*\* \| (.+) \|$", setup))
+        self.assertEqual(rows, {
+            "Small": "operator, lead-dev, reviewer | frontend-dev | researcher",
+            "Standard": "operator, architect, lead-dev, reviewer | frontend-dev, designer | researcher; pm when the"
+                        " tracker is shared or two developers run at once",
+            "Elite": "operator, architect, architect-2, lead-dev, lead-dev-2, reviewer, pm | frontend-dev, designer, qa"
+                     " | researcher; reviewer-2 for work that could lose data or touch security"})
 
     def test_template_formation_has_no_active_autonomy_key(self):
         sample = (factory.SKILL / "templates/factory.toml").read_text()
