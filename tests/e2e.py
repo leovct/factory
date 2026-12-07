@@ -276,9 +276,10 @@ def assignment(message, item):
             and message.delivered is not None and names_item(message, item))
 
 
-def working_assignment(message, item, terminal, before_claim):
-    """hc advances the turn counter when it leaves working, not when a turn begins."""
-    if not assignment(message, item) or message.terminal != terminal["address"] or before_claim is None:
+def working_assignment(message, ticket, terminal, before_claim):
+    """Match an unintegrated ticket to its working turn. hc advances the turn counter on leaving working."""
+    if (ticket.integrated is not None or not assignment(message, ticket.item)
+            or message.terminal != terminal["address"] or before_claim is None):
         return False
     turn = terminal.get("turn")
     return (terminal.get("state") == "live" and (terminal.get("status") or {}).get("state") == "working"
@@ -287,7 +288,7 @@ def working_assignment(message, item, terminal, before_claim):
 
 def should_interrupt(message, ticket, terminal, before_claim, *, operator_ended, pending, fired=False, reported=False):
     return (not fired and not reported and operator_ended and not pending
-            and working_assignment(message, ticket.item, terminal, before_claim))
+            and working_assignment(message, ticket, terminal, before_claim))
 
 
 def operator_ended_turn(terminal, before):
@@ -298,7 +299,7 @@ def operator_ended_turn(terminal, before):
 
 def should_kill(message, ticket, terminal, before_claim, first_integration, *, fired=False, pending=False):
     return (not fired and not pending and ordered(first_integration, message.delivered)
-            and working_assignment(message, ticket.item, terminal, before_claim))
+            and working_assignment(message, ticket, terminal, before_claim))
 
 
 def row(name, passed, *, item=None, detail=None):
@@ -551,7 +552,7 @@ class Observer:
             operator_ended = operator_ended_turn(operator, operator_before)
             reported = any(p.sender == "lead-dev" and names_item(p, ticket.item) and p.committed > msg.committed
                            for p in self.pairs.values())
-            if not reported and working_assignment(msg, ticket.item, term, baseline):
+            if not reported and working_assignment(msg, ticket, term, baseline):
                 if not operator_ended:
                     evidence.interrupt_wait_reason = (
                         "operator did not end its turn while the developer worked on the assignment"
@@ -576,7 +577,7 @@ class Observer:
         address = term["address"]
         # Recheck the address and turn immediately before the mutation.
         current = self.qa.rpc("terminal.get", {"terminal": address})
-        if not working_assignment(msg, ticket.item, current, baseline):
+        if not working_assignment(msg, ticket, current, baseline):
             return False
         if not kill and self.log.read(self.offset)[1] != self.offset:
             return False   # a new delivery or report must be observed before interrupting

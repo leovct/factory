@@ -123,6 +123,13 @@ by = "e2e"
 tracker = "file"
 operator = "claude"
 
+[[check]]
+id = "QA-099"
+rule = "The e2e interrupt and kill triggers ignore an integrated item in a message that hands out the next item."
+source = "#348, QA-047 regression"
+by = "unit"
+test = "E2EJudgeTests.test_combined_handoff_faults_only_the_unintegrated_item"
+
 # ---------------------------------------------------------------- Delivery to a busy member
 
 [[check]]

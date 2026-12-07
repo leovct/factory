@@ -13110,6 +13110,8 @@ class E2EJudgeTests(unittest.TestCase):
     def test_triggers_correlate_receipt_to_the_observed_working_turn(self):
         sample = self.normal()
         first, second, _ = sample.tickets
+        first_integration = first.integrated
+        first, second = replace(first, integrated=None), replace(second, integrated=None)
         term = {"address": "t2", "state": "live", "turn": 3, "status": {"state": "working"}}
         receipt = sample.messages[0]
         gates = {"operator_ended": True, "pending": False}
@@ -13124,10 +13126,25 @@ class E2EJudgeTests(unittest.TestCase):
             self.assertFalse(e2e.should_interrupt(msg, first, terminal, turn, **(gates | options)))
         term["turn"] = 5
         receipt = sample.messages[3]
-        self.assertTrue(e2e.should_kill(receipt, second, term, 5, first.integrated))
+        self.assertTrue(e2e.should_kill(receipt, second, term, 5, first_integration))
         for options in ({"fired": True}, {"pending": True}):
-            self.assertFalse(e2e.should_kill(receipt, second, term, 5, first.integrated, **options))
+            self.assertFalse(e2e.should_kill(receipt, second, term, 5, first_integration, **options))
         self.assertFalse(e2e.should_kill(receipt, second, term, 5, receipt.delivered))
+
+    def test_combined_handoff_faults_only_the_unintegrated_item(self):
+        first, second, third = self.normal().tickets
+        third = replace(third, integrated=None, closed=None, state="In progress")
+        terminal = {"address": "t3", "state": "live", "turn": 5, "status": {"state": "working"}}
+        handoff = self.message(14, "operator", "lead-dev", "Item (2) is merged into main and closed. "
+                               "Next: build item (3).", 100, terminal="t3", turn=5, started=True)
+        # A collector can stamp the integration after it reads the message in the same poll.
+        for integrated in (second.integrated, handoff.delivered + 1):
+            with self.subTest(integrated=integrated):
+                merged = replace(second, integrated=integrated)
+                self.assertFalse(e2e.should_interrupt(handoff, merged, terminal, 5, operator_ended=True, pending=False))
+                self.assertFalse(e2e.should_kill(handoff, merged, terminal, 5, first.integrated))
+        self.assertTrue(e2e.should_interrupt(handoff, third, terminal, 5, operator_ended=True, pending=False))
+        self.assertTrue(e2e.should_kill(handoff, third, terminal, 5, first.integrated))
 
 
 PROOF = {"order": ["receipt", "working", "ended"],          # #273: the assignment receipt, then the operator
@@ -13214,7 +13231,7 @@ class E2EObserverTests(unittest.TestCase):
         receipt, = evidence.messages
         self.assertEqual(obs.before_claim[(1, "lead-dev")], 4)
         self.assertEqual(obs.offset, 400)
-        self.assertTrue(e2e.working_assignment(receipt, evidence.tickets[0].item, working, 4))
+        self.assertTrue(e2e.working_assignment(receipt, evidence.tickets[0], working, 4))
 
     def test_quiet_fault_waits_for_the_operator_turn_and_pending_pairs(self):
         developer = {"address": "t3", "state": "live", "turn": 2, "status": {"state": "working"}}
