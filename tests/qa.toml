@@ -589,6 +589,27 @@ by = "unit"
 test = "SkillTextTests.test_bring_up_alone_starts_no_new_work"
 
 [[check]]
+id = "QA-101"
+rule = "The skill has the operator record an owner's order not to ask them as a tracker item, with its words, item IDs and end, that takes no place among the items in progress, and carry on from that item after compaction, a restart or a bare /factory."
+source = "#350"
+by = "unit"
+test = "SkillTextTests.test_a_standing_order_is_recorded_and_outlives_lost_context"
+
+[[check]]
+id = "QA-102"
+rule = "Under a standing order the skill has the operator ask the owner nothing, decide what it would have asked and have each decision and its reason recorded on the item; the order comes before every instruction to ask the owner or another person."
+source = "#350"
+by = "unit"
+test = "SkillTextTests.test_under_a_standing_order_the_operator_decides_and_asks_nothing"
+
+[[check]]
+id = "QA-103"
+rule = "A standing order authorizes no push, merge, deployment, destructive operation, spending or outside send; owner-reserved work, or work that needs a person in a pane, sets one item aside with its question recorded while independent work continues."
+source = "#350"
+by = "unit"
+test = "SkillTextTests.test_a_standing_order_lifts_no_limit"
+
+[[check]]
 id = "QA-084"
 rule = "After up, Claude Code's sandbox mount points are listed once in the repository's shared info/exclude, git status leaves them out, and a second up changes nothing."
 source = "#306"
@@ -773,3 +794,10 @@ rule = "A run of several hours with seven members."
 source = "qa1 ran 5 1/4 hours"
 by = "unexercised"
 why = "the scenarios and the e2e run are short"
+
+[[check]]
+id = "QA-104"
+rule = "A real operator told only \"ship everything in Ready, don't ask me\" has the standing order recorded, asks the owner nothing, decides a member's question, sets an owner-only item aside and carries on after compaction without the owner's go."
+source = "#350"
+by = "unexercised"
+why = "it needs a member's question, an owner-only item and a forced compaction in one real run, and no driver produces them; the operator runs the trial by hand"

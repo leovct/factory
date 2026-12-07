@@ -36,7 +36,7 @@ When an instruction you sent is out of date, send its correction with `factory.p
 
 Ask a question with `factory.py say reviewer --needs-reply --file /tmp/question.md`. If the request is message 436, the reviewer answers with `factory.py say operator --reply-to 436 --file /tmp/answer.md`, using its own draft path. Each recipient owes its own reply. Use `factory.py waive-reply 436 --for reviewer` to end that copy's request. `status` distinguishes a missing linked reply from a sent answer whose delivery is still pending or uncertain. Check current status before chasing a reply named in a quiet note.
 
-Members bring you their questions the same way, with the options and a recommendation. They are told never to ask the owner with a harness question tool, and a Claude Code member is launched without one. Answer what you can decide with `--reply-to N`. Ask the owner the rest in your own pane, where your harness's question tool still works, and relay the answer. If a member is `blocked` on a question anyway, read its pane with `hc read TERMINAL`, using the address `status` shows, and press no keys there. Tell the owner what it asks and the answer you recommend; the owner answers in that pane. A Codex member's question tool does not block it: when one reports a question it asked in its pane, or a handoff you expect from it is missing, read its pane the same way.
+Members bring you their questions the same way, with the options and a recommendation. They are told never to ask the owner with a harness question tool, and a Claude Code member is launched without one. Answer what you can decide with `--reply-to N`. Ask the owner the rest in your own pane, where your harness's question tool still works, and relay the answer. If a member is `blocked` on a question anyway, read its pane with `hc read TERMINAL`, using the address `status` shows, and press no keys there. Tell the owner what it asks and the answer you recommend; the owner answers in that pane. A [standing order](#standing-orders) in force replaces both: ask the owner nothing and follow it. A Codex member's question tool does not block it: when one reports a question it asked in its pane, or a handoff you expect from it is missing, read its pane the same way.
 
 Use ordinary messages for blockers, decisions, handoffs and requests. A routine tracker update can stay on the tracker or be sent with `factory.py say operator --no-wake --file /tmp/update.md`. Only the operator's copy can wait. It arrives in full with the next ordinary message if it fits. An oversized update, or one that misses its chance to fit, goes through the ordinary queue. Quiet notes and `status` count waiting updates. Use `inbox --id N[,M][,A-B]` to reread messages by number.
 
@@ -62,7 +62,7 @@ After you press Esc in a working Claude Code member’s pane, check `factory.py 
 |---|---|
 | `working` | Let the member work. |
 | `idle` or `done` | Check who actually owes a report before asking. |
-| `blocked` | Resolve the block if authorized. Ask the owner when only they can. |
+| `blocked` | Resolve the block if authorized. Ask the owner when only they can, unless a [standing order](#standing-orders) is in force. |
 | `error` | Reassign, or retry after the provider's delay. |
 | `starting` | Let `up` finish its readiness check. |
 | `gone` | Run `factory.py up NAME` or reassign. Reconcile pickup before reassigning the same work. |
@@ -78,7 +78,7 @@ A `[factory note]` is an automated observation with no sender to reply to. It ma
 
 | Note | Action |
 |---|---|
-| `NAME is blocked` | Resolve the current block, or ask the owner when only they can. |
+| `NAME is blocked` | Resolve the current block, or ask the owner when only they can, unless a [standing order](#standing-orders) is in force. |
 | `NAME hit an error` | Reassign, or retry after the provider's delay. |
 | Member exit (`exited`, `was killed`, `hc stopped`, `was lost`, or `its harness ended`) | Run `factory.py up NAME` or reassign. Reconcile the pickup report, tracker and inbox before assigning the task again. |
 | `team quiet` | Check who owes a report, then check for ready work. If neither needs action, end your turn without replying. |
@@ -121,7 +121,7 @@ Once the checks pass, use `git worktree remove <path>` without force. Local or r
 Work through ready items within the owner’s scope and the workflow in `FACTORY.md`. Record the goal, priority and constraints on the tracker.
 
 - Take only items the tracker marks ready, as many at a time as `FACTORY.md` allows. Assign, receive reports, review and integrate as above, then take the next. Between them, end your turn as [Messages and status](#messages-and-status) says, also when the owner is away.
-- When an item's criteria cannot be met, keep them as written and have the tracker owner record the blocker. Use authorized recovery or reassignment first. When those options are exhausted, or only the owner can decide, ask the owner once in your pane and set the item aside. Keep task commands inside your sandbox.
+- When an item's criteria cannot be met, keep them as written and have the tracker owner record the blocker. Use authorized recovery or reassignment first. When those options are exhausted, or only the owner can decide, ask the owner once in your pane, unless a [standing order](#standing-orders) is in force, and set the item aside. Keep task commands inside your sandbox.
 - Continue with ready items independent of the blocker and any pending owner decision.
 - When the review rounds in `FACTORY.md` are exhausted, decide how to resolve the remaining findings and carry on.
 - Stop taking items when no independent work is ready, the owner's scope or `FACTORY.md` calls for stopping, or the remaining work needs a member you cannot recover or replace.
@@ -130,6 +130,16 @@ Work through ready items within the owner’s scope and the workflow in `FACTORY
 - On stopping, take no new items. Say why you stopped and what comes next in your pane. Reports can still arrive from live members.
 - The owner may set a read-only ready check in their local `factory.toml`. It runs while the team is quiet. See [setup](cmd_setup.md) for the tracker recipes.
 - If your session ends, the user runs `/factory up`; keep the tracker current enough for that.
+
+### Standing orders
+
+When the owner tells you not to ask them (they are away, the team runs overnight, "don't ask me"), that is a standing order. It is also the owner's go for the items it covers: the bring-up rule in [SKILL.md](../SKILL.md#commands) does not hold them back.
+
+- **Record it before you act on it.** Have the tracker owner open an item titled `Standing order` and keep it in progress under your name, holding the owner's words, the IDs of the items it covers, when it ends and when it was given. It is a record, not work: it takes none of the places `FACTORY.md` allows for items in progress. With no items named, it covers what you could already take. Items that become ready later are covered only if the owner said so. With no end named, it ends when the covered items are integrated or set aside. Only the owner's own words in your pane give, widen or extend one. When the owner narrows or revokes it there, obey at once and have the same item updated.
+- **After compaction, a restart or a bare `/factory`,** reconciliation finds that item. While it is open and its recorded end has not come, the order is in force: carry on with the items it records, without the owner's go.
+- **Decide instead of asking.** While it is in force, ask the owner nothing: use no question tool and end no turn on a question to them. This comes before every instruction in this skill to ask, tell or wait for the owner or another person. Still end your turn to wait for the team. What you would have asked the owner about a covered item, decide yourself: members' `--needs-reply` questions, plan choices and disagreements between members. Have the tracker owner record each decision and its reason on the item it concerns, for the owner to review.
+- **The limits stay.** Being told not to ask authorizes no push, merge, deployment, destructive operation, spending or send outside the team beyond what `FACTORY.md` allows. Still not yours: a decision that the tracker or `FACTORY.md` reserves for the owner, a question about an item the order does not cover, and anything this skill leaves to a person in a pane, such as a trust prompt, a member's question or prompt, or a message that did not start a turn. Leave that pane untouched. Set the one item aside, with the question, the options and your recommendation recorded on it; it then takes no place in progress. Tell the member who asked that its item is set aside for the owner. If it asked through Factory with `--needs-reply`, use `--reply-to N`. Otherwise send an ordinary `say` to the member. Continue with independent work.
+- **When it ends,** have the tracker owner close its item with the reason. Then list in your pane what was integrated, each decision you made for the owner, and each item set aside with its question.
 
 ## Keep state current
 

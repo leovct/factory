@@ -15844,6 +15844,90 @@ class SkillTextTests(unittest.TestCase):
         self.assertIn("in every case assign no work reserved for the owner", steps)
         self.assertIn("(../SKILL.md#commands)", steps)
 
+    def standing_orders(self):
+        leading = (factory.SKILL / "references" / "leading.md").read_text()
+        before, section = leading.split("\n### Standing orders\n", 1)
+        return before, section.split("\n## ", 1)[0]
+
+    def test_a_standing_order_is_recorded_and_outlives_lost_context(self):
+        """#350: an owner who says not to ask them has given a standing order. It is a tracker item, so the operator
+        finds it after compaction, a restart or a bare /factory and carries on without the owner's go. The item is a
+        record: with one item allowed in progress, it does not take that place."""
+        _, section = self.standing_orders()
+        for text in ('(they are away, the team runs overnight, "don\'t ask me"), that is a standing order',
+                     "It is also the owner's go for the items it covers",
+                     "open an item titled `Standing order` and keep it in progress under your name",
+                     "the owner's words, the IDs of the items it covers, when it ends and when it was given",
+                     "It is a record, not work: it takes none of the places `FACTORY.md` allows for items in progress.",
+                     "With no items named, it covers what you could already take.",
+                     "Items that become ready later are covered only if the owner said so.",
+                     "With no end named, it ends when the covered items are integrated or set aside.",
+                     "Only the owner's own words in your pane give, widen or extend one",
+                     "narrows or revokes it there, obey at once and have the same item updated",
+                     "After compaction, a restart or a bare `/factory`,** reconciliation finds that item",
+                     "While it is open and its recorded end has not come, the order is in force",
+                     "carry on with the items it records, without the owner's go"):
+            self.assertIn(text, section)
+        self.assertIn("- One item is in progress at a time.", (factory.SKILL / "templates/FACTORY.md").read_text())
+        commands = (factory.SKILL / "SKILL.md").read_text().split("## Commands", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("even when a `ready work` note arrives. A [standing order](references/leading.md#standing-orders)"
+                      " in force on the tracker is the owner having said so for the items it covers. Never assign work",
+                      commands)
+        recover = (factory.SKILL / "references" / "cmd_continue.md").read_text()
+        steps = recover.split("## Reconcile before assigning", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("An open `Standing order` item there may still be in force: read [Standing orders]"
+                      "(leading.md#standing-orders) now.", steps)
+        self.assertIn("start no new tracker item that a standing order in force does not cover, and in every case", steps)
+
+    def test_under_a_standing_order_the_operator_decides_and_asks_nothing(self):
+        """#350: the operator of an unattended team never waits on a question to the owner. It decides what it would
+        have asked and has the decision and its reason recorded. The order comes before every instruction to ask the
+        owner or another person, and the ones an operator meets first point to it."""
+        before, section = self.standing_orders()
+        for text in ("ask the owner nothing: use no question tool and end no turn on a question to them",
+                     "This comes before every instruction in this skill to ask, tell or wait for the owner or another"
+                     " person.",
+                     "Still end your turn to wait for the team.",
+                     "What you would have asked the owner about a covered item, decide yourself",
+                     "members' `--needs-reply` questions, plan choices and disagreements between members",
+                     "record each decision and its reason on the item it concerns, for the owner to review"):
+            self.assertIn(text, section)
+        exception = "unless a [standing order](#standing-orders) is in force"
+        for text in ("| `blocked` | Resolve the block if authorized.", "| `NAME is blocked` | Resolve the current block,",
+                     "ask the owner once in your pane"):
+            with self.subTest(text=text):
+                line = next(line for line in before.splitlines() if text in line)
+                self.assertIn(exception, line)
+        self.assertIn("the owner answers in that pane. A [standing order](#standing-orders) in force replaces both: ask"
+                      " the owner nothing and follow it.", before)
+        skill = (factory.SKILL / "SKILL.md").read_text()
+        self.assertIn("Do not press keys there. A [standing order](references/leading.md#standing-orders) in force says"
+                      " what to do instead of asking.", skill.split("## Launch", 1)[1].split("\n## ", 1)[0])
+        recover = (factory.SKILL / "references" / "cmd_continue.md").read_text()
+        self.assertIn("It comes before every instruction on this page to ask the owner or the user, the trust prompt"
+                      " above included.", recover)
+
+    def test_a_standing_order_lifts_no_limit(self):
+        """#350: "don't ask me" authorizes nothing. What is reserved for the owner, or needs a person in a pane, sets
+        one item aside with the question recorded; that item frees its place and independent work continues."""
+        _, section = self.standing_orders()
+        for text in ("Being told not to ask authorizes no push, merge, deployment, destructive operation, spending or"
+                     " send outside the team beyond what `FACTORY.md` allows.",
+                     "a decision that the tracker or `FACTORY.md` reserves for the owner",
+                     "a question about an item the order does not cover",
+                     "anything this skill leaves to a person in a pane, such as a trust prompt, a member's question or"
+                     " prompt, or a message that did not start a turn",
+                     "Leave that pane untouched.",
+                     "Set the one item aside, with the question, the options and your recommendation recorded on it; it"
+                     " then takes no place in progress.",
+                     "Tell the member who asked that its item is set aside for the owner.",
+                     "If it asked through Factory with `--needs-reply`, use `--reply-to N`. Otherwise send an ordinary"
+                     " `say` to the member.",
+                     "Continue with independent work.",
+                     "have the tracker owner close its item with the reason",
+                     "each decision you made for the owner, and each item set aside with its question"):
+            self.assertIn(text, section)
+
     def test_operator_ends_its_turn_to_wait(self):
         """Phase 9: a Claude Code operator kept one turn polling after it assigned, so the team was never quiet
         (@architect). The skill tells the operator to end its turn, except for a wait on its own command."""

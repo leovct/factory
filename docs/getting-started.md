@@ -92,6 +92,8 @@ Ask the operator for a small change with a visible result. For example, “Add a
 
 Put work the operator can assign under `## Ready` in `TODO.md`, or mark it ready in your chosen tracker. The team carries that work through the brief's workflow. A quiet note prompts the operator to check for missing reports or ready work. When an owner decision is needed, the operator names it. For ready work added while the team is idle, either tell the operator or set a read-only `ready_check` in your local `factory.toml`. [Setup and ready-check recipes](../skill/references/cmd_setup.md#write-and-validate)
 
+To leave the team running unattended, tell the operator not to ask you, which items that covers and until when: "ship everything in Ready, don't ask me until 8am". The operator has that standing order recorded on the tracker, so it survives a restart or lost context. It then decides the team's questions itself and has each decision and its reason recorded on the item, for you to review. It still sets aside what the brief reserves for you or what needs you in a member's pane, and being told not to ask authorizes nothing in the next paragraph.
+
 Pushing, deploying, destructive actions, spending and sending anything outside the team need your authorization. A project's Pull requests section can separately authorize pushing ticket branches and opening or updating PRs, and merging ready PRs.
 
 ## Stop and come back
