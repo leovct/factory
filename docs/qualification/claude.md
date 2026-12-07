@@ -36,6 +36,7 @@
   - The driver now waits for a quiet team before each quit and for the shell prompt before a restart. A start that never comes back is recorded as not run.
 - **member-switch at 670dd76 did not switch.** `/clear` went in a Factory say as "[from @operator] /clear". From 4954e2f the owner types it through rodeo.
 - **Replace, drop and cancel (#243, #244), as member:** case 11 passes at 55c8103 (run 20261130T153845Z-3213825; held by a blocked prompt). Case 12 passes at 28b58a9 (run 20261130T162614Z-3889597). `cancel` ended the turn, 14.0 s after the stop key. Measured: one stop key on an idle member changed nothing, and a typed, unsent line stayed in its input.
+- **Blocked member without a question tool (#347).** Since #329 a Claude Code member has no question tool, so cases 5 and 11 send it `rm -rf "$(mktemp -d)" && echo TOKEN >> RECEIPT`. At full (bypassPermissions) 2.1.336 asked about it: "Dangerous rm operation on statically-unresolvable target: command substitution output", with "Claude Code will automatically block this request in 1:59" (operator's probe on c3d2d0e, run 20261207T015648Z-714556, 2026-12-07). Case 5 blocked passed with it (peer codex). The same rm inside `sh -c` ran without asking. The owner answers with Enter well within the two minutes. If Claude Code has already denied the prompt, case 5 is `not_run` and case 11's hold ends as `not_run`. Case 5's operator-role peer is now omp, which blocks on its question tool.
 
 <!-- qualify report: generated, do not edit -->
 

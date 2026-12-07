@@ -676,6 +676,13 @@ source = "#329, the operator"
 by = "unit"
 test = "StartMemberTests.test_a_members_own_disallowed_tools_takes_the_question_tool_too"
 
+[[check]]
+id = "QA-100"
+rule = "Qualification blocks a real Claude Code member with an rm whose target is a command substitution, which prompts even at full, and has the owner ask any other member in its own pane; case 5's operator-role peer is omp."
+source = "#347"
+by = "unit"
+test = "QualifyFrameworkTests.test_each_member_is_blocked_the_way_its_harness_allows"
+
 # ---------------------------------------------------------------- Agent choices (observed: reported, never gating)
 
 [[check]]
