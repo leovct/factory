@@ -704,6 +704,13 @@ source = "#347"
 by = "unit"
 test = "QualifyFrameworkTests.test_each_member_is_blocked_the_way_its_harness_allows"
 
+[[check]]
+id = "QA-105"
+rule = "QA-059's omp member is told its ask tool's name and, in its own pane, that the user is asking; a subject that ends a turn without reporting blocked is asked once more, and the not_run keeps the QA terminal's last ten screen lines."
+source = "QA-059 not_run on omp 19.4.7 and 19.4.8"
+by = "unit"
+test = "QualifyFrameworkTests.test_a_member_that_answers_without_blocking_is_asked_once_more"
+
 # ---------------------------------------------------------------- Agent choices (observed: reported, never gating)
 
 [[check]]

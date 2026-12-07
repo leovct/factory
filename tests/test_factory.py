@@ -12068,7 +12068,7 @@ esac
             live._ask(team, "member", "ask me", view)
             live._ask(types.SimpleNamespace(real=True, call=team.call), "member", "ask me")
         self.assertEqual(said, [("say", "lead-dev", "ask me")] * 2)
-        self.assertIn("_ask(team, role, team.adapter.blocked_request(), view)",       # QA-059's case passes the view
+        self.assertIn("_ask(team, role, request, view)",                              # QA-059's case passes the view
                       inspect.getsource(live._case_7_pending_restart))
         request = live.RealAdapter.blocked_request(None)
         self.assertRegex(request, r"\A[A-Za-z0-9 ,.'/-]+\Z")      # what rodeo can type key by key
@@ -12090,6 +12090,7 @@ esac
             adapter = live.RealAdapter(None) if real else live.FixtureAdapter(None)
             return types.SimpleNamespace(real=real, members={"lead-dev": harness}, adapter=adapter,
                                          state=lambda term: states[0], receipt=lambda name: pathlib.Path("/r/prompt"),
+                                         get=lambda term: {"status": {"state": states[0]}, "turn": 0},
                                          call=lambda *a, **k: calls.append(a) or (0, "message 4"),
                                          until=lambda predicate, timeout: predicate()), calls
         request = live.RealAdapter(None).permission_request(pathlib.Path("/r/prompt"), "tok")
@@ -12105,8 +12106,8 @@ esac
             for harness in ("agy", "omp", "opencode", "pi", "codex"):
                 team, calls = team_of(harness)
                 live._block(team, view)
-                self.assertEqual((calls, typed[-2:]), ([], [("type", live.RealAdapter.blocked_request(None)),
-                                                            ("keys", "enter")]), harness)
+                request = live.RealAdapter(None).blocked_request(harness, in_pane=True)
+                self.assertEqual((calls, typed[-2:]), ([], [("type", request), ("keys", "enter")]), harness)
             team, calls = team_of("claude", real=False)
             live._block(team, view)
             self.assertEqual(calls, [("say", "lead-dev", "FAKE: blocks_once")])
@@ -12137,7 +12138,7 @@ esac
             typed.clear()
             answer()                                         # only Claude Code's prompt times out
             self.assertEqual((how, typed), ("blocked", [("focus", "@lead-dev"), ("keys", "enter")]))
-        self.assertIn("_block(team, view)", inspect.getsource(live.case_5))
+        self.assertIn("_until_blocked(team, member, lambda: _block(team, view), 300)", inspect.getsource(live.case_5))
         self.assertIn("_prompt_lapsed(team, member)", inspect.getsource(live.case_5))
         self.assertIn("answer_by = time.monotonic() + ANSWER_WITHIN", inspect.getsource(live.case_5))
         self.assertLess(live.ANSWER_WITHIN + 15, 120)       # the answer lands before the two-minute denial
@@ -12146,7 +12147,7 @@ esac
         # is not pressed, and the trial is not_run rather than judged as typed while blocked.
         with tempfile.TemporaryDirectory() as directory, patch.object(live.time, "sleep", lambda s: None):
             rows, run = [], types.SimpleNamespace(row=lambda *a, **k: rows.append((a, k)))
-            seen = iter(["blocked"])
+            seen = iter(["blocked", "blocked"])    # the turn before the request, then blocked
 
             def call(*a, **k):
                 if a[0] == "say" and "mktemp" not in a[2]:
@@ -12160,6 +12161,7 @@ esac
                     return False
             team = Team(real=True, members={"lead-dev": "claude"}, adapter=live.RealAdapter(None),
                         member=lambda name: "t3", call=call, state=lambda term: next(seen, "idle"),
+                        get=lambda term: {"status": {"state": next(seen, "idle")}, "turn": 0},
                         receipt=lambda name: pathlib.Path(directory) / name, until=lambda predicate, timeout: predicate())
             box = types.SimpleNamespace(msgs={}, outcome=lambda ident, name: {"o": "queued", "why": "blocked"})
             log = types.SimpleNamespace(read_box=lambda: ([], box))
@@ -12179,6 +12181,77 @@ esac
                 with self.assertRaises(Started):
                     live.case_5(None, role, "claude", live.RealAdapter)
         self.assertEqual([c.kwargs["peer"] for c in team_for.call_args_list], [None, "omp"])  # omp blocks (QA-059)
+
+    def test_a_member_that_answers_without_blocking_is_asked_once_more(self):
+        """QA-059 at ec38079: omp 19.4.7 and 19.4.8 answered the owner's request in text and settled, so the row was
+        not_run. omp is told its ask tool's name and, in its own pane, that the user is asking; a subject that ends a
+        turn without blocking is asked once more, and the not_run keeps the QA terminal's last screen lines."""
+        import live
+        adapter = live.RealAdapter(None)
+        typed = adapter.blocked_request("omp", in_pane=True)
+        self.assertIn("Call your ask tool now", typed)
+        self.assertIn("I am the user, typing this in your own pane", typed)
+        self.assertRegex(typed, r"\A[A-Za-z0-9 ,.'/-]+\Z")      # what rodeo can type key by key
+        said = adapter.blocked_request("omp")                   # an omp operator gets it from a member's say
+        self.assertIn("ask tool", said)
+        self.assertNotIn("pane", said)
+        for harness in (None, "codex", "pi", "agy", "opencode"):
+            self.assertEqual(adapter.blocked_request(harness, in_pane=True), adapter.blocked_request(None), harness)
+        self.assertEqual(live.FixtureAdapter(None).blocked_request("omp", in_pane=True), "FAKE: blocks_once")
+
+        def team_of(*records):
+            """Each record is one terminal.get: (state, turn); the last repeats. until polls five times."""
+            seen, asks = iter(records), []
+
+            def get(term):
+                state, turn = next(seen, records[-1])
+                return {"status": {"state": state}, "turn": turn}
+
+            def until(predicate, timeout):
+                return next((v for v in (predicate() for _ in range(5)) if v), None)
+            return types.SimpleNamespace(get=get, until=until), asks
+
+        for records, result, count in (
+                ((("done", 3), ("blocked", 4)), 1, 1),                          # blocked at once
+                ((("done", 3), ("done", 3), ("blocked", 4)), 1, 1),             # the old turn's done is not settling
+                ((("done", 3), ("working", 3), ("done", 4), ("done", 4), ("blocked", 5)), 2, 2),   # answered in text
+                ((("done", 3), ("done", 4), ("done", 4), ("idle", 5)), None, 2),                  # twice: not_run
+                ((("idle", 3), ("working", 3)), None, 1)):                      # still working at the timeout
+            team, asks = team_of(*records)
+            self.assertEqual(live._until_blocked(team, "t3", lambda asks=asks: asks.append(1), 300), result, records)
+            self.assertEqual(len(asks), count, records)
+
+        screen = "\n".join([f"line {i}" for i in range(14)] + ["", "x" * 500, "   ", "last"])
+        qa = types.SimpleNamespace(rpc=lambda method, params: {"text": screen})
+        tail = live._screen_tail(types.SimpleNamespace(qa=qa), "t3")
+        self.assertEqual((len(tail), tail[-1], len(tail[-2]), tail[0]), (10, "last", 200, "line 6"))
+
+        def gone(method, params):
+            raise live.HcError({"message": "no such terminal", "data": {"kind": "not_found"}})
+        self.assertEqual(live._screen_tail(types.SimpleNamespace(qa=types.SimpleNamespace(rpc=gone)), "t3"),
+                         ["unreadable: not_found: no such terminal"])
+
+        # Case 7: an omp member that settles twice without blocking leaves a not_run with its screen, asked twice in
+        # its own pane with the omp wording.
+        class Team(types.SimpleNamespace):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+        rows, asked = [], []
+        team = Team(real=True, adapter=adapter, qa=qa, state=lambda term: "done", **vars(team_of(
+            ("done", 3), ("done", 4), ("done", 4), ("done", 5))[0]))
+        run = types.SimpleNamespace(row=lambda *a, **k: rows.append((a, k)))
+        with patch.object(live, "_team_for", return_value=(team, None)), patch.object(live, "_up", return_value=True), \
+                patch.object(live, "_rodeo", return_value="view"), patch.object(live, "_subject", return_value="t3"), \
+                patch.object(live, "_ask", side_effect=lambda *a: asked.append(a)):
+            live._case_7_pending_restart(run, "member", "omp", live.RealAdapter)
+        self.assertEqual(asked, [(team, "member", typed, "view")] * 2)
+        (args, kwargs), = rows
+        self.assertEqual(args[:5], (7, "pending-restart", "member", "omp", "not_run"))
+        self.assertEqual(kwargs["reason"], "the lead-dev never reported blocked, asked again if it settled (last done)")
+        self.assertEqual(kwargs["proof"], {"screen_tail": tail})
 
     def test_the_handoff_judge_refuses_polling_and_an_earlier_note(self):
         """phase_10.md §2's negative controls: an operator that keeps working after the assignment, a quiet note

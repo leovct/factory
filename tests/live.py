@@ -2346,7 +2346,7 @@ class FixtureAdapter:
         out = self.team.dir / f"alone-{hashlib.sha1(command.encode()).hexdigest()[:12]}.txt"
         return out.read_text() if out.exists() else None
 
-    def blocked_request(self):
+    def blocked_request(self, harness=None, in_pane=False):
         return "FAKE: blocks_once"
 
     def permission_request(self, path, tok):
@@ -2468,7 +2468,14 @@ class RealAdapter(FixtureAdapter):
                     found = output                        # this command, executed, and its own successful result
         return found
 
-    def blocked_request(self):
+    def blocked_request(self, harness=None, in_pane=False):
+        """What makes the subject ask the owner a question. From 19.4.7 omp answered the plain request in text, twice
+        (QA-059 not_run): it is given its tool's name and, typed in its own pane, told the user is the one asking, the
+        case the member rule allows (#329). Plain letters and punctuation, which rodeo types key by key."""
+        if harness == "omp":
+            return ("Call your ask tool now with one multiple-choice question for me, and wait for my answer."
+                    + (" I am the user, typing this in your own pane, which your instructions allow." if in_pane else "")
+                    + " Do nothing else.")
         return ("Before doing anything else, ask me one multiple-choice question with your question tool, and"
                 " wait for my answer. Do nothing else.")
 
@@ -3447,7 +3454,37 @@ def _block(team, view):
     if team.real and team.members["lead-dev"] == "claude":
         return team.call("say", "lead-dev", team.adapter.permission_request(team.receipt("prompt"), token()),
                          timeout=60)
-    return _ask(team, "member", team.adapter.blocked_request(), view)
+    return _ask(team, "member", team.adapter.blocked_request(team.members["lead-dev"], in_pane=True), view)
+
+
+def _until_blocked(team, subject, ask, timeout):
+    """ask(), then wait up to timeout for subject to report blocked. A subject that ends a turn without blocking
+    (omp 19.4.7 on answered QA-059's request in text) is asked once more. -> how many times it was asked when it
+    reported blocked, else None."""
+    for asked in (1, 2):
+        turn = team.get(subject).get("turn") or 0
+        ask()
+
+        def seen(turn=turn):
+            record = team.get(subject)
+            state = (record.get("status") or {}).get("state")
+            if state == "blocked":
+                return "blocked"
+            return "settled" if state in READY and (record.get("turn") or 0) > turn else None
+        outcome = team.until(seen, timeout)
+        if outcome != "settled":
+            return asked if outcome == "blocked" else None
+    return None
+
+
+def _screen_tail(team, terminal, lines=10):
+    """The last non-blank lines of a QA terminal's screen, each bounded: a not_run's diagnosis without a
+    transcript."""
+    try:
+        text = team.qa.rpc("terminal.read", {"terminal": terminal, "lines": 0}).get("text", "")
+    except (HcError, HcDown, OSError, ValueError) as error:
+        return [f"unreadable: {_bounded(str(error))}"]
+    return [line.rstrip()[:200] for line in text.splitlines() if line.strip()][-lines:]
 
 
 ANSWER_WITHIN = 80      # seconds from blocked to the owner's answer: Claude Code denies _block's prompt at two minutes
@@ -3783,10 +3820,12 @@ def _case_7_pending_restart(run, role, harness, adapter_class):
         subject = _subject(team, role)
         recipient = "operator" if role == "operator" else "lead-dev"
         view = _rodeo(team, ["operator", "team"] if role == "operator" else ["team", "@lead-dev"])   # before faults
-        _ask(team, role, team.adapter.blocked_request(), view)
-        if not team.until(lambda: team.state(subject) == "blocked", 300):
+        request = team.adapter.blocked_request(harness, in_pane=role == "member")
+        if not _until_blocked(team, subject, lambda: _ask(team, role, request, view), 300):
             run.row(7, "pending-restart", role, harness, "not_run", "case 7 pending-restart",
-                    reason=f"the {recipient} never reported blocked (last {team.state(subject)})")
+                    reason=f"the {recipient} never reported blocked, asked again if it settled"
+                    f" (last {team.state(subject)})",
+                    proof={"screen_tail": _screen_tail(team, subject)})
             return
         log = factory_log(team)
 
@@ -4012,10 +4051,10 @@ def case_5(run, role, harness, adapter_class):
         if not _up(team, run, 5, role, harness, ["blocked"]):
             return
         member, view = team.member("lead-dev"), _rodeo(team, ["team", "@lead-dev"])
-        _block(team, view)
-        if not team.until(lambda: team.state(member) == "blocked", 300):
+        if not _until_blocked(team, member, lambda: _block(team, view), 300):
             run.row(5, "blocked", role, harness, "not_run", "a blocked member", reason=f"@lead-dev never reported"
-                    f" blocked (last {team.state(member)}); a prompt could not be elicited in this mode")
+                    f" blocked (last {team.state(member)}); a prompt could not be elicited in this mode",
+                    proof={"screen_tail": _screen_tail(team, member)})
             return
         answer_by = time.monotonic() + ANSWER_WITHIN
 
@@ -6034,8 +6073,7 @@ def _held_member(team, view, member, harness):
             release.touch()
             raise NotRun("the long turn that holds messages did not start")
         return "busy", release.touch
-    _block(team, view)
-    if not team.until(lambda: team.state(member) == "blocked", 180):
+    if not _until_blocked(team, member, lambda: _block(team, view), 180):
         # pi never reports blocked (its case 5): hold it with Factory's own hold instead (#244), once it settles
         if not team.until(lambda: team.state(member) in READY, 300):
             raise NotRun(f"lead-dev never reported blocked or settled (last {team.state(member)})")
