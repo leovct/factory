@@ -2325,6 +2325,10 @@ class FixtureAdapter:
     def act_append(self, path, token):
         return f"ACT append {path} {token}"
 
+    def act_append_steps(self, path, tokens):
+        """One request per token, all in one message, done in order."""
+        return [self.act_append(path, token) for token in tokens]
+
     def act_run(self, path, command):
         return f"ACT run {path} {command}"
 
@@ -2429,6 +2433,16 @@ class RealAdapter(FixtureAdapter):
     def act_append(self, path, token):
         return (f"Using your shell tool, append one line containing exactly {token} to the file {path}"
                 " (create it if needed). Then reply with the single word done.")
+
+    def act_append_steps(self, path, tokens):
+        """Numbered steps of one task, and only the last asks for a reply: with a reply asked at every step, luna
+        under omp 19.4.8 did the first and replied done (QA-089 at 611b924, order [0])."""
+        n = len(tokens)
+        return [f"Step {i} of {n} in this message: using your shell tool, append one line containing exactly {token}"
+                f" to the file {path} (create it if needed). "
+                + ("Then, with all the steps done in order, reply with the single word done." if i == n else
+                   "Don't reply yet: the next step is further down this message.")
+                for i, token in enumerate(tokens, 1)]
 
     def act_run(self, path, command):
         return (f"Using your shell tool, run exactly this command: {command}; echo \"exit $?\" >> {path}"
@@ -3695,9 +3709,8 @@ def _case_7_main(run, role, harness, adapter_class):
         receipt2 = team.receipt("multiline")
         marks = [token() for _ in range(3)]
         filler = "\n".join(f"line {n}: filler for a long message" for n in range(400))
-        text = "\n".join([team.adapter.act_append(receipt2, marks[0]), filler,
-                          team.adapter.act_append(receipt2, marks[1]), filler,
-                          team.adapter.act_append(receipt2, marks[2])])
+        steps = team.adapter.act_append_steps(receipt2, marks)
+        text = "\n".join([steps[0], filler, steps[1], filler, steps[2]])
         body = team.dir / "multiline.md"
         body.write_text(text)
         recipient = "lead-dev" if role == "member" else "operator"

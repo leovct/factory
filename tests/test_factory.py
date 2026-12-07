@@ -12254,6 +12254,28 @@ esac
         self.assertEqual(kwargs["reason"], "the lead-dev never reported blocked, asked again if it settled (last done)")
         self.assertEqual(kwargs["proof"], {"screen_tail": tail})
 
+    def test_a_long_message_asks_for_its_steps_and_one_reply(self):
+        """QA-089 at 611b924: the multiline message held three act_appends, each asking for a reply, and the omp member
+        did the first and replied done (order [0]). Its markers are now numbered steps of one task, and only the
+        last step asks for a reply; the fixture keeps one ACT line per marker."""
+        import live
+        path, toks = pathlib.Path("/w/receipt.txt"), ["ZQAAAAAAAA", "ZQBBBBBBBB", "ZQCCCCCCCC"]
+        steps = live.RealAdapter(None).act_append_steps(path, toks)
+        self.assertEqual(len(steps), 3)
+        for i, (step, tok) in enumerate(zip(steps, toks), 1):
+            self.assertTrue(step.startswith(f"Step {i} of 3 in this message: "), step)
+            self.assertEqual((step.count(tok), step.count(str(path))), (1, 1), step)
+            self.assertEqual([t for t in toks if t in step], [tok])
+        self.assertEqual(["reply with the single word done" in s for s in steps], [False, False, True])
+        self.assertEqual(["Don't reply yet" in s for s in steps], [True, True, False])
+        self.assertEqual(live.RealAdapter(None).act_append_steps(path, toks[:1])[0].count("reply with"), 1)
+        fixture = live.FixtureAdapter(None)
+        self.assertEqual(fixture.act_append_steps(path, toks), [fixture.act_append(path, t) for t in toks])
+        source = inspect.getsource(live._case_7_main)
+        self.assertIn("steps = team.adapter.act_append_steps(receipt2, marks)", source)
+        self.assertIn('"\\n".join([steps[0], filler, steps[1], filler, steps[2]])', source)
+        self.assertNotIn("act_append(receipt2", source)
+
     def test_another_agents_message_with_the_queued_work_leaves_the_restart_row_not_run(self):
         """QA-059 at 0c24285: the QA operator's own stand-by reached the omp member in one input with both queued
         act_appends, and neither was done. Factory's part held, so a shortfall is not_run when each stored ID left

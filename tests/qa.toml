@@ -718,6 +718,13 @@ source = "QA-059 failed on 0c24285: the QA operator's stand-by arrived with the 
 by = "unit"
 test = "QualifyFrameworkTests.test_another_agents_message_with_the_queued_work_leaves_the_restart_row_not_run"
 
+[[check]]
+id = "QA-107"
+rule = "QA-089's long message is one task: its three markers are numbered steps, and only the last step asks the member to reply."
+source = "QA-089 failed on 611b924: the omp member did the first of three act_appends, each asking for a reply, and replied done"
+by = "unit"
+test = "QualifyFrameworkTests.test_a_long_message_asks_for_its_steps_and_one_reply"
+
 # ---------------------------------------------------------------- Agent choices (observed: reported, never gating)
 
 [[check]]
