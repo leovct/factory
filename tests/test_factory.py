@@ -12191,6 +12191,7 @@ esac
         typed = adapter.blocked_request("omp", in_pane=True)
         self.assertIn("Call your ask tool now", typed)
         self.assertIn("I am the user, typing this in your own pane", typed)
+        self.assertIn("which colour I prefer, red or blue", typed)   # about no task: no stand-by from the operator
         self.assertRegex(typed, r"\A[A-Za-z0-9 ,.'/-]+\Z")      # what rodeo can type key by key
         said = adapter.blocked_request("omp")                   # an omp operator gets it from a member's say
         self.assertIn("ask tool", said)
@@ -12252,6 +12253,67 @@ esac
         self.assertEqual(args[:5], (7, "pending-restart", "member", "omp", "not_run"))
         self.assertEqual(kwargs["reason"], "the lead-dev never reported blocked, asked again if it settled (last done)")
         self.assertEqual(kwargs["proof"], {"screen_tail": tail})
+
+    def test_another_agents_message_with_the_queued_work_leaves_the_restart_row_not_run(self):
+        """QA-059 at 0c24285: the QA operator's own stand-by reached the omp member in one input with both queued
+        act_appends, and neither was done. Factory's part held, so a shortfall is not_run when each stored ID left
+        undone had such a say delivered in its own input; one queued, dropped, delivered in another input or sharing
+        only a done ID's input counts for nothing. A pass still needs each stored ID acted on once, and a broken hold
+        or a repeat is still a fail."""
+        import live
+        def msg(sender, to, kind="say"):
+            return {"from": sender, "to": to, "kind": kind}
+        msgs = {1: msg("operator", ["lead-dev"], "brief"), 2: msg("lead-dev", ["operator"]),
+                3: msg("factory", ["operator"], "note"), 4: msg("operator", ["lead-dev"]),
+                5: msg("operator", ["lead-dev"]),
+                6: msg("operator", ["lead-dev"]),                      # the stand-by, in the work's input
+                7: msg("operator", ["lead-dev"]),                      # queued, never delivered
+                8: msg("operator", ["lead-dev"]),                      # dropped
+                9: msg("operator", ["lead-dev"]),                      # delivered after the work, in a later input
+                10: msg("operator", ["lead-dev"]),                     # the same turn number on another terminal
+                11: msg("factory", ["lead-dev"], "note"),              # not a say
+                12: msg("lead-dev", ["operator"])}                     # to someone else
+        delivered = {"o": "delivered", "term": "t3", "turn": 4}
+        outcomes = {(4, "lead-dev"): delivered, (5, "lead-dev"): delivered, (6, "lead-dev"): delivered,
+                    (7, "lead-dev"): {"o": "queued", "why": "blocked"},
+                    (8, "lead-dev"): {"o": "dropped", "term": "t3", "turn": 4},
+                    (9, "lead-dev"): {**delivered, "turn": 5}, (10, "lead-dev"): {**delivered, "term": "t5"},
+                    (11, "lead-dev"): delivered, (12, "operator"): {**delivered, "term": "t1"}}
+        box = types.SimpleNamespace(msgs=msgs, outcome=lambda ident, to: outcomes.get((ident, to),
+                                                                                    {"o": "queued", "why": "waiting"}))
+        self.assertEqual(live._interjections(box, "lead-dev", [4, 5]), [[6], [6]])      # QA-059's one input
+        self.assertEqual(live._interjections(box, "lead-dev", [5]), [[4, 6]])           # any foreign say in it
+        self.assertEqual(live._interjections(box, "lead-dev", [4, None]), [[5, 6], []])  # one never stored
+        outcomes[(5, "lead-dev")] = {**delivered, "turn": 5}                             # #5 in its own input
+        self.assertEqual(live._interjections(box, "lead-dev", [4, 5]), [[6], [9]])
+        outcomes[(6, "lead-dev")] = {**delivered, "turn": 6}
+        outcomes[(9, "lead-dev")] = {**delivered, "turn": 6}
+        self.assertEqual(live._interjections(box, "lead-dev", [4, 5]), [[], []])        # later inputs: nothing
+        outcomes[(4, "lead-dev")] = outcomes[(5, "lead-dev")] = {"o": "queued", "why": "blocked"}
+        self.assertEqual(live._interjections(box, "lead-dev", [4, 5]), [[], []])        # the work never delivered
+        self.assertEqual(live._interjections(box, "operator", []), [])
+
+        judge = live.judge_pending_restart
+        self.assertEqual(judge(True, [1, 1], [[6], [6]]), ("pass", None))
+        self.assertEqual(judge(True, [1, 1], [[], []]), ("pass", None))
+        for counts, interjected in (([0, 0], [[6], [6]]),       # QA-059 at 0c24285: both undone, one shared input
+                                    ([1, 0], [[], [9]]),         # only #5 undone, with a say in its own input
+                                    ([0, 1], [[6], []])):        # the inverse
+            status, reason = judge(True, counts, interjected)
+            self.assertEqual(status, "not_run", (counts, interjected))
+            self.assertIn("reached the recipient in the same input as each queued item left undone", reason)
+        for held, counts, interjected in (
+                (True, [1, 0], [[6], []]),                       # the say shared only the done #4's input
+                (True, [0, 1], [[], [9]]),                       # the inverse
+                (True, [0, 0], [[6], []]),                       # #5 undone with no say in its input
+                (True, [0, 0], [[], []]), (False, [0, 0], [[6], [6]]), (True, [2, 0], [[6], [6]]),
+                (False, [1, 1], [[], []])):
+            self.assertEqual(judge(held, counts, interjected), ("fail", "see proof"), (held, counts, interjected))
+        source = inspect.getsource(live._case_7_pending_restart)
+        self.assertIn("driver = [int(m.group(1)) if m else None for m in (first, second)]", source)
+        self.assertIn("interjected = _interjections(log.read_box()[1], recipient, driver)", source)
+        self.assertIn('"interjected": interjected', source)
+        self.assertIn("status, reason = judge_pending_restart(held, counts, interjected)", source)
 
     def test_the_handoff_judge_refuses_polling_and_an_earlier_note(self):
         """phase_10.md §2's negative controls: an operator that keeps working after the assignment, a quiet note

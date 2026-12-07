@@ -711,6 +711,13 @@ source = "QA-059 not_run on omp 19.4.7 and 19.4.8"
 by = "unit"
 test = "QualifyFrameworkTests.test_a_member_that_answers_without_blocking_is_asked_once_more"
 
+[[check]]
+id = "QA-106"
+rule = "QA-059's omp member is asked a fixed question about no task, and a pending-restart row is not_run, not a Factory fail, only when each stored ID left undone had another QA agent's committed say delivered in its own input; a pass still needs each stored ID acted on once."
+source = "QA-059 failed on 0c24285: the QA operator's stand-by arrived with the queued work"
+by = "unit"
+test = "QualifyFrameworkTests.test_another_agents_message_with_the_queued_work_leaves_the_restart_row_not_run"
+
 # ---------------------------------------------------------------- Agent choices (observed: reported, never gating)
 
 [[check]]
