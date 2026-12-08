@@ -42,7 +42,13 @@ Or run GLM 5.3 as a pi member, with a Fable architect, an Opus lead developer an
 
 ## Quickstart
 
-Install `hc` 0.1.20 or newer, rodeo, Python 3.11+, Git and a signed-in harness. Then install the skill, for Claude Code with `npx skills add pkieltyka/factory -g -a claude-code`. [Other harnesses and a manual install](docs/getting-started.md#install-the-skill)
+You need `hc` 0.1.20 or newer, rodeo, Python 3.11+, Git and a signed-in harness. Then install the skill:
+
+```bash
+npx skills add pkieltyka/factory -g
+```
+
+`-g` installs it for your user, so it works in every project. [More install options](docs/getting-started.md#install-the-skill)
 
 From your project directory, run `rodeo --session first-factory` and start your operator harness in its pane. In Claude Code, enter the commands below. [Other harness invocations](docs/getting-started.md#operator-harnesses)
 

@@ -10,15 +10,24 @@ The default `full` permissions assume a safe machine such as a sandbox or VM. Ch
 
 ## Install the skill
 
-Install the skill in the harness that will run the operator. Factory supplies each member's instructions at launch. With Node.js, the `skills` CLI installs it from GitHub:
+Install the skill in the harness that will run the operator. Factory supplies each member's instructions at launch.
+
+### With the skills CLI
+
+With Node.js, one command installs it from GitHub:
 
 ```bash
-npx skills add pkieltyka/factory -g -a claude-code
+npx skills add pkieltyka/factory -g
 ```
 
-It copies `skill/` to `~/.claude/skills/factory` after you confirm, and replaces that folder if it already exists. Run it again to update. For Codex, `-a codex` installs to `~/.agents/skills/factory`. For Antigravity CLI, `-a antigravity-cli` installs there too and links `~/.gemini/config/skills/factory` to it.
+- **`-g`** installs it for your user, so it works in every project. Without it, the skill goes into the current project only.
+- **Harnesses:** it asks which agents to install for, and preselects the ones it detects. It puts the skill in `~/.agents/skills/factory`, which Codex reads, and links `~/.claude/skills/factory` to it for Claude Code. Pick Antigravity CLI to also link `~/.gemini/config/skills/factory`.
+- **Updating:** run the same command again. It replaces the installed copy after you confirm.
+- **Without prompts:** name the agents, for example `npx skills add pkieltyka/factory -g -a claude-code codex -y`.
 
-For pi, omp or OpenCode, or without Node.js, install by hand. Clone this checkout somewhere separate from your project.
+### By hand
+
+For pi, omp or OpenCode, or without Node.js, copy the skill yourself. Clone this checkout somewhere separate from your project:
 
 ```bash
 git clone https://github.com/pkieltyka/factory
