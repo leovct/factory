@@ -10,7 +10,15 @@ The default `full` permissions assume a safe machine such as a sandbox or VM. Ch
 
 ## Install the skill
 
-Install the skill in the harness that will run the operator. Factory supplies each member's instructions at launch. Clone this checkout somewhere separate from your project.
+Install the skill in the harness that will run the operator. Factory supplies each member's instructions at launch. With Node.js, the `skills` CLI installs it from GitHub:
+
+```bash
+npx skills add pkieltyka/factory -g -a claude-code
+```
+
+It copies `skill/` to `~/.claude/skills/factory` after you confirm, and replaces that folder if it already exists. Run it again to update. For Codex, `-a codex` installs to `~/.agents/skills/factory`. For Antigravity CLI, `-a antigravity-cli` installs there too and links `~/.gemini/config/skills/factory` to it.
+
+For pi, omp or OpenCode, or without Node.js, install by hand. Clone this checkout somewhere separate from your project.
 
 ```bash
 git clone https://github.com/pkieltyka/factory
