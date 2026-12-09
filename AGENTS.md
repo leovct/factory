@@ -2,7 +2,7 @@
 
 ## How to test
 
-- **Unit suite:** `python3 tests/test_factory.py`, on a fake `hc`. Run it with `FACTORY_TEST_HC=real` too, which adds the tests against a private real `hc` core. CI runs both. Nothing below runs in CI.
+- **Unit suite:** `python3 tests/test_factory.py`, on a fake `hc`. Run it with `FACTORY_TEST_HC=real` too, which adds the tests against a private real `hc` core. CI runs both, and `python3 tests/test_scheduler.py`, the scheduler engine's tests, which need no `hc`. Nothing below runs in CI.
 - **QA gate:** a local check the owner runs, against the checklist `tests/qa.toml`, with the runner `tests/qa.py`.
   - `python3 tests/qa.py list` prints the checklist.
   - `python3 tests/qa.py run --fake` runs every `unit` row; the other rows are `not_run` ("real mode only"). It needs no `hc`, no login and no network.

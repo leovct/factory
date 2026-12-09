@@ -18,6 +18,7 @@ jobs:
           git config --global user.name "factory CI"
           git config --global user.email "ci@example.invalid"
           python3 tests/test_factory.py
+          python3 tests/test_scheduler.py
   test-python311:
     runs-on: ubuntu-latest
     steps:
@@ -30,6 +31,7 @@ jobs:
           git config --global user.name "factory CI"
           git config --global user.email "ci@example.invalid"
           python3 tests/test_factory.py
+          python3 tests/test_scheduler.py
   test-real-hc:
     runs-on: ubuntu-latest
     steps:

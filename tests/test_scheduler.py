@@ -1,0 +1,601 @@
+"""Scheduler engine tests: the cron matcher, check files, the probe contract, ticket dedup and the noise repeat rule.
+GitHub is a fake tracker in memory; probes are real shell commands in a temporary project."""
+import contextlib
+import datetime
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+SCRIPT = pathlib.Path(__file__).resolve().parent.parent / "skill/scripts/scheduler.py"
+spec = importlib.util.spec_from_file_location("scheduler", SCRIPT)
+scheduler = importlib.util.module_from_spec(spec)
+sys.modules["scheduler"] = scheduler    # dataclasses resolve their module by name
+spec.loader.exec_module(scheduler)
+
+UTC = datetime.timezone.utc
+PARIS = ZoneInfo("Europe/Paris")
+
+
+def utc(*args):
+    return datetime.datetime(*args, tzinfo=UTC)
+
+
+def paris(*args):
+    return datetime.datetime(*args, tzinfo=PARIS).astimezone(UTC)
+
+
+class CronTests(unittest.TestCase):
+    def slots(self, text):
+        return scheduler.parse_cron(text)
+
+    def test_lists_ranges_and_steps(self):
+        c = self.slots("5,35 9-11 * * 1-5")
+        self.assertEqual(c.minutes, {5, 35})
+        self.assertEqual(c.hours, {9, 10, 11})
+        self.assertEqual(c.weekdays, {1, 2, 3, 4, 5})
+        self.assertEqual(self.slots("*/20 */6 * * *").minutes, {0, 20, 40})
+        self.assertEqual(self.slots("*/20 */6 * * *").hours, {0, 6, 12, 18})
+        self.assertEqual(self.slots("10-50/20 3 * * *").minutes, {10, 30, 50})
+        self.assertEqual(self.slots("0 3/8 * * *").hours, {3, 11, 19})
+        self.assertEqual(self.slots("0 0 * * 0,7").weekdays, {0}, "7 is Sunday too")
+        self.assertEqual(self.slots("0 0 1,15 1-3,12 *").days, {1, 15})
+
+    def test_invalid_expressions(self):
+        for text in ("* * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8",
+                     "5-1 * * * *", "*/0 * * * *", "0 9 * * mon", "a b c d e"):
+            with self.subTest(text=text), self.assertRaises(scheduler.Error):
+                scheduler.parse_cron(text)
+
+    def test_day_fields(self):
+        weekdays = self.slots("0 9 * * 1-5")
+        self.assertTrue(weekdays.matches(datetime.datetime(2026, 12, 7, 9, 0)))     # Monday
+        self.assertFalse(weekdays.matches(datetime.datetime(2026, 12, 6, 9, 0)))    # Sunday
+        either = self.slots("0 9 1 * 1")    # like cron: the 1st or any Monday
+        self.assertTrue(either.matches(datetime.datetime(2026, 12, 1, 9, 0)))       # Tuesday the 1st
+        self.assertTrue(either.matches(datetime.datetime(2026, 12, 7, 9, 0)))       # Monday the 7th
+        self.assertFalse(either.matches(datetime.datetime(2026, 12, 8, 9, 0)))
+        both = self.slots("0 9 1-7 * *")
+        self.assertFalse(both.matches(datetime.datetime(2026, 12, 8, 9, 0)))
+
+    def test_latest_slot_is_local_time(self):
+        cron = self.slots("47 8 * * 1-5")
+        now = paris(2026, 12, 9, 12, 0)    # Wednesday, CET (UTC+1)
+        self.assertEqual(scheduler.latest_slot(cron, now, PARIS), utc(2026, 12, 9, 7, 47))
+        self.assertEqual(scheduler.latest_slot(cron, paris(2026, 12, 9, 8, 47), PARIS), utc(2026, 12, 9, 7, 47),
+                         "a slot at the current minute counts")
+        self.assertEqual(scheduler.latest_slot(cron, paris(2026, 12, 9, 8, 46), PARIS), utc(2026, 12, 8, 7, 47))
+        monday = paris(2026, 12, 7, 8, 0)
+        self.assertEqual(scheduler.latest_slot(cron, monday, PARIS), utc(2026, 12, 4, 7, 47), "Friday's slot")
+
+    def test_dst_spring_forward(self):
+        cron = self.slots("47 8 * * *")
+        # 2026-03-29: Paris goes from UTC+1 to UTC+2 at 02:00.
+        self.assertEqual(scheduler.latest_slot(cron, paris(2026, 3, 29, 12, 0), PARIS), utc(2026, 3, 29, 6, 47))
+        self.assertEqual(scheduler.latest_slot(cron, paris(2026, 3, 28, 12, 0), PARIS), utc(2026, 3, 28, 7, 47))
+        skipped = self.slots("30 2 * * *")    # 02:30 does not exist that day
+        self.assertEqual(scheduler.latest_slot(skipped, paris(2026, 3, 29, 12, 0), PARIS), utc(2026, 3, 28, 1, 30))
+
+    def test_dst_fall_back_runs_once(self):
+        # 2026-10-25: Paris goes from UTC+2 to UTC+1 at 03:00, so 02:30 happens twice.
+        cron = self.slots("30 2 * * *")
+        first = utc(2026, 10, 25, 0, 30)
+        self.assertEqual(scheduler.latest_slot(cron, utc(2026, 10, 25, 2, 0), PARIS), first)
+        self.assertFalse(scheduler.is_due(cron, first + datetime.timedelta(minutes=1), utc(2026, 10, 25, 2, 0), PARIS),
+                         "the repeated 02:30 is not a second slot")
+        self.assertEqual(scheduler.latest_slot(self.slots("47 8 * * *"), paris(2026, 10, 26, 12, 0), PARIS),
+                         utc(2026, 10, 26, 7, 47))
+
+    def test_missed_slots_run_once(self):
+        cron = self.slots("47 8,14 * * *")
+        last = utc(2026, 12, 6, 8, 0)
+        now = utc(2026, 12, 9, 10, 0)    # six slots missed
+        self.assertTrue(scheduler.is_due(cron, last, now, PARIS))
+        self.assertFalse(scheduler.is_due(cron, now, now + datetime.timedelta(minutes=5), PARIS), "one run covers them")
+        self.assertTrue(scheduler.is_due(cron, now, paris(2026, 12, 9, 14, 47), PARIS), "until the next slot")
+
+    def test_lookback_is_seven_days(self):
+        monthly = self.slots("47 8 1 * *")
+        self.assertTrue(scheduler.is_due(monthly, None, paris(2026, 12, 7, 12, 0), PARIS))
+        self.assertFalse(scheduler.is_due(monthly, None, paris(2026, 12, 9, 12, 0), PARIS), "the 1st is 8 days back")
+        self.assertTrue(scheduler.is_due(self.slots("47 8 * * *"), None, paris(2026, 12, 9, 12, 0), PARIS),
+                        "a check that never ran is due on its latest slot")
+
+    def test_machine_zone_by_default(self):
+        cron = self.slots("47 8 * * *")
+        with patch.dict(os.environ, {"TZ": "Europe/Paris"}):
+            time.tzset()
+            try:
+                self.assertEqual(scheduler.latest_slot(cron, utc(2026, 7, 1, 12, 0)), utc(2026, 7, 1, 6, 47))
+                self.assertEqual(scheduler.latest_slot(self.slots("30 2 * * *"), utc(2026, 10, 25, 2, 0)),
+                                 utc(2026, 10, 25, 0, 30))
+            finally:
+                os.environ.pop("TZ")
+                time.tzset()
+
+
+CHECK = """\
+---
+title: nightly deploy
+schedule: 47 8 * * 1-5
+repo: owner/app
+probe: sh probe.sh
+labels: [polygon, ci]
+---
+
+The nightly deploys a fresh environment.
+
+## Triage
+
+Standard CI triage.
+
+## Notes
+
+A failure usually means a broken image.
+"""
+
+
+class CheckFileTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def load(self, text, name="deploy.md"):
+        path = self.dir / name
+        path.write_text(text)
+        return scheduler.load_check(path)
+
+    def test_example(self):
+        c = self.load(CHECK)
+        self.assertEqual((c.id, c.title, c.repo, c.probe, c.dispatch), ("deploy", "nightly deploy", "owner/app",
+                                                                        "sh probe.sh", "auto"))
+        self.assertEqual(c.schedule.text, "47 8 * * 1-5")
+        self.assertEqual(c.labels, ["polygon", "ci"])
+        self.assertEqual(scheduler.guidance(c.body), "The nightly deploys a fresh environment.\n\n## Notes\n\n"
+                                                     "A failure usually means a broken image.")
+
+    def test_block_list_quotes_and_comments(self):
+        c = self.load('---\n# a comment\ntitle: "a: b"\nschedule: \'7 10 * * 1-5\'\nrepo: o/r\nprobe: true\n'
+                      'dispatch: owner\nlabels:\n  - polygon\n  - "x y"\n---\nBody\n')
+        self.assertEqual((c.title, c.dispatch, c.labels), ("a: b", "owner", ["polygon", "x y"]))
+
+    def test_invalid_files(self):
+        cases = {
+            "no front matter": "title: x\n",
+            "not closed": "---\ntitle: x\n",
+            "is required": "---\ntitle: x\nschedule: 1 2 * * *\nrepo: o/r\n---\n",
+            "unknown field": "---\ntitle: x\nschedule: 1 2 * * *\nrepo: o/r\nprobe: true\nmodel: haiku\n---\n",
+            "dispatch must be": "---\ntitle: x\nschedule: 1 2 * * *\nrepo: o/r\nprobe: true\ndispatch: now\n---\n",
+            "5 cron fields": "---\ntitle: x\nschedule: daily\nrepo: o/r\nprobe: true\n---\n",
+            "set twice": "---\ntitle: x\ntitle: y\nschedule: 1 2 * * *\nrepo: o/r\nprobe: true\n---\n",
+        }
+        for message, text in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(scheduler.Error, message):
+                self.load(text)
+
+    def test_config(self):
+        (self.dir / "config.toml").write_text('tracker = "o/r"\nproject = "o/8"\nassignee = "ada"\n')
+        self.assertEqual(scheduler.load_config(self.dir), scheduler.Config("o/r", "o/8", "ada"))
+        for text, message in (('project = "o/8"\n', "tracker must be"), ('tracker = "o/r"\nproject = "8"\n',
+                              "project must be"), ('tracker = "o/r"\nboard = 8\n', "unknown key")):
+            (self.dir / "config.toml").write_text(text)
+            with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, message):
+                scheduler.load_config(self.dir)
+
+
+class ProbeTests(unittest.TestCase):
+    def test_contract(self):
+        F = scheduler.Finding
+        self.assertEqual(scheduler.parse_probe(0, "anything\n"), ([], None))
+        self.assertEqual(scheduler.parse_probe(1, "deploy\tdeploy failed\thttps://x/1\nweb/ci\tred\t\n"),
+                         ([F("deploy", "deploy failed", "https://x/1"), F("web/ci", "red", "")], None))
+        for out, reason in (("", "without findings"), ("deploy failed\n", "not <key>"),
+                            ("a b\ts\tu\n", "not <key>"), ("a\ts\tu\na\tt\tv\n", "twice")):
+            with self.subTest(out=out):
+                findings, broken = scheduler.parse_probe(1, out)
+                self.assertEqual(findings, [])
+                self.assertIn(reason, broken)
+        self.assertEqual(scheduler.parse_probe(2, "", "one\nauth required\n"), ([], "exit 2: auth required"))
+        self.assertEqual(scheduler.parse_probe(127, "", ""), ([], "exit 127"))
+
+    def test_runs_from_the_project_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            pathlib.Path(root, "out").write_text("k\tsummary\thttps://x\n")
+            self.assertEqual(scheduler.run_probe("cat out; exit 1", root),
+                             ([scheduler.Finding("k", "summary", "https://x")], None))
+
+    def test_timeout_kills_the_probe_and_its_children(self):
+        start = time.monotonic()
+        findings, broken = scheduler.run_probe("sleep 30 & sleep 30", "/", timeout=0.5)
+        self.assertEqual((findings, broken), ([], "timed out after 0.5 s"))
+        self.assertLess(time.monotonic() - start, 10)
+
+
+class FakeTracker:
+    """Issues in memory, numbered from 1, with the reads and writes the engine makes."""
+
+    def __init__(self):
+        self.issues, self.labels, self.writes, self.project = {}, set(), [], []
+
+    def _tickets(self, check_id, state):
+        tickets = []
+        for n, i in sorted(self.issues.items(), reverse=True):
+            key = scheduler.ticket_key(check_id, i["body"])
+            if key and i["state"] == state and f"watch:{check_id}" in i["labels"]:
+                tickets.append(scheduler.Ticket(n, i["url"], key, "\n".join([i["body"], *i["comments"]]),
+                                                bool(i["assignee"]) or i["status"] == "In Progress"))
+        return tickets
+
+    def open_tickets(self, check_id):
+        return {t.key: t for t in self._tickets(check_id, "open")}
+
+    def last_closed(self, check_id, key):
+        return next((t for t in self._tickets(check_id, "closed") if t.key == key), None)
+
+    def ensure_labels(self, names):
+        for name in names:
+            if name not in self.labels:
+                self.labels.add(name)
+                self.writes.append(("label", name))
+
+    def create(self, title, body, labels, assignee):
+        n = len(self.issues) + 1
+        url = f"https://github.com/o/r/issues/{n}"
+        self.issues[n] = {"title": title, "body": body, "labels": labels, "assignee": assignee, "url": url,
+                          "state": "open", "comments": [], "status": None}
+        self.writes.append(("create", n))
+        return url
+
+    def comment(self, ticket, body):
+        self.issues[ticket.number]["comments"].append(body)
+        self.writes.append(("comment", ticket.number))
+
+    def close(self, ticket):
+        self.issues[ticket.number]["state"] = "closed"
+        self.writes.append(("close", ticket.number))
+
+    def add_to_project(self, url):
+        self.project.append(url)
+
+
+class EngineTests(unittest.TestCase):
+    """One project with a check whose probe prints the file `out` and exits with the code in `code`."""
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.folder = self.root / "watch"
+        self.folder.mkdir()
+        (self.folder / "config.toml").write_text('tracker = "o/r"\nproject = "o/8"\nassignee = "ada"\n')
+        (self.folder / "deploy.md").write_text(CHECK.replace("sh probe.sh", "cat out; exit $(cat code)"))
+        self.tracker = FakeTracker()
+        self.state = scheduler.State(self.root / "state.json")
+        self.now = paris(2026, 12, 9, 9, 0)
+
+    def engine(self, dry_run=False):
+        self.out = io.StringIO()
+        return scheduler.Engine(self.folder, self.root, scheduler.load_config(self.folder),
+                                scheduler.load_checks(self.folder), self.state, self.tracker, self.now, self.out,
+                                PARIS, dry_run)
+
+    def probe(self, *findings, code=None):
+        (self.root / "out").write_text("".join("\t".join(f) + "\n" for f in findings))
+        (self.root / "code").write_text(str(code if code is not None else (1 if findings else 0)))
+
+    def run_check(self, *findings, code=None, advance=True):
+        if advance:
+            self.now += datetime.timedelta(days=1)
+        self.probe(*findings, code=code)
+        e = self.engine()
+        e.check("deploy")
+        return self.out.getvalue().splitlines()
+
+    def test_due_records_the_run(self):
+        e = self.engine()
+        e.due()
+        self.assertEqual(self.out.getvalue(), "deploy\n")
+        self.run_check(advance=False)
+        e = self.engine()
+        e.due()
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertEqual(scheduler.State(self.root / "state.json").last_run("deploy"), self.now, "saved")
+
+    def test_crons(self):
+        (self.folder / "other.md").write_text(CHECK)
+        (self.folder / "third.md").write_text(CHECK.replace("47 8 * * 1-5", "3 9,14 * * 1-5"))
+        e = self.engine()
+        e.crons()
+        self.assertEqual(self.out.getvalue(), "47 8 * * 1-5\n3 9,14 * * 1-5\n")
+
+    def test_new_finding_then_file(self):
+        out = self.run_check(("deploy", "deploy failed", "https://ci/1"))
+        self.assertEqual(out, ["new\tdeploy\tdeploy failed\thttps://ci/1\tnoise 0 in 7d"])
+        self.assertEqual(self.tracker.writes, [], "triage comes before any ticket")
+        e = self.engine()
+        e.file("deploy", "deploy", "deploy / start: panic in main.go")
+        url = self.out.getvalue().strip()
+        issue = self.tracker.issues[1]
+        self.assertEqual(url, issue["url"])
+        self.assertEqual(issue["title"], "fix: nightly deploy: deploy failed")
+        self.assertEqual(issue["labels"], ["watch", "watch:deploy", "polygon", "ci"])
+        self.assertIsNone(issue["assignee"])
+        self.assertEqual(issue["body"], textwrap.dedent("""\
+            <!-- watch-key: deploy/deploy -->
+
+            - Check: `deploy`, nightly deploy
+            - Repo: owner/app
+            - First seen: 2026-12-10
+            - Link: https://ci/1
+            - Triage: real: deploy / start: panic in main.go
+
+            The nightly deploys a fresh environment.
+
+            ## Notes
+
+            A failure usually means a broken image.
+            """))
+        self.assertEqual(self.tracker.project, [url])
+        with self.assertRaisesRegex(scheduler.Error, "not a new finding"):
+            self.engine().file("deploy", "deploy", "again")
+
+    def test_unsure_and_owner_dispatch(self):
+        (self.folder / "deploy.md").write_text(CHECK.replace("sh probe.sh", "cat out; exit $(cat code)")
+                                               .replace("labels: [polygon, ci]", "dispatch: owner"))
+        self.run_check(("deploy", "deploy failed", "https://ci/1"))
+        self.engine().file("deploy", "deploy", "timeout in the test step", unsure=True)
+        issue = self.tracker.issues[1]
+        self.assertEqual(issue["labels"], ["watch", "watch:deploy", "to-triage"])
+        self.assertEqual(issue["assignee"], "ada")
+        self.assertIn("- Triage: unsure: timeout in the test step", issue["body"])
+
+    def test_owner_dispatch_needs_an_assignee(self):
+        (self.folder / "config.toml").write_text('tracker = "o/r"\n')
+        (self.folder / "deploy.md").write_text(CHECK.replace("sh probe.sh", "cat out; exit $(cat code)")
+                                               .replace("labels: [polygon, ci]", "dispatch: owner"))
+        self.run_check(("deploy", "deploy failed", "https://ci/1"))
+        with self.assertRaisesRegex(scheduler.Error, "no assignee"):
+            self.engine().file("deploy", "deploy", "real")
+
+    def file_one(self):
+        self.run_check(("deploy", "deploy failed", "https://ci/1"))
+        self.engine().file("deploy", "deploy", "real")
+        self.tracker.writes.clear()
+
+    def test_same_link_is_silent_new_link_comments(self):
+        self.file_one()
+        self.assertEqual(self.run_check(("deploy", "deploy failed", "https://ci/1")), [])
+        self.assertEqual(self.tracker.writes, [])
+        out = self.run_check(("deploy", "deploy failed again", "https://ci/2"))
+        self.assertEqual(out, ["updated\tdeploy\thttps://github.com/o/r/issues/1"])
+        self.assertEqual(self.tracker.issues[1]["comments"], ["Still failing: deploy failed again\n\nhttps://ci/2"])
+        self.assertEqual(self.run_check(("deploy", "deploy failed", "https://ci/2")), [], "already posted")
+
+    def test_recovery_closes_unless_held(self):
+        self.file_one()
+        out = self.run_check()
+        self.assertEqual(out, ["recovered\tdeploy\thttps://github.com/o/r/issues/1\tclosed"])
+        self.assertEqual(self.tracker.writes, [("comment", 1), ("close", 1)])
+        self.assertIn("no longer reports `deploy`", self.tracker.issues[1]["comments"][0])
+        for hold in ({"assignee": "bob"}, {"status": "In Progress"}):
+            with self.subTest(hold=hold):
+                self.run_check(("deploy", "deploy failed", "https://ci/9"))
+                self.engine().file("deploy", "deploy", "real")
+                n = max(self.tracker.issues)
+                self.tracker.issues[n].update(hold)
+                self.tracker.writes.clear()
+                out = self.run_check()
+                self.assertEqual(out, [f"recovered\tdeploy\thttps://github.com/o/r/issues/{n}\theld, left open"])
+                self.assertEqual(self.tracker.writes, [("comment", n)])
+                self.tracker.issues[n]["state"] = "closed"
+
+    def test_closed_ticket_is_never_reopened(self):
+        self.file_one()
+        self.run_check()
+        out = self.run_check(("deploy", "deploy failed", "https://ci/3"))
+        self.assertEqual(out[0].split("\t")[0], "new")
+        self.engine().file("deploy", "deploy", "real")
+        self.assertEqual(self.tracker.issues[1]["state"], "closed")
+        self.assertIn("- Previous ticket: https://github.com/o/r/issues/1", self.tracker.issues[2]["body"])
+
+    def test_other_keys_keep_their_tickets(self):
+        self.run_check(("a", "a failed", "https://ci/a"), ("b", "b failed", "https://ci/b"))
+        self.engine().file("deploy", "a", "real")
+        self.engine().file("deploy", "b", "real")
+        self.tracker.writes.clear()
+        out = self.run_check(("b", "b failed", "https://ci/b"))
+        self.assertEqual(out, ["recovered\ta\thttps://github.com/o/r/issues/1\tclosed"])
+        self.assertEqual(self.tracker.issues[2]["state"], "open")
+
+    def test_broken_probe_touches_no_ticket(self):
+        self.file_one()
+        out = self.run_check(code=3)
+        self.assertEqual(out, ["broken\tprobe\texit 3"])
+        self.assertEqual(self.tracker.writes, [])
+        self.assertEqual(self.tracker.issues[1]["state"], "open")
+        self.assertEqual(self.state.last_run("deploy"), self.now, "the slot is recorded")
+
+    def test_file_is_idempotent(self):
+        self.run_check(("deploy", "deploy failed", "https://ci/1"))
+        self.engine().file("deploy", "deploy", "real")
+        self.state.check("deploy")["pending"]["deploy"] = self.state.check("deploy")["findings"]["deploy"]
+        e = self.engine()
+        e.file("deploy", "deploy", "real")
+        self.assertEqual(self.out.getvalue(), "https://github.com/o/r/issues/1\n")
+        self.assertEqual(len(self.tracker.issues), 1)
+
+    def test_noise_twice_in_a_row_is_real(self):
+        self.run_check(("deploy", "deploy failed", "https://ci/1"))
+        self.engine().noise("deploy", "deploy", "checkout: connection reset")
+        self.assertEqual(self.tracker.writes, [])
+        out = self.run_check(("deploy", "deploy failed", "https://ci/2"))
+        self.assertEqual(out, ["new\tdeploy\tdeploy failed\thttps://ci/2\tnoise 1 in 7d, last 2026-12-10:"
+                               " checkout: connection reset; noise on the previous run too: file it"])
+        with self.assertRaisesRegex(scheduler.Error, "noise twice in a row is real"):
+            self.engine().noise("deploy", "deploy", "runner lost")
+        self.engine().file("deploy", "deploy", "noise twice in a row")
+        self.assertEqual(len(self.tracker.issues), 1)
+
+    def test_noise_after_a_green_run_is_allowed(self):
+        self.run_check(("deploy", "deploy failed", "https://ci/1"))
+        self.engine().noise("deploy", "deploy", "runner lost")
+        self.run_check()
+        self.run_check(("deploy", "deploy failed", "https://ci/2"))
+        self.engine().noise("deploy", "deploy", "image pull 503")
+        self.assertEqual(len(self.state.noise("deploy", "deploy")), 2)
+
+    def test_a_broken_run_does_not_break_the_row(self):
+        self.run_check(("deploy", "deploy failed", "https://ci/1"))
+        self.engine().noise("deploy", "deploy", "runner lost")
+        self.run_check(code=2)
+        self.run_check(("deploy", "deploy failed", "https://ci/2"))
+        with self.assertRaisesRegex(scheduler.Error, "twice in a row"):
+            self.engine().noise("deploy", "deploy", "runner lost")
+
+    def test_noise_history_keeps_twenty_and_lists(self):
+        for i in range(25):
+            self.run_check(("deploy", "deploy failed", f"https://ci/{i}"))
+            self.engine().noise("deploy", "deploy", f"reason {i}")
+            self.run_check()
+        entries = self.state.noise("deploy", "deploy")
+        self.assertEqual([e["reason"] for e in entries], [f"reason {i}" for i in range(5, 25)])
+        e = self.engine()
+        e.noise_list(datetime.timedelta(days=7))
+        lines = self.out.getvalue().splitlines()
+        self.assertEqual(len(lines), 4, "one every two days")
+        self.assertEqual(lines[-1].split("\t")[1:], ["deploy/deploy", "reason 24", "https://ci/24"])
+
+    def test_dry_run_writes_nothing(self):
+        self.file_one()
+        before = json.dumps(self.state.data, sort_keys=True)
+        self.now += datetime.timedelta(days=1)
+        self.probe()
+        e = self.engine(dry_run=True)
+        e.tracker = scheduler.GhTracker(e.config, dry_run=True, out=self.out)
+        e.tracker.tickets = lambda check_id, state: list(self.tracker.open_tickets(check_id).values())
+        with patch.object(scheduler.subprocess, "run", side_effect=AssertionError("gh write in a dry run")):
+            e.check("deploy")
+        self.assertEqual(self.out.getvalue().splitlines(), [
+            'would run: gh issue comment 1 -R o/r --body "Recovered: the `deploy` check no longer reports `deploy`'
+            ' (2026-12-11)."',
+            "would run: gh issue close 1 -R o/r",
+            "recovered\tdeploy\thttps://github.com/o/r/issues/1\tclosed",
+            f"would save {self.root / 'state.json'}"])
+        self.assertEqual(self.tracker.issues[1]["state"], "open")
+
+    def test_dry_run_noise(self):
+        self.run_check(("deploy", "deploy failed", "https://ci/1"))
+        e = self.engine(dry_run=True)
+        e.noise("deploy", "deploy", "runner lost")
+        self.assertEqual(self.out.getvalue().splitlines(), ["would record deploy/deploy as noise: runner lost",
+                                                            f"would save {self.root / 'state.json'}"])
+        self.assertEqual(scheduler.State(self.root / "state.json").noise("deploy", "deploy"), [])
+
+
+class GhTrackerTests(unittest.TestCase):
+    def gh(self, outputs):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv[1:])
+            return subprocess.CompletedProcess(argv, 0, outputs.pop(0), "")
+        return calls, patch.object(scheduler.subprocess, "run", side_effect=run)
+
+    def test_open_tickets(self):
+        issues = [
+            {"number": 3, "url": "u3", "body": "<!-- watch-key: deploy/a -->\nx", "comments": [{"body": "https://ci/2"}],
+             "assignees": [], "projectItems": [{"status": {"name": "In Progress"}}]},
+            {"number": 2, "url": "u2", "body": "<!-- watch-key: deploy/b -->", "comments": [],
+             "assignees": [{"login": "ada"}], "projectItems": []},
+            {"number": 1, "url": "u1", "body": "<!-- watch-key: deploy/c -->", "comments": [], "assignees": [],
+             "projectItems": [{"status": {"name": "Todo"}}]},
+            {"number": 4, "url": "u4", "body": "no marker", "comments": [], "assignees": [], "projectItems": []},
+        ]
+        calls, run = self.gh([json.dumps(issues)])
+        with run:
+            tickets = scheduler.GhTracker(scheduler.Config("o/r", None, None)).open_tickets("deploy")
+        self.assertEqual(calls, [["issue", "list", "-R", "o/r", "--label", "watch:deploy", "--state", "open",
+                                  "--limit", "200", "--json", "number,url,body,comments,assignees,projectItems"]])
+        self.assertEqual(sorted(tickets), ["a", "b", "c"])
+        self.assertEqual([tickets[k].held for k in "abc"], [True, True, False])
+        self.assertIn("https://ci/2", tickets["a"].text)
+
+    def test_create_with_labels_and_project(self):
+        outputs = [json.dumps([{"name": "watch"}]), "", "", "https://github.com/o/r/issues/7\n",
+                   json.dumps({"id": "ITEM"}), json.dumps({"id": "PROJ"}),
+                   json.dumps({"fields": [{"id": "F", "name": "Status", "options": [{"id": "T", "name": "Todo"}]}]}),
+                   ""]
+        calls, run = self.gh(outputs)
+        t = scheduler.GhTracker(scheduler.Config("o/r", "o/8", "ada"))
+        with run:
+            t.ensure_labels(["watch", "watch:deploy", "to-triage"])
+            url = t.create("fix: x", "body", ["watch", "watch:deploy"], "ada")
+            t.add_to_project(url)
+        self.assertEqual(url, "https://github.com/o/r/issues/7")
+        self.assertEqual(calls[1:4], [
+            ["label", "create", "watch:deploy", "-R", "o/r"], ["label", "create", "to-triage", "-R", "o/r"],
+            ["issue", "create", "-R", "o/r", "--title", "fix: x", "--body", "body", "--label", "watch", "--label",
+             "watch:deploy", "--assignee", "ada"]])
+        self.assertEqual(calls[-1], ["project", "item-edit", "--id", "ITEM", "--project-id", "PROJ", "--field-id",
+                                     "F", "--single-select-option-id", "T"])
+
+    def test_gh_failure_is_an_error(self):
+        with patch.object(scheduler.subprocess, "run",
+                          return_value=subprocess.CompletedProcess([], 1, "", "HTTP 401: Bad credentials")):
+            with self.assertRaisesRegex(scheduler.Error, "gh issue list failed: HTTP 401"):
+                scheduler.GhTracker(scheduler.Config("o/r", None, None)).open_tickets("deploy")
+
+
+class CommandLineTests(unittest.TestCase):
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        (self.root / "checks").mkdir()
+        (self.root / "checks/config.toml").write_text('tracker = "o/r"\n')
+        (self.root / "checks/deploy.md").write_text(CHECK)
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+        env = patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "cache")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = scheduler.main(["--dir", "checks", *argv], now=paris(2026, 12, 9, 9, 0), tz=PARIS, out=out)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_commands(self):
+        self.assertEqual(self.main("crons"), (0, "47 8 * * 1-5\n", ""))
+        self.assertEqual(self.main("due"), (0, "deploy\n", ""))
+        self.assertEqual(self.main("noise", "--list"), (0, "", ""))
+        self.assertEqual(scheduler.state_path("o/r"), self.root / "cache/factory-scheduler/o/r.json")
+
+    def test_errors(self):
+        self.assertEqual(self.main("check", "nope"), (1, "", "scheduler: no check nope in "
+                                                            f"{self.root / 'checks'}\n"))
+        code, _, err = self.main("noise", "deploy", "deploy", "reason")
+        self.assertEqual((code, err), (1, "scheduler: deploy/deploy is not a new finding of the last"
+                                          " `check deploy`\n"))
+        (self.root / "checks/bad.md").write_text("---\ntitle: x\n---\n")
+        self.assertEqual(self.main("due")[0::2], (1, "scheduler: bad.md: schedule is required\n"))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.main("noise", "--list", "deploy")
+
+    def test_script_runs(self):
+        p = subprocess.run([sys.executable, str(SCRIPT), "--dir", "checks", "crons"], capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "47 8 * * 1-5\n", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

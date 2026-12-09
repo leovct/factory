@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""scheduler: the engine behind a Factory `scheduler` member. It reads a project's check files (`watch/<id>.md` by
+default), tells which checks are due by their 5-field cron, runs their probes, and keeps one GitHub issue per
+(check, key) open while the problem lasts. The member's one judgement, the triage of a new finding, happens between
+`check` and `file` or `noise`. skill/references/scheduler.md is the contract; `scheduler.py --help` lists the
+commands. Standard library only, and `gh` for GitHub.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import json
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+UTC = datetime.timezone.utc
+LOOKBACK = datetime.timedelta(days=7)
+PROBE_TIMEOUT = 60
+NOISE_KEEP = 20
+REQUIRED = ("title", "schedule", "repo", "probe")
+OPTIONAL = ("dispatch", "labels")
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+KEY_RE = re.compile(r"[^\s]+")
+
+
+class Error(Exception):
+    """A refusal or a broken input, printed as `scheduler: <message>` with exit 1."""
+
+
+# --- cron -------------------------------------------------------------------------------------------------------
+
+CRON_FIELDS = (("minute", 0, 59), ("hour", 0, 23), ("day of month", 1, 31), ("month", 1, 12), ("day of week", 0, 7))
+
+
+@dataclasses.dataclass(frozen=True)
+class Cron:
+    text: str
+    minutes: frozenset
+    hours: frozenset
+    days: frozenset
+    months: frozenset
+    weekdays: frozenset    # 0 is Sunday; a 7 in the expression is folded into 0
+    any_day: bool          # the day-of-month field starts with *
+    any_weekday: bool      # the day-of-week field starts with *
+
+    def matches(self, t):
+        """Whether the naive local time t is a slot. Like cron, when both day fields are restricted either may match."""
+        if t.minute not in self.minutes or t.hour not in self.hours or t.month not in self.months:
+            return False
+        day, weekday = t.day in self.days, (t.isoweekday() % 7) in self.weekdays
+        if self.any_day or self.any_weekday:
+            return day and weekday
+        return day or weekday
+
+
+def parse_field(text, name, low, high):
+    values = set()
+    for item in text.split(","):
+        m = re.fullmatch(r"(\*|\d+(?:-\d+)?)(?:/(\d+))?", item)
+        if not m:
+            raise Error(f"cron {name} {text!r}: expected numbers, ranges, lists, * and /step")
+        span, step = m.group(1), int(m.group(2) or 1)
+        if span == "*":
+            start, end = low, high
+        elif "-" in span:
+            start, end = map(int, span.split("-"))
+        else:
+            start = int(span)
+            end = high if m.group(2) else start
+        if not (low <= start <= end <= high) or step < 1:
+            raise Error(f"cron {name} {text!r}: out of range {low}-{high}")
+        values.update(range(start, end + 1, step))
+    return values
+
+
+def parse_cron(text):
+    parts = str(text).split()
+    if len(parts) != 5:
+        raise Error(f"schedule {text!r}: expected 5 cron fields (minute hour day month weekday)")
+    sets = [parse_field(p, *spec) for p, spec in zip(parts, CRON_FIELDS)]
+    weekdays = frozenset(d % 7 for d in sets[4])
+    return Cron(" ".join(parts), frozenset(sets[0]), frozenset(sets[1]), frozenset(sets[2]), frozenset(sets[3]),
+                weekdays, parts[2].startswith("*"), parts[4].startswith("*"))
+
+
+def local(t, tz):
+    """The naive wall-clock time of the UTC instant t, in tz or the machine's zone, with fold set in a repeated hour."""
+    if tz is None:
+        return datetime.datetime.fromtimestamp(t.timestamp())
+    return datetime.datetime.fromtimestamp(t.timestamp(), tz).replace(tzinfo=None)
+
+
+def latest_slot(cron, now, tz=None, lookback=LOOKBACK):
+    """The UTC instant of the latest slot at or before now, within lookback, or None. A wall-clock time that does
+    not exist (clocks forward) has no slot; one that occurs twice (clocks back) is a slot only the first time."""
+    t = now.astimezone(UTC).replace(second=0, microsecond=0)
+    oldest = now - lookback
+    while t >= oldest:
+        wall = local(t, tz)
+        if not wall.fold and cron.matches(wall):
+            return t
+        t -= datetime.timedelta(minutes=1)
+    return None
+
+
+def is_due(cron, last_run, now, tz=None):
+    slot = latest_slot(cron, now, tz)
+    return slot is not None and (last_run is None or slot > last_run)
+
+
+# --- check files ------------------------------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class Check:
+    id: str
+    title: str
+    schedule: Cron
+    repo: str
+    probe: str
+    dispatch: str
+    labels: list
+    body: str
+
+
+def scalar(text):
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    return text
+
+
+def parse_front_matter(text, where):
+    """The YAML subset check files use: `key: value`, quoted values, `[a, b]` lists and `- item` block lists."""
+    lines = text.split("\n")
+    if lines[0].strip() != "---":
+        raise Error(f"{where}: no front matter (the file must start with ---)")
+    try:
+        end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+    except StopIteration:
+        raise Error(f"{where}: front matter is not closed with ---") from None
+    fields, key = {}, None
+    for line in lines[1:end]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        item = re.fullmatch(r"\s+-\s+(.*)", line)
+        if item and key is not None and isinstance(fields[key], list):
+            fields[key].append(scalar(item.group(1)))
+            continue
+        m = re.fullmatch(r"([A-Za-z_][\w-]*):(?:\s+(.*))?", line.rstrip())
+        if not m:
+            raise Error(f"{where}: cannot read front matter line {line!r}")
+        key, value = m.group(1), (m.group(2) or "").strip()
+        if key in fields:
+            raise Error(f"{where}: {key} is set twice")
+        if not value:
+            fields[key] = []
+        elif value.startswith("[") and value.endswith("]"):
+            fields[key] = [scalar(v) for v in value[1:-1].split(",") if v.strip()]
+        else:
+            fields[key] = scalar(value)
+    return fields, "\n".join(lines[end + 1:]).strip("\n")
+
+
+def load_check(path):
+    fields, body = parse_front_matter(path.read_text(encoding="utf-8"), path.name)
+    check_id = path.stem
+    if not ID_RE.fullmatch(check_id):
+        raise Error(f"{path.name}: the file name must be a check ID (letters, digits, . _ -)")
+    unknown = sorted(set(fields) - set(REQUIRED) - set(OPTIONAL))
+    if unknown:
+        raise Error(f"{path.name}: unknown field {', '.join(unknown)}")
+    for name in REQUIRED:
+        if not isinstance(fields.get(name), str) or not fields[name]:
+            raise Error(f"{path.name}: {name} is required")
+    dispatch = fields.get("dispatch", "auto")
+    if dispatch not in ("auto", "owner"):
+        raise Error(f"{path.name}: dispatch must be auto or owner")
+    labels = fields.get("labels", [])
+    if isinstance(labels, str):
+        labels = [labels]
+    try:
+        cron = parse_cron(fields["schedule"])
+    except Error as e:
+        raise Error(f"{path.name}: {e}") from None
+    return Check(check_id, fields["title"], cron, fields["repo"], fields["probe"], dispatch, labels, body)
+
+
+def load_checks(folder):
+    if not folder.is_dir():
+        raise Error(f"no checks folder {folder}")
+    return {c.id: c for c in map(load_check, sorted(folder.glob("*.md")))}
+
+
+@dataclasses.dataclass
+class Config:
+    tracker: str
+    project: str | None
+    assignee: str | None
+
+
+def load_config(folder):
+    path = folder / "config.toml"
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise Error(f"no {path}: it names the tracker") from None
+    except tomllib.TOMLDecodeError as e:
+        raise Error(f"{path}: {e}") from None
+    unknown = sorted(set(data) - {"tracker", "project", "assignee"})
+    if unknown:
+        raise Error(f"{path}: unknown key {', '.join(unknown)}")
+    tracker, project = data.get("tracker"), data.get("project")
+    if not isinstance(tracker, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", tracker):
+        raise Error(f"{path}: tracker must be owner/repo")
+    if project is not None and not (isinstance(project, str) and re.fullmatch(r"[\w.-]+/\d+", project)):
+        raise Error(f"{path}: project must be owner/number")
+    return Config(tracker, project, data.get("assignee"))
+
+
+def guidance(body):
+    """The check body without its `## Triage` section: what the developer who takes the ticket reads."""
+    out, skipping = [], False
+    for line in body.split("\n"):
+        heading = re.match(r"(#+)\s+(.*)", line)
+        if heading and len(heading.group(1)) <= 2:
+            skipping = heading.group(2).strip().lower() == "triage"
+        if not skipping:
+            out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+# --- state ------------------------------------------------------------------------------------------------------
+
+def state_path(tracker):
+    cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache")
+    return cache / "factory-scheduler" / f"{tracker}.json"
+
+
+def iso(t):
+    return t.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def parse_time(text):
+    return datetime.datetime.fromisoformat(text) if text else None
+
+
+class State:
+    """Per check: last run, completed probe runs, current findings and those awaiting triage. Per key: noise verdicts."""
+
+    def __init__(self, path):
+        self.path = path
+        try:
+            self.data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            self.data = {}
+        self.data.setdefault("checks", {})
+        self.data.setdefault("noise", {})
+
+    def check(self, check_id):
+        return self.data["checks"].setdefault(check_id, {"last_run": None, "runs": 0, "findings": {}, "pending": {}})
+
+    def last_run(self, check_id):
+        return parse_time(self.data["checks"].get(check_id, {}).get("last_run"))
+
+    def noise(self, check_id, key):
+        return self.data["noise"].get(f"{check_id}/{key}", [])
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".state-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=1, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, self.path)
+
+
+# --- probe ------------------------------------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class Finding:
+    key: str
+    summary: str
+    url: str
+
+
+def run_probe(command, cwd, timeout=PROBE_TIMEOUT):
+    """(findings, None) for a probe that ran, ([], reason) for a broken one."""
+    p = subprocess.Popen(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         stdin=subprocess.DEVNULL, text=True, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)    # the probe's children too, or they keep its pipes open
+        p.communicate()
+        return [], f"timed out after {timeout} s"
+    return parse_probe(p.returncode, out, err)
+
+
+def parse_probe(code, out, err=""):
+    if code == 0:
+        return [], None
+    if code != 1:
+        tail = err.strip().splitlines()[-1:] if err.strip() else []
+        return [], f"exit {code}" + (f": {tail[0][:200]}" if tail else "")
+    findings = {}
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) != 3 or not KEY_RE.fullmatch(parts[0]) or not parts[1].strip():
+            return [], f"exit 1 with a line that is not <key>\\t<summary>\\t<url>: {line[:200]!r}"
+        if parts[0] in findings:
+            return [], f"exit 1 with key {parts[0]} twice"
+        findings[parts[0]] = Finding(parts[0], parts[1].strip(), parts[2].strip())
+    if not findings:
+        return [], "exit 1 without findings"
+    return list(findings.values()), None
+
+
+# --- tracker ----------------------------------------------------------------------------------------------------
+
+def marker(check_id, key):
+    return f"<!-- watch-key: {check_id}/{key} -->"
+
+
+def ticket_key(check_id, body):
+    m = re.search(rf"<!-- watch-key: {re.escape(check_id)}/(\S+) -->", body or "")
+    return m.group(1) if m else None
+
+
+@dataclasses.dataclass
+class Ticket:
+    number: int
+    url: str
+    key: str
+    text: str     # body and comments, to tell whether a link was already posted
+    held: bool    # an assignee, or a project Status of In Progress
+
+
+class GhTracker:
+    """GitHub issues through `gh`. Reads always run; with dry_run, writes are printed instead."""
+
+    def __init__(self, config, dry_run=False, out=sys.stdout):
+        self.config, self.dry_run, self.out = config, dry_run, out
+
+    def gh(self, *args, write=False):
+        if write and self.dry_run:
+            print("would run: gh " + " ".join(_quote(a) for a in args), file=self.out)
+            return ""
+        try:
+            p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+        except FileNotFoundError:
+            raise Error("gh is not installed") from None
+        except subprocess.TimeoutExpired:
+            raise Error(f"gh {args[0]} {args[1]} timed out") from None
+        if p.returncode != 0:
+            raise Error(f"gh {args[0]} {args[1]} failed: {p.stderr.strip()[:300]}")
+        return p.stdout
+
+    def tickets(self, check_id, state):
+        fields = "number,url,body,comments" + (",assignees,projectItems" if state == "open" else "")
+        raw = self.gh("issue", "list", "-R", self.config.tracker, "--label", f"watch:{check_id}", "--state", state,
+                      "--limit", "200", "--json", fields)
+        tickets = []
+        for issue in json.loads(raw or "[]"):
+            key = ticket_key(check_id, issue.get("body"))
+            if key is None:
+                continue
+            text = "\n".join([issue.get("body") or ""] + [c.get("body") or "" for c in issue.get("comments") or []])
+            held = bool(issue.get("assignees")) or any(
+                ((item.get("status") or {}).get("name") or "").lower() == "in progress"
+                for item in issue.get("projectItems") or [])
+            tickets.append(Ticket(issue["number"], issue["url"], key, text, held))
+        return tickets
+
+    def open_tickets(self, check_id):
+        return {t.key: t for t in self.tickets(check_id, "open")}
+
+    def last_closed(self, check_id, key):
+        """The most recent closed ticket for the key; `gh issue list` lists the newest first."""
+        return next((t for t in self.tickets(check_id, "closed") if t.key == key), None)
+
+    def ensure_labels(self, names):
+        have = {label["name"] for label in json.loads(
+            self.gh("label", "list", "-R", self.config.tracker, "--limit", "1000", "--json", "name") or "[]")}
+        for name in names:
+            if name not in have:
+                self.gh("label", "create", name, "-R", self.config.tracker, write=True)
+
+    def create(self, title, body, labels, assignee):
+        args = ["issue", "create", "-R", self.config.tracker, "--title", title, "--body", body]
+        for label in labels:
+            args += ["--label", label]
+        if assignee:
+            args += ["--assignee", assignee]
+        url = self.gh(*args, write=True).strip().splitlines()
+        return url[-1] if url else "(new issue)"
+
+    def comment(self, ticket, body):
+        self.gh("issue", "comment", str(ticket.number), "-R", self.config.tracker, "--body", body, write=True)
+
+    def close(self, ticket):
+        self.gh("issue", "close", str(ticket.number), "-R", self.config.tracker, write=True)
+
+    def add_to_project(self, url):
+        owner, number = self.config.project.split("/")
+        if self.dry_run:
+            print(f"would add {url} to project {self.config.project} with Status Todo", file=self.out)
+            return
+        item = json.loads(self.gh("project", "item-add", number, "--owner", owner, "--url", url, "--format", "json"))
+        project = json.loads(self.gh("project", "view", number, "--owner", owner, "--format", "json"))
+        fields = json.loads(self.gh("project", "field-list", number, "--owner", owner, "--format", "json"))
+        status = next((f for f in fields.get("fields", []) if f.get("name") == "Status"), None)
+        todo = next((o for o in (status or {}).get("options", []) if o.get("name") == "Todo"), None)
+        if todo is None:
+            raise Error(f"project {self.config.project} has no Status field with a Todo option; {url} was added")
+        self.gh("project", "item-edit", "--id", item["id"], "--project-id", project["id"], "--field-id",
+                status["id"], "--single-select-option-id", todo["id"])
+
+
+def _quote(arg):
+    return arg if re.fullmatch(r"[\w@%+=:,./-]+", arg) else json.dumps(arg)
+
+
+# --- commands ---------------------------------------------------------------------------------------------------
+
+class Engine:
+    def __init__(self, folder, root, config, checks, state, tracker, now, out=sys.stdout, tz=None, dry_run=False):
+        self.folder, self.root, self.config, self.checks = folder, root, config, checks
+        self.state, self.tracker, self.now, self.out, self.tz, self.dry_run = state, tracker, now, out, tz, dry_run
+
+    def emit(self, *fields):
+        print("\t".join(str(f) for f in fields), file=self.out)
+
+    def save(self):
+        if self.dry_run:
+            print(f"would save {self.state.path}", file=self.out)
+        else:
+            self.state.save()
+
+    def get(self, check_id):
+        if check_id not in self.checks:
+            raise Error(f"no check {check_id} in {self.folder}")
+        return self.checks[check_id]
+
+    def crons(self):
+        for text in dict.fromkeys(c.schedule.text for c in self.checks.values()):
+            self.emit(text)
+
+    def due(self):
+        for check in self.checks.values():
+            if is_due(check.schedule, self.state.last_run(check.id), self.now, self.tz):
+                self.emit(check.id)
+
+    def history(self, check_id, key, runs):
+        entries = self.state.noise(check_id, key)
+        recent = [e for e in entries if parse_time(e["at"]) >= self.now - LOOKBACK]
+        text = f"noise {len(recent)} in 7d"
+        if entries:
+            text += f", last {entries[-1]['at'][:10]}: {entries[-1]['reason']}"
+        if any(e["run"] == runs - 1 for e in entries):
+            text += "; noise on the previous run too: file it"
+        return text
+
+    def check(self, check_id):
+        check = self.get(check_id)
+        findings, broken = run_probe(check.probe, self.root)
+        st = self.state.check(check_id)
+        st["last_run"] = iso(self.now)
+        if broken:
+            st["pending"] = {}
+            self.emit("broken", "probe", broken)
+            self.save()
+            return
+        st["runs"] += 1
+        previous = st.get("findings", {})
+        st["findings"] = {f.key: {"summary": f.summary, "url": f.url,
+                                  "first_seen": previous.get(f.key, {}).get("first_seen") or iso(self.now)}
+                          for f in findings}
+        st["pending"] = {}
+        tickets = self.tracker.open_tickets(check_id)
+        for f in findings:
+            ticket = tickets.get(f.key)
+            if ticket is None:
+                st["pending"][f.key] = st["findings"][f.key]
+                self.emit("new", f.key, f.summary, f.url or "-", self.history(check_id, f.key, st["runs"]))
+            elif f.url and f.url not in ticket.text:
+                self.tracker.comment(ticket, f"Still failing: {f.summary}\n\n{f.url}")
+                self.emit("updated", f.key, ticket.url)
+        seen = {f.key for f in findings}
+        for key, ticket in tickets.items():
+            if key in seen:
+                continue
+            note = f"Recovered: the `{check_id}` check no longer reports `{key}` ({self.now.date().isoformat()})."
+            if ticket.held:
+                self.tracker.comment(ticket, note + " Left open: someone is working on it.")
+                self.emit("recovered", key, ticket.url, "held, left open")
+            else:
+                self.tracker.comment(ticket, note)
+                self.tracker.close(ticket)
+                self.emit("recovered", key, ticket.url, "closed")
+        self.save()
+
+    def pending(self, check_id, key):
+        self.get(check_id)
+        finding = self.state.check(check_id)["pending"].get(key)
+        if finding is None:
+            raise Error(f"{check_id}/{key} is not a new finding of the last `check {check_id}`")
+        return finding
+
+    def file(self, check_id, key, reason, unsure=False):
+        check = self.get(check_id)
+        finding = self.pending(check_id, key)
+        st = self.state.check(check_id)
+        existing = self.tracker.open_tickets(check_id).get(key)
+        if existing is not None:
+            del st["pending"][key]
+            self.save()
+            self.emit(existing.url)
+            return
+        if check.dispatch == "owner" and not self.config.assignee:
+            raise Error(f"{check_id} has dispatch: owner but {self.folder}/config.toml names no assignee")
+        old = self.tracker.last_closed(check_id, key)
+        labels = list(dict.fromkeys(["watch", f"watch:{check_id}", *check.labels] + (["to-triage"] if unsure else [])))
+        lines = [marker(check_id, key), "",
+                 f"- Check: `{check_id}`, {check.title}",
+                 f"- Repo: {check.repo}",
+                 f"- First seen: {finding['first_seen'][:10]}",
+                 f"- Link: {finding['url'] or 'none'}",
+                 f"- Triage: {'unsure' if unsure else 'real'}: {reason}"]
+        if old is not None:
+            lines.append(f"- Previous ticket: {old.url}")
+        text = guidance(check.body)
+        body = "\n".join(lines) + ("\n\n" + text if text else "") + "\n"
+        self.tracker.ensure_labels(labels)
+        url = self.tracker.create(f"fix: {check.title}: {finding['summary']}", body, labels,
+                                  self.config.assignee if check.dispatch == "owner" else None)
+        if self.config.project:
+            self.tracker.add_to_project(url)
+        del st["pending"][key]
+        self.save()
+        self.emit(url)
+
+    def noise(self, check_id, key, reason):
+        finding = self.pending(check_id, key)
+        st = self.state.check(check_id)
+        entries = self.state.data["noise"].setdefault(f"{check_id}/{key}", [])
+        if any(e["run"] == st["runs"] - 1 for e in entries):
+            raise Error(f"{check_id}/{key} was noise on the previous run too: noise twice in a row is real,"
+                        f" file it with `file {check_id} {key} \"<reason>\"`")
+        if self.dry_run:
+            print(f"would record {check_id}/{key} as noise: {reason}", file=self.out)
+        entries.append({"at": iso(self.now), "run": st["runs"], "reason": reason, "url": finding["url"]})
+        del entries[:-NOISE_KEEP]
+        del st["pending"][key]
+        self.save()
+
+    def noise_list(self, since=None):
+        rows = []
+        for name, entries in self.state.data["noise"].items():
+            rows += [(e["at"], name, e["reason"], e["url"] or "-") for e in entries
+                     if since is None or parse_time(e["at"]) >= self.now - since]
+        for row in sorted(rows):
+            self.emit(*row)
+
+
+def parse_since(text):
+    m = re.fullmatch(r"(\d+)([dh])", text)
+    if not m:
+        raise argparse.ArgumentTypeError("expected a duration such as 7d or 12h")
+    return datetime.timedelta(**{"days" if m.group(2) == "d" else "hours": int(m.group(1))})
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="scheduler.py", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--dir", default="watch", help="the checks folder, relative to the project root (default watch)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("crons", help="print the distinct check schedules, one per line")
+    sub.add_parser("due", help="print the IDs of the checks due now")
+    p = sub.add_parser("check", help="run a check's probe, update its tickets and print the new findings")
+    p.add_argument("id")
+    p.add_argument("--dry-run", action="store_true", help="print the writes instead of doing them")
+    p = sub.add_parser("file", help="open the ticket for a new finding and print its link")
+    p.add_argument("id")
+    p.add_argument("key")
+    p.add_argument("reason")
+    p.add_argument("--unsure", action="store_true", help="label the ticket to-triage")
+    p.add_argument("--dry-run", action="store_true", help="print the writes instead of doing them")
+    p = sub.add_parser("noise", help="record a new finding as noise, or list the noise history with --list")
+    p.add_argument("id", nargs="?")
+    p.add_argument("key", nargs="?")
+    p.add_argument("reason", nargs="?")
+    p.add_argument("--list", action="store_true", help="print the noise history")
+    p.add_argument("--since", type=parse_since, help="with --list, only the verdicts in this window, e.g. 7d")
+    p.add_argument("--dry-run", action="store_true", help="print the writes instead of doing them")
+    return parser
+
+
+def main(argv=None, now=None, tz=None, out=sys.stdout):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "noise":
+        if args.list and any((args.id, args.key, args.reason)):
+            parser.error("noise --list takes no check, key or reason")
+        if not args.list and not all((args.id, args.key, args.reason)):
+            parser.error("noise needs a check, a key and a reason, or --list")
+        if args.since and not args.list:
+            parser.error("--since goes with --list")
+    root = pathlib.Path.cwd()
+    folder = root / args.dir
+    dry_run = getattr(args, "dry_run", False)
+    try:
+        config = load_config(folder)
+        engine = Engine(folder, root, config, load_checks(folder), State(state_path(config.tracker)),
+                        GhTracker(config, dry_run, out), now or datetime.datetime.now(UTC), out, tz, dry_run)
+        if args.command == "crons":
+            engine.crons()
+        elif args.command == "due":
+            engine.due()
+        elif args.command == "check":
+            engine.check(args.id)
+        elif args.command == "file":
+            engine.file(args.id, args.key, args.reason, args.unsure)
+        elif args.list:
+            engine.noise_list(args.since)
+        else:
+            engine.noise(args.id, args.key, args.reason)
+    except Error as e:
+        print(f"scheduler: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

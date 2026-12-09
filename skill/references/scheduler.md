@@ -21,7 +21,7 @@ a recurring prompt fires (only while scheduler is idle)
                            └─ new ticket → factory.py say operator <link>
 ```
 
-The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib Python script, `skill/scripts/scheduler.py`, so the member runs commands rather than reasoning about state. The script is not in the skill yet: until it ships, this file describes its contract. Its one judgement is the triage of a new finding. A small, cheap model at low thinking fits.
+The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib Python script, `skill/scripts/scheduler.py`, so the member runs commands rather than reasoning about state. It writes to GitHub through `gh`, with the login the member runs with. Its one judgement is the triage of a new finding. A small, cheap model at low thinking fits.
 
 ## Project setup
 
@@ -39,12 +39,12 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
 
 ## Check file
 
-`<dir>/<id>.md`: YAML front matter, then a Markdown body. The file name is the check's ID; it names the label `watch:<id>`.
+`<dir>/<id>.md`: YAML front matter, then a Markdown body. The file name is the check's ID; it names the label `watch:<id>`. Every `.md` file directly in the folder is a check, and one invalid file fails every command. The front matter is a YAML subset: `key: value`, quoted values, `[a, b]` and `- item` lists, `#` comments; an unknown field is an error.
 
 | Field | Required | Meaning |
 |---|---|---|
 | `title` | yes | Short name, used in ticket titles. |
-| `schedule` | yes | 5-field cron in the machine's local time, e.g. `47 8 * * 1-5`. The same expression feeds the scheduling tool. |
+| `schedule` | yes | 5-field cron in the machine's local time, e.g. `47 8 * * 1-5`: numbers, `*`, ranges, lists and `/step`, no names; `0` and `7` are Sunday. The same expression feeds the scheduling tool. |
 | `repo` | yes | The repo a fix lands in. The ticket still opens in the tracker. |
 | `probe` | yes | A command, run from the project root. See the contract below. |
 | `dispatch` | no | `auto` (default): the operator may dispatch the ticket at once. `owner`: assigned to `assignee`, it waits for that person. |
@@ -72,30 +72,36 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
 ### Probe contract
 
 - Exit 0: healthy. Stdout ignored.
-- Exit 1: problems. One finding per stdout line: `<key>\t<summary>\t<url>`. The key is stable across runs (`deploy`, `web/ci`) and is the dedup key.
-- Any other exit, or a timeout (60 s): the probe is broken. The engine records a finding with key `probe`, and the member tells the operator without triage.
+- Exit 1: problems. One finding per stdout line: `<key>\t<summary>\t<url>`. The key is stable across runs (`deploy`, `web/ci`), has no spaces and is the dedup key. The summary is required, the URL may be empty.
+- Any other exit, a timeout (60 s, the probe's children killed too), or an exit 1 with no finding, a malformed line or a key twice: the probe is broken. `check` prints `broken probe <reason>` and records the run, but opens, comments on and closes nothing, and the member tells the operator without triage.
 
 ## The engine
 
 `python3 skill/scripts/scheduler.py [--dir watch] <command>`, standard library only:
 
 - `crons`: the distinct `schedule` values.
-- `due`: the IDs whose latest slot at or before now is after their last run. It looks back at most seven days, and a missed slot runs once, however many were missed. It matches the 5-field cron itself.
-- `check <id>`: runs the probe, records the slot, updates and closes the tickets of known findings, and prints the new findings to triage, each with its key, summary, link and noise history.
-- `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a new finding, with the triage reason, and `to-triage` when unsure. Prints its link.
-- `noise <id> <key> "<reason>"`: records the finding as noise. If the previous run of the same key was also noise, it refuses and says to file it.
+- `due`: the IDs whose latest slot at or before now is after their last run. It looks back at most seven days, and a missed slot runs once, however many were missed. It matches the 5-field cron itself, in local time: a time skipped when clocks go forward has no slot, and a time repeated when they go back is a slot once. When both day fields are restricted, either may match, as in cron.
+- `check <id>`: runs the probe, records the slot, updates and closes the tickets of known findings, and prints one tab-separated line per event, nothing when nothing changed:
+  - `new <key> <summary> <url> <noise history>`: a finding with no open ticket, to triage. The history counts the noise verdicts of the last seven days and ends with `noise on the previous run too: file it` when the repeat rule applies.
+  - `updated <key> <ticket>`: a new link was commented on the open ticket.
+  - `recovered <key> <ticket> closed|held, left open`.
+  - `broken probe <reason>`.
+- `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one.
+- `noise <id> <key> "<reason>"`: records a `new` finding of the last `check` as noise. If the key was also noise on the check's previous completed run, it refuses (exit 1) and says to file it. A broken run in between does not count as a run.
 - `noise --list [--since 7d]`: the noise history.
-- `--dry-run` on `check`, `file` and `noise`: prints the writes instead of doing them.
+- `--dry-run` on `check`, `file` and `noise`: prints the writes (GitHub and the state file) instead of doing them. The probe and the GitHub reads still run.
 
-State lives outside the repo, in `~/.cache/factory-scheduler/<tracker>.json`: last run per check, open findings, and the last 20 noise verdicts per key.
+Errors and refusals print `scheduler: <message>` on stderr and exit 1.
+
+State lives outside the repo, in `${XDG_CACHE_HOME:-~/.cache}/factory-scheduler/<owner>/<repo>.json` for the tracker `<owner>/<repo>`: last run and completed runs per check, current findings with their first-seen time, the findings awaiting triage, and the last 20 noise verdicts per key. Losing it costs one catch-up run and the noise history; tickets are found on GitHub, not in the state.
 
 ## Tickets and dedup
 
 One open ticket per (check, key), found by label `watch:<id>` and a body marker `<!-- watch-key: <id>/<key> -->`.
 
 - New finding, no open ticket: triage first. Noise: no ticket. Real or unsure: open it. Title `fix: <title>: <summary>`. Labels `watch`, `watch:<id>`, the check's `labels`, and `to-triage` when unsure, created on first use. Body: the marker, the repo, the first-seen date, the link, the verdict and reason, and the check's body without `## Triage`. Add it to `project` with Status `Todo` when set; with `dispatch: owner`, assign `assignee`.
-- Open ticket, same finding, new link: comment with the link. Same link: nothing, so no daily "still red".
-- Open ticket, finding gone: comment "recovered" with the link and close it, unless someone holds it (an assignee, or project Status `In Progress`): then comment only.
+- Open ticket, same finding, new link: comment with the link. A link already in the ticket's body or comments: nothing, so no daily "still red".
+- Open ticket, finding gone: comment "recovered" and close it, unless someone holds it (an assignee, or project Status `In Progress`): then comment only.
 - A closed ticket is never reopened: the same key failing again opens a new one that links the old one.
 
 ## Triage
