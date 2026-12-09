@@ -43,6 +43,7 @@
 #   researcher: claude claude-fable-5-2 high | codex gpt-6.2-astra high | agy gemini-4-neon high
 #   pm: codex gpt-6.1-terra high | claude claude-opus-5-5 medium
 #   qa: claude claude-opus-5-5 medium
+#   scheduler: claude claude-haiku-5-5 low
 # The flash models suit a lead-dev whose plans come from an architect: not a Small team's only lead-dev, who also
 # plans. The Codex reviewer pairs with a review tool such as codegenie, the Claude one with a review skill.
 # Pending until its opencode ID is confirmed: DeepSeek 4.1 on opencode, for lead-dev and pm.
@@ -117,6 +118,12 @@ thinking = "medium"
 # harness = "claude"
 # model = "claude-fable-5-2"
 # thinking = "high"
+
+# Optional on any team: a scheduler, when the project has scheduled checks. The brief names their folder, command and tracker.
+# [members.scheduler]
+# harness = "claude"
+# model = "claude-haiku-5-5"
+# thinking = "low"
 
 # Optional on Elite: a second reviewer for work that could lose data or touch security.
 # [members.reviewer-2]

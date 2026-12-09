@@ -1,0 +1,147 @@
+# Scheduler
+
+A `scheduler` member runs a project's scheduled checks from its own harness session, triages what they find and files one ticket per real problem. The operator dispatches those tickets like any other. Nothing runs outside the team: no service, no CI job. Checks run while the team is up, and the first run after `up` catches up on what was missed.
+
+The role is in [`roles/scheduler.md`](../roles/scheduler.md). This file is the mechanism the role relies on: the check files, the engine, the timers and the triage. The project supplies the checks and names them in its brief.
+
+## Overview
+
+```
+factory.py up scheduler (fresh or resumed)
+  └─ brief → scheduler creates one recurring prompt per distinct check schedule, then catches up
+
+a recurring prompt fires (only while scheduler is idle)
+  └─ "[scheduler] ping"
+       └─ scheduler.py due                     → nothing due: end the turn
+            └─ scheduler.py check <id>          → probe (shell); known findings: ticket updated or closed
+                 └─ each new finding → triage (the model reads the failure)
+                      ├─ noise  → scheduler.py noise <id> <key> "<reason>"           (state file, no ticket)
+                      ├─ real   → scheduler.py file <id> <key> "<reason>"            (ticket opened)
+                      └─ unsure → scheduler.py file <id> <key> "<reason>" --unsure   (ticket opened, label to-triage)
+                           └─ new ticket → factory.py say operator <link>
+```
+
+The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib Python script, `skill/scripts/scheduler.py`, so the member runs commands rather than reasoning about state. Its one judgement is the triage of a new finding. A small, cheap model at low thinking fits.
+
+## Project setup
+
+- A checks folder, `watch/` by default, with one `<id>.md` per check and a `config.toml`:
+
+  ```toml
+  tracker = "owner/repo"   # GitHub repo where tickets open
+  project = "owner/8"      # optional: GitHub project the tickets join, Status set to Todo
+  assignee = "login"       # optional: who a `dispatch: owner` ticket is assigned to
+  ```
+
+- A `[members.scheduler]` table in `factory.toml`, harness with a scheduling tool (Claude Code: session crons).
+- A "Scheduler" section in the brief: the path of this file, the folder, the command, the tracker, the GitHub login the probes run with, and any project rule (labels, what never goes in a ticket).
+- The operator sends `resync` to `scheduler` after merging a change to the checks folder.
+
+## Check file
+
+`<dir>/<id>.md`: YAML front matter, then a Markdown body. The file name is the check's ID; it names the label `watch:<id>`.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `title` | yes | Short name, used in ticket titles. |
+| `schedule` | yes | 5-field cron in the machine's local time, e.g. `47 8 * * 1-5`. The same expression feeds the scheduling tool. |
+| `repo` | yes | The repo a fix lands in. The ticket still opens in the tracker. |
+| `probe` | yes | A command, run from the project root. See the contract below. |
+| `dispatch` | no | `auto` (default): the operator may dispatch the ticket at once. `owner`: assigned to `assignee`, it waits for that person. |
+| `labels` | no | Extra ticket labels. |
+
+The body has two parts. `## Triage` says how to tell a real problem from noise for this check: `Standard CI triage` (below), its own rules, or `None: every finding is real`. Everything else is copied into the ticket as guidance for the developer who takes it.
+
+Example:
+
+```markdown
+---
+title: nightly deploy
+schedule: 47 8 * * 1-5
+repo: owner/app
+probe: watch/probes/scheduled-runs.sh owner/app deploy
+---
+
+## Triage
+
+Standard CI triage.
+
+The nightly deploys a fresh environment; a failure usually means a broken image or config on main.
+```
+
+### Probe contract
+
+- Exit 0: healthy. Stdout ignored.
+- Exit 1: problems. One finding per stdout line: `<key>\t<summary>\t<url>`. The key is stable across runs (`deploy`, `web/ci`) and is the dedup key.
+- Any other exit, or a timeout (60 s): the probe is broken. The engine records a finding with key `probe`, and the member tells the operator without triage.
+
+## The engine
+
+`python3 skill/scripts/scheduler.py [--dir watch] <command>`, standard library only:
+
+- `crons`: the distinct `schedule` values.
+- `due`: the IDs whose latest slot at or before now is after their last run. It looks back at most seven days, and a missed slot runs once, however many were missed. It matches the 5-field cron itself.
+- `check <id>`: runs the probe, records the slot, updates and closes the tickets of known findings, and prints the new findings to triage, each with its key, summary, link and noise history.
+- `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a new finding, with the triage reason, and `to-triage` when unsure. Prints its link.
+- `noise <id> <key> "<reason>"`: records the finding as noise. If the previous run of the same key was also noise, it refuses and says to file it.
+- `noise --list [--since 7d]`: the noise history.
+- `--dry-run` on `check`, `file` and `noise`: prints the writes instead of doing them.
+
+State lives outside the repo, in `~/.cache/factory-scheduler/<tracker>.json`: last run per check, open findings, and the last 20 noise verdicts per key.
+
+## Tickets and dedup
+
+One open ticket per (check, key), found by label `watch:<id>` and a body marker `<!-- watch-key: <id>/<key> -->`.
+
+- New finding, no open ticket: triage first. Noise: no ticket. Real or unsure: open it. Title `fix: <title>: <summary>`. Labels `watch`, `watch:<id>`, the check's `labels`, and `to-triage` when unsure, created on first use. Body: the marker, the repo, the first-seen date, the link, the verdict and reason, and the check's body without `## Triage`. Add it to `project` with Status `Todo` when set; with `dispatch: owner`, assign `assignee`.
+- Open ticket, same finding, new link: comment with the link. Same link: nothing, so no daily "still red".
+- Open ticket, finding gone: comment "recovered" with the link and close it, unless someone holds it (an assignee, or project Status `In Progress`): then comment only.
+- A closed ticket is never reopened: the same key failing again opens a new one that links the old one.
+
+## Triage
+
+Every new finding gets one triage before it becomes a ticket. A finding with an open ticket does not.
+
+### Standard CI triage
+
+For a failed GitHub Actions run, the member reads:
+
+1. The failed jobs and steps: `gh run view <run> -R <repo> --json jobs`.
+2. The failed steps' log, last 200 lines per step: `gh run view <run> -R <repo> --log-failed`.
+3. The previous runs of the same workflow on the same branch: `gh run list -R <repo> --workflow <file> -L 5 --json conclusion,headSha,url`.
+4. The files changed since the last green run: `gh api repos/<repo>/compare/<green>...<red> --jq '.files[].filename'`.
+5. Its noise history for the key, printed by `check`.
+
+It decides:
+
+- Noise, when the failure is outside the repo's code and nothing points back to it: the runner was lost or shut down; the job was cancelled, or failed or timed out in a setup step (checkout, cache, image pull, package install); a registry or API answered 429 or 5xx; a network error (connection reset, i/o timeout, TLS handshake); a known provider outage. Same for a scheduled run missing once.
+- Real, when the failure is in the repo's own build, test, lint or deploy step with an error the code produced; or the same step failed in the previous run too; or the files changed since the last green run touch what failed.
+- Unsure, when the signals conflict (an infrastructure error inside a test step, a timeout in the repo's own step), the log is missing or truncated, the error matches neither list, or there is no green run to compare with. Unsure is never noise.
+
+Noise twice in a row on the same key is real, whatever the second log says; the engine enforces it. The reason is one line naming the failed step and the signal (`deploy / start: image pull 503 from ghcr.io`). Log lines stay out of tickets unless the brief allows them.
+
+### Unsure and `to-triage`
+
+An unsure finding opens its ticket with the label `to-triage` and the reason. The operator sends it to a developer on a stronger model, who removes the label and keeps it as real or closes it as noise, with one line saying why. A signal that keeps coming back as noise belongs in the check's `## Triage` rules.
+
+### Noise history
+
+A key often judged noise is a flaky test or job, a problem worth its own ticket. The pm, or the operator without one, reads `noise --list --since 7d` weekly and files one.
+
+## Timers
+
+The member's timers are its harness's scheduling tool, created by the member itself. On Claude Code, session crons (`CronCreate`):
+
+1. At every `up scheduler`, fresh or resumed, the brief's first action is the setup, before `ready`: delete every job it holds (`CronList`, `CronDelete`), then one recurring job per line of `crons`, prompt `[scheduler] ping`, then one catch-up ping. Session crons live only in memory, so a resumed conversation never brings them back and `--fresh` changes nothing.
+2. The same setup runs on `resync` from the operator, and on the note of a recurring job's 30-day expiry.
+3. A recurring job can fire up to half its period late (at most 30 minutes) and only while the session is idle, so `due` decides what runs, never the timer's exact minute. Schedules avoid minutes :00 and :30.
+
+### Keeping idle pings cheap
+
+- One timer per distinct schedule, not a fixed beat: a `*/5` beat costs about 120 turns a day to learn that nothing is due.
+- A ping is one shell command, `due`; an empty answer ends the turn.
+- If tokens per ping creep up over a week, the operator restarts the member each morning with `down scheduler` and `up scheduler --fresh`; the setup recreates the timers.
+
+### The no-wait rule
+
+Factory forbids waits, watchers and background tasks so no member blocks a turn or polls for messages. A scheduler's timers do neither: they fire only between turns, while the session is idle, the same condition the keeper needs to type a message. A message for `scheduler` waits at most one ping turn. `SKILL.md` names them as the one exception. `factory.py cancel scheduler` stops a turn but leaves the timers; `down scheduler` stops them.

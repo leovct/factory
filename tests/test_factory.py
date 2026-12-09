@@ -1193,6 +1193,7 @@ CATALOG_MEMBERS = {
     "designer": {"harness": "claude", "model": "claude-sonnet-5-5", "thinking": "high"},
     "reviewer": {"harness": "codex", "model": "gpt-6-luna", "thinking": "high"},
     "pm": {"harness": "pi", "model": "deepseek/deepseek-v4.1-flash-1017", "thinking": "low"},
+    "scheduler": {"harness": "claude", "model": "claude-haiku-5-5", "thinking": "low"},
     "qa": {"harness": "claude", "model": "claude-sonnet-5-5", "thinking": "medium"},
 }
 CATALOG = formation(CATALOG_MEMBERS)
@@ -12999,12 +13000,12 @@ class ConfigTests(unittest.TestCase):
                 self.assertIn(f"| **operator** | {expected} |", e.run("brief").stdout)
 
     def test_the_role_set(self):
-        """#334: eight roles, each with the thinking default and read-only mark it launches with."""
+        """#334: nine roles, each with the thinking default and read-only mark it launches with."""
         roles = {p.stem: factory.parse_role(p) for p in (factory.SKILL / "roles").glob("*.md")}
         self.assertEqual({name: (meta["thinking"], meta["readonly"]) for name, (meta, _) in roles.items()}, {
             "architect": ("high", "false"), "designer": ("high", "true"), "frontend-dev": ("medium", "false"),
             "lead-dev": ("medium", "false"), "pm": ("high", "false"), "qa": ("medium", "false"),
-            "researcher": ("high", "true"), "reviewer": ("high", "true")})
+            "researcher": ("high", "true"), "reviewer": ("high", "true"), "scheduler": ("low", "false")})
         self.assertEqual(factory.DEVELOPER_ROLES, {"lead-dev", "frontend-dev"})
         for name in ("frontend-dev", "designer", "qa"):                  # not only a browser
             body = roles[name][1]
@@ -13023,7 +13024,7 @@ class ConfigTests(unittest.TestCase):
                     result = e.run("check", check=False)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f"no role {role!r}; roles are ['architect', 'designer', 'frontend-dev', 'lead-dev',"
-                                  f" 'pm', 'qa', 'researcher', 'reviewer']. The {role} role was removed: {hint}\n",
+                                  f" 'pm', 'qa', 'researcher', 'reviewer', 'scheduler']. The {role} role was removed: {hint}\n",
                                   result.stderr)
         with Env(team_brief('[members.wizard]\nharness = "claude"')) as e:
             self.assertNotIn("was removed", e.run("check", check=False).stderr)
@@ -16260,7 +16261,7 @@ class SkillTextTests(unittest.TestCase):
         self.assertEqual(list(live), ["lead-dev", "reviewer"])
         members, favourites = self.template_formation()
         self.assertEqual(set(members), {"lead-dev", "reviewer", "architect", "architect-2", "lead-dev-2", "pm",
-                                        "frontend-dev", "designer", "qa", "researcher", "reviewer-2"})
+                                        "frontend-dev", "designer", "qa", "researcher", "reviewer-2", "scheduler"})
         with Env(formation(members)) as e:
             cfg = factory.Config(e.repo)
             self.assertEqual(set(cfg.members), set(members))
@@ -16379,7 +16380,7 @@ class SkillTextTests(unittest.TestCase):
         self.assertIn("The operator, an architect or pm can commission the researcher", rows["Prepare"])
         pointers = {"researcher": "Prepare", "designer": "Prepare and Review", "architect": "Plan",
                     "lead-dev": "Build", "frontend-dev": "Build", "reviewer": "Review", "qa": "Review",
-                    "pm": "Record and continue"}
+                    "pm": "Record and continue", "scheduler": "Direction"}
         self.assertEqual(sorted(pointers), sorted(p.stem for p in (factory.SKILL / "roles").glob("*.md")))
         for role, steps in pointers.items():
             own = factory.parse_role(factory.SKILL / "roles" / f"{role}.md")[1]
