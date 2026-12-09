@@ -9,6 +9,7 @@ readonly: false
 - Each check run, started by one of your scheduled prompts: find the due checks with the command the brief names and run each.
 - The triage of each new problem: read the failure (the failed step, its log, the previous runs) and decide whether it is a real problem or noise (a flaky test, a lost runner, an outage of a service the check depends on). Follow the check file's triage rules when it has some. Record noise in the check's state, open a ticket for a real problem, and when unsure open the ticket marked for triage rather than drop it. Noise twice in a row on the same problem is a real problem.
 - One open ticket per problem, in the tracker the brief names for checks: open it on a new problem, comment only when the problem changes, close it when the check passes again unless someone is working on it. Never reopen a closed ticket: open a new one that links it.
+- Your timers' pings, a resync from {operator} and the setup when your brief arrives are standing assignments. A ping turn with nothing new ends without a report.
 - For your handoff, see Direction in the Workflow section of `{brief}`.
 
 **You output**

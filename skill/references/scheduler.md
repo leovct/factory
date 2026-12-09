@@ -21,7 +21,7 @@ a recurring prompt fires (only while scheduler is idle)
                            └─ new ticket → factory.py say operator <link>
 ```
 
-The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib Python script, `skill/scripts/scheduler.py`, so the member runs commands rather than reasoning about state. Its one judgement is the triage of a new finding. A small, cheap model at low thinking fits.
+The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib Python script, `skill/scripts/scheduler.py`, so the member runs commands rather than reasoning about state. The script is not in the skill yet: until it ships, this file describes its contract. Its one judgement is the triage of a new finding. A small, cheap model at low thinking fits.
 
 ## Project setup
 
@@ -132,7 +132,7 @@ A key often judged noise is a flaky test or job, a problem worth its own ticket.
 
 The member's timers are its harness's scheduling tool, created by the member itself. On Claude Code, session crons (`CronCreate`):
 
-1. At every `up scheduler`, fresh or resumed, the brief's first action is the setup, before `ready`: delete every job it holds (`CronList`, `CronDelete`), then one recurring job per line of `crons`, prompt `[scheduler] ping`, then one catch-up ping. Session crons live only in memory, so a resumed conversation never brings them back and `--fresh` changes nothing.
+1. At every `up scheduler`, fresh or resumed, the brief's first action is the setup, before `ready`: delete every job it holds (`CronList`, `CronDelete`), then one recurring job per line of `crons`, prompt `[scheduler] ping`, then runs the ping procedure once. Session crons live only in memory, so a resumed conversation never brings them back and `--fresh` changes nothing.
 2. The same setup runs on `resync` from the operator, and on the note of a recurring job's 30-day expiry.
 3. A recurring job can fire up to half its period late (at most 30 minutes) and only while the session is idle, so `due` decides what runs, never the timer's exact minute. Schedules avoid minutes :00 and :30.
 

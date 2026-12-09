@@ -16374,6 +16374,8 @@ class SkillTextTests(unittest.TestCase):
                             ("Record and continue", "records **merged** with the resulting commit")):
             self.assertIn(state, rows[step], step)
         self.assertIn("one ordinary review request to the reviewer and the tracker owner", rows["Build"])
+        self.assertIn("a `dispatch: auto` ticket counts as ready when filed, an owner-dispatched one waits for the owner",
+                      rows["Direction"])
         self.assertIn("The planning architect checks fit when present.", rows["Review"])
         self.assertIn("Small fixes may skip planning; the rest of this step applies when there is a plan.",
                       rows["Plan"])                                      # no plan, no plan commit to record
