@@ -86,7 +86,7 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
   - `updated <key> <ticket>`: a new link was commented on the open ticket.
   - `recovered <key> <ticket> closed|held, left open`.
   - `broken probe <reason>`.
-- `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one.
+- `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one. If adding it to `project` fails, the ticket stays open and the error names it, to add by hand.
 - `noise <id> <key> "<reason>"`: records a `new` finding of the last `check` as noise. If the key was also noise on the check's previous completed run, it refuses (exit 1) and says to file it. A broken run in between does not count as a run.
 - `noise --list [--since 7d]`: the noise history.
 - `--dry-run` on `check`, `file` and `noise`: prints the writes (GitHub and the state file) instead of doing them. The probe and the GitHub reads still run.
@@ -101,7 +101,7 @@ One open ticket per (check, key), found by label `watch:<id>` and a body marker 
 
 - New finding, no open ticket: triage first. Noise: no ticket. Real or unsure: open it. Title `fix: <title>: <summary>`. Labels `watch`, `watch:<id>`, the check's `labels`, and `to-triage` when unsure, created on first use. Body: the marker, the repo, the first-seen date, the link, the verdict and reason, and the check's body without `## Triage`. Add it to `project` with Status `Todo` when set; with `dispatch: owner`, assign `assignee`.
 - Open ticket, same finding, new link: comment with the link. A link already in the ticket's body or comments: nothing, so no daily "still red".
-- Open ticket, finding gone: comment "recovered" and close it, unless someone holds it (an assignee, or project Status `In Progress`): then comment only.
+- Open ticket, finding gone: comment "recovered" and close it, unless someone holds it (an assignee, or project Status `In Progress`): then comment only, once, on the run that recovered.
 - A closed ticket is never reopened: the same key failing again opens a new one that links the old one.
 
 ## Triage

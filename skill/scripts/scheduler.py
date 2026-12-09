@@ -500,8 +500,9 @@ class Engine:
                 continue
             note = f"Recovered: the `{check_id}` check no longer reports `{key}` ({self.now.date().isoformat()})."
             if ticket.held:
-                self.tracker.comment(ticket, note + " Left open: someone is working on it.")
-                self.emit("recovered", key, ticket.url, "held, left open")
+                if key in previous:    # only on the run that recovered, not on every green run after it
+                    self.tracker.comment(ticket, note + " Left open: someone is working on it.")
+                    self.emit("recovered", key, ticket.url, "held, left open")
             else:
                 self.tracker.comment(ticket, note)
                 self.tracker.close(ticket)
@@ -542,10 +543,14 @@ class Engine:
         self.tracker.ensure_labels(labels)
         url = self.tracker.create(f"fix: {check.title}: {finding['summary']}", body, labels,
                                   self.config.assignee if check.dispatch == "owner" else None)
-        if self.config.project:
-            self.tracker.add_to_project(url)
         del st["pending"][key]
         self.save()
+        if self.config.project:
+            try:
+                self.tracker.add_to_project(url)
+            except Error as e:
+                raise Error(f"opened {url} but did not add it to project {self.config.project}: {e}. Add it"
+                            f" with `gh project item-add`, Status Todo") from None
         self.emit(url)
 
     def noise(self, check_id, key, reason):

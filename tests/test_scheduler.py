@@ -396,7 +396,29 @@ class EngineTests(unittest.TestCase):
                 out = self.run_check()
                 self.assertEqual(out, [f"recovered\tdeploy\thttps://github.com/o/r/issues/{n}\theld, left open"])
                 self.assertEqual(self.tracker.writes, [("comment", n)])
+                self.assertEqual(self.run_check(), [], "one recovery note, not one per green run")
+                self.assertEqual(self.tracker.writes, [("comment", n)])
                 self.tracker.issues[n]["state"] = "closed"
+
+    def test_held_ticket_failing_again_then_recovering_gets_a_new_note(self):
+        self.file_one()
+        self.tracker.issues[1]["assignee"] = "bob"
+        self.run_check()
+        self.run_check(("deploy", "deploy failed", "https://ci/2"))
+        self.run_check()
+        self.assertEqual([c.split(":")[0] for c in self.tracker.issues[1]["comments"]],
+                         ["Recovered", "Still failing", "Recovered"])
+
+    def test_project_failure_keeps_the_ticket(self):
+        self.run_check(("deploy", "deploy failed", "https://ci/1"))
+
+        def fail(url):
+            raise scheduler.Error("gh project item-add failed: missing scope")
+        self.tracker.add_to_project = fail
+        with self.assertRaisesRegex(scheduler.Error, "opened https://github.com/o/r/issues/1 but did not add it"
+                                                     " to project o/8: gh project item-add failed"):
+            self.engine().file("deploy", "deploy", "real")
+        self.assertEqual(scheduler.State(self.root / "state.json").check("deploy")["pending"], {}, "saved")
 
     def test_closed_ticket_is_never_reopened(self):
         self.file_one()
