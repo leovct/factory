@@ -107,7 +107,7 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
 - `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one. If adding it to `project` fails, the ticket stays open and the error names it, to add by hand.
 - `noise <id> <key> "<reason>"`: records a `new` finding of the last `check` as noise. If the key was also noise on the check's previous completed run, it refuses (exit 1) and says to file it. A broken run in between does not count as a run.
 - `noise --list [--since 7d]`: the noise history.
-- `status [--since T] [--until T] [--items | --sentences FILE]`: posts a status update on the `[status]` project and prints `posted <status>`, or prints `unchanged since <time>` and posts nothing. `--items` posts nothing and prints the items the update would list as a JSON array (`key`, `url`, `project`, `category`, `state`, `title`), or `unchanged` as above; it saves the run only then, since the post that follows saves it. `--sentences` reads a JSON object of item `key` to sentence and shows each sentence in place of its item's title. `--since` and `--until` (ISO 8601) replay a past window, taken as given, e.g. with `--dry-run` to preview the updates a schedule would have posted.
+- `status [--since T] [--until T] [--items | --sentences FILE]`: posts a status update on the `[status]` project and prints `posted <status>`, or prints `unchanged since <time>` and posts nothing. `--items` posts nothing and prints the items the update would list as a JSON array (`key`, `url`, `project`, `category`, `state`, `title`), or `unchanged` as above; it saves the run only then, since the post that follows saves it. `--sentences` reads a JSON object of item `key` to sentence and shows each sentence in place of its item's title; a real post refuses to go out unless every item has one. `--since` and `--until` (ISO 8601) replay a past window, taken as given, e.g. with `--dry-run` to preview the updates a schedule would have posted.
 - `--dry-run` on `check`, `file`, `noise` and `status`: prints the writes (GitHub and the state file) instead of doing them. The probe and the GitHub reads still run. A dry run keeps its state in `<name>.dry-run.json` next to the real one: a dry `check` starts from the real state, and a dry `file` or `noise` continues from the last dry run, so it finds the dry `check`'s `new` findings, unless a real run saved the state since.
 
 Errors and refusals print `scheduler: <message>` on stderr and exit 1.
@@ -170,15 +170,31 @@ With a `[status]` table, the scheduler also posts the team's state on a GitHub p
 - Items worked on: those closed in the window (a draft: moved to `Done` in it), and the open ones outside `Idea` and `Todo` held by an `Agent` or updated in the window.
 - Silence: nothing is posted when none of those items was updated or closed in the window: a card moved to `Idea` or `Todo` alone stays silent.
 - Body, in French, the owner's language, in Markdown:
-  - `De HH:MM à HH:MM.`, the window, then one section per project (the item's repo, `Hors dépôt` for a draft), the most items first, then by name. In each, the items under `Fonctionnalités` (title label `feat`), `Correctifs` (`fix`) or `Améliorations` (any other label, or none): a dot for its state, then its sentence, else its title without the label, linked to the item: 🟢 closed (a draft: `Done`), 🔵 `In review`, 🟠 `In Progress` or `Monitoring`, 🟣 `Waiting`, followed by `en attente de <name>`. Any other Status shows no dot and follows the item as is. No member name. No commit, branch, pull request state or ticket number; comments stay out.
+  - `De HH:MM à HH:MM.`, the window, then one section per project (the item's repo, `Hors dépôt` for a draft), the most items first, then by name. In each, the items under `Fonctionnalités` (title label `feat`), `Correctifs` (`fix`) or `Améliorations` (any other label, or none): a dot for its state, then its sentence, linked to the item: 🟢 closed (a draft: `Done`), 🔵 `In review`, 🟠 `In Progress` or `Monitoring`, 🟣 `Waiting`, followed by `en attente de <name>`. Any other Status shows no dot and follows the item as is. No member name. No commit, branch, pull request state or ticket number; comments stay out.
   - `Équipe`: members of `factory.py status`, but the operator and the scheduler, with no open item (`Agent`, or `Review by` with Status `In review`): one working is `hors board`; idle ones share a `Libres` line. Left out when empty.
   - `Attend <name>`, one per person: open items in `Waiting`, or assigned to `assignee` outside `Idea`, under each of their assignees (a `Waiting` item without one under `assignee`). The name is the login's entry in `names`, else its GitHub profile name, else the login.
   - `Checks rouges`: open items labelled `watch`, and open drafts whose body holds a `watch-key` marker.
   - Then the `Usage Claude` line: the spend cap `/usage` shows, e.g. `Usage Claude : 62 % du mois (1 551 $ / 2 500 $), remise à zéro le 1er janvier`. It is read from `GET https://api.anthropic.com/api/oauth/usage`, the endpoint `/usage` uses, which is undocumented, with the access token of the Claude Code login (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `.credentials.json`). The token is read at each run and never kept or logged; only `extra_usage` and `limits` are kept. A missing file, an expired token, a timeout (10 s) or an odd answer shows `inconnu`, and never stops the update.
   - Last, the legend: `🟢 mergé · 🔵 en revue · 🟠 en cours d'implémentation · 🟣 en attente`.
+- Sentences: a real post needs one for every item it lists. With one missing or empty, `status` exits 1 with `no sentence for <keys>`, posts nothing and leaves the run unsaved, so the next `due` lists the update again; a dry run shows the item's title in its place. A title is the ticket's wording, often English and technical, so it never reaches the update's readers.
 - Status: `AT_RISK` when a member is blocked, an item waits on someone or a check is red, with a first line naming why; `ON_TRACK` otherwise.
 
 Cost: one project query per 100 items (about 3 GraphQL points) per run, so two for an update with sentences. Only the configured project is read: what no item of it links stays out of the update.
+
+### Writing the sentences
+
+The update is read by a CEO as well as a CTO. Each sentence says what changed for the people who use the project, or for the project itself, in plain French. No file, function, tool or library name, and no jargon unless the change is about it. Member names stay in `Équipe`. Examples from the updates posted on 2026-12-10, on board 8:
+
+| Bad | Why | Good |
+|---|---|---|
+| count red checks filed as drafts in the factory status update | The English title, with no sentence. | Les alertes de surveillance non résolues apparaissent de nouveau dans ce point d'avancement. |
+| Les contrôles en échec enregistrés en brouillon sont désormais comptés dans la mise à jour de statut. | « Brouillon » is a tracker detail. | Les alertes de surveillance non résolues apparaissent de nouveau dans ce point d'avancement. |
+| Le factory est séparé en deux dossiers, professionnel et personnel. | Folders are how, not what; « le factory » means nothing outside the team. | L'équipe d'agents travaille séparément sur les projets professionnels et personnels. |
+| Les contrôles de surveillance sont séparés par factory pour les suivis en brouillon. | Two jargon terms and no visible change. | Chaque équipe d'agents ne surveille plus que ses propres projets. |
+| Les tests démarrent plus vite grâce à un chargement allégé des imports et de jsdom. | « Imports » and « jsdom » are tool names. | Les tests de cocina tournent plus vite, ce qui raccourcit chaque livraison. |
+| Les tests de mutation s'étendent au reste du code de cocina. | « Tests de mutation » is jargon to a manager. | Les tests de cocina s'étendent à tout le code, pas seulement à sa partie centrale. |
+
+Kept as they were: « La mise à jour de statut affiche désormais le quota Claude restant. » and « Les tests de base de données qui échouaient sous charge sont stabilisés. »: each names one visible change in plain words.
 
 ## Timers
 

@@ -871,7 +871,8 @@ LABEL_CATEGORIES = {"feat": "Fonctionnalités", "fix": "Correctifs"}    # every 
 def worked_items(board, since, until, assignee=None, names=None):
     """What the team worked on in the window, one dict per item, or [] when none of them changed in it: the items
     closed in it, and the open ones held by an agent or updated in it, outside Idea and Todo. `key` names the item in
-    a sentences file; `title` is the ticket's title without its label, the sentence it falls back to."""
+    a sentences file; `title` is the ticket's title without its label, which only a dry run shows in place of a
+    missing sentence."""
     owner = board.url.split("/")[-3] if board.url else ""
     shown = lambda login: (names or {}).get(login) or board.people.get(login) or login
     within = lambda t: t is not None and since < t <= until
@@ -931,9 +932,9 @@ def previous_end(board, tz=None):
 def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None, usage=None):
     """(status, body) for the window (since, until], on the schedule's slots, or None when no item the team worked
     on changed in it.
-    sentences: item key to the sentence that tells what it changes, else its title; names: login to the name the
-    update shows, before the profile name; usage: a function that returns the line closing the body, called only
-    when there is an update, since it calls the API."""
+    sentences: item key to the sentence that tells what it changes, else its title (a dry run only); names: login to
+    the name the update shows, before the profile name; usage: a function that returns the line closing the body,
+    called only when there is an update, since it calls the API."""
     items = worked_items(board, since, until, assignee, names)
     if not items:
         return None
@@ -1043,7 +1044,7 @@ class Engine:
         until replay a past window, as given; otherwise it runs from the end of the project's last update's window, or
         the schedule's previous slot when it has none, to the latest slot. items prints the window's items as JSON
         instead of posting, for the scheduler to write their sentences; sentences maps an item's key to its
-        sentence."""
+        sentence, and a post refuses to go out without one for every item."""
         if not self.config.status:
             raise Error(f"{self.folder}/config.toml has no [status] table")
         source, schedule = self.status_source, self.config.status.schedule
@@ -1064,6 +1065,14 @@ class Engine:
                 return
             update = None
         else:
+            # A title is the ticket's English wording, never meant for the update's readers: a real post needs a
+            # sentence for every item. The run stays unsaved, so the next `due` lists the status update again.
+            missing = [] if self.dry_run else [
+                i["key"] for i in worked_items(board, since, until, self.config.assignee, self.config.status.names)
+                if not (sentences or {}).get(i["key"])]
+            if missing:
+                raise Error(f"no sentence for {', '.join(missing)}: nothing posted; run status --items again and "
+                            "write one sentence per item it prints")
             update = compose_status(board, source.members(), since, until, self.config.assignee,
                                     self.config.status.names, self.tz, sentences,
                                     lambda: usage_line(source.usage(), self.now, self.tz))

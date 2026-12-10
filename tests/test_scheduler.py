@@ -795,6 +795,10 @@ class FakeStatus:
     def post(self, board, status, body):
         self.posts.append((status, body))
 
+    def sentences(self):
+        """A sentence for every item, its title, as the scheduler writes before a real post."""
+        return {i.url or i.ref: i.title for i in self.items}
+
 
 class StatusTests(unittest.TestCase):
     """The status update: config, timer, what it says, its status and its silence."""
@@ -847,7 +851,7 @@ class StatusTests(unittest.TestCase):
         e = self.engine(FakeStatus())
         e.due()
         self.assertEqual(self.out.getvalue(), "deploy\nstatus\n")
-        self.engine(FakeStatus()).status()
+        self.engine(FakeStatus()).status(sentences={})
         e = self.engine(FakeStatus())
         e.due()
         self.assertEqual(self.out.getvalue(), "deploy\n", "the status update ran for this slot")
@@ -1023,12 +1027,12 @@ class StatusTests(unittest.TestCase):
                 (utc(2026, 12, 9, 7, 30), utc(2026, 12, 9, 7, 0), utc(2026, 12, 9, 7, 50), "De 08:00 à 08:50.")):
             with self.subTest(header=header, since=since):
                 source = FakeStatus([moved], last_update=last)
-                self.engine(source).status(since=since, until=until)
+                self.engine(source).status(since=since, until=until, sentences=source.sentences())
                 self.assertEqual(len(source.posts), 1)
                 self.assertTrue(source.posts[0][1].startswith(header + "\n"), source.posts[0][1])
         source = FakeStatus([item("app#1", "In Progress", updated="2026-12-09T07:46:00Z")],
                             last_update=utc(2026, 12, 9, 7, 47, 40))
-        self.engine(source).status()
+        self.engine(source).status(sentences=source.sentences())
         self.assertEqual(source.posts, [], "a card moved in the previous update's window")
 
     def test_a_post_past_the_slot_skips_none(self):
@@ -1037,10 +1041,10 @@ class StatusTests(unittest.TestCase):
         for body in ("De 07:47 à 08:17.\n", "À risque : 1 attend Ada.\n\nDe 07:47 à 08:17.\n"):
             with self.subTest(body=body):
                 source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 47, 1), last_body=body)
-                self.engine(source).status()
+                self.engine(source).status(sentences=source.sentences())
                 self.assertTrue(source.posts[0][1].startswith("De 08:17 à 09:17.\n"), source.posts[0][1])
         source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 47, 1), last_body="posted by hand")
-        self.engine(source).status()
+        self.engine(source).status(sentences=source.sentences())
         self.assertEqual(source.posts, [], "without the header, the slot of its post: 08:47")
         board = scheduler.Board("P1", "", utc(2026, 12, 9, 0, 5), [], last_body="De 00:30 à 01:00.\n")
         self.assertEqual(scheduler.previous_end(board, PARIS), utc(2026, 12, 9, 0, 0), "a window ending at midnight")
@@ -1060,7 +1064,7 @@ class StatusTests(unittest.TestCase):
                 (utc(2026, 12, 9, 9, 17, 20), "De 09:47 à 10:17.", "c")):
             with self.subTest(now=now):
                 self.now, posts = now, len(source.posts)
-                self.engine(source).status()
+                self.engine(source).status(sentences=source.sentences())
                 if header is None:
                     self.assertEqual(len(source.posts), posts, "an empty window posts nothing")
                     continue
@@ -1085,11 +1089,19 @@ class StatusTests(unittest.TestCase):
         e.status(sentences=scheduler.load_sentences(path))
         self.assertIn("  - 🟠 [On peut chercher un produit.](https://github.com/o/app/issues/1)\n",
                       source.posts[0][1], "one line, whatever the file's spacing")
-        path.write_text(json.dumps({found[0]["key"]: " \n"}))
-        self.engine(source).status(sentences=scheduler.load_sentences(path))
-        self.assertIn("  - 🟠 [add search](https://github.com/o/app/issues/1)\n", source.posts[1][1],
-                      "an empty sentence falls back to the title")
         self.assertEqual(self.out.getvalue(), "posted\tON_TRACK\n")
+        (self.root / "state.json").unlink()
+        for text in ('{" ": "x"}', json.dumps({found[0]["key"]: " \n"})):    # missing, then empty
+            path.write_text(text)
+            with self.subTest(text=text), self.assertRaisesRegex(
+                    scheduler.Error, "no sentence for https://github.com/o/app/issues/1: nothing posted"):
+                self.engine(source).status(sentences=scheduler.load_sentences(path))
+            self.assertEqual(len(source.posts), 1, "no English title in a posted update")
+            self.assertFalse((self.root / "state.json").exists(), "the next due lists the update again")
+        self.state = scheduler.dry_state(self.root / "state.json", "status")
+        self.engine(source, dry_run=True).status(sentences=scheduler.load_sentences(path))
+        self.assertIn("  - 🟠 [add search](https://github.com/o/app/issues/1)\n", source.posts[1][1],
+                      "a dry run previews the title in its place")
         for text in ("[]", '{"k": 1}', "{"):
             path.write_text(text)
             with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, "sentences.json"):
@@ -1099,7 +1111,7 @@ class StatusTests(unittest.TestCase):
         moved = item("app#1", "In Progress", updated="2026-12-09T07:55:00Z")
         source = FakeStatus([moved], last_update=self.since)
         e = self.engine(source)
-        e.status()
+        e.status(sentences=source.sentences())
         self.assertEqual(self.out.getvalue(), "posted\tON_TRACK\n")
         self.assertEqual(source.posts[0][0], "ON_TRACK")
         (self.root / "state.json").unlink()
@@ -1127,12 +1139,12 @@ class StatusTests(unittest.TestCase):
                             (None, "Usage Claude : inconnu")):
             with self.subTest(line=line):
                 source = FakeStatus([moved], last_update=self.since, usage=usage)
-                self.engine(source).status()
+                self.engine(source).status(sentences=source.sentences())
                 self.assertEqual(source.posts[0][1].splitlines()[-4:], ["", line, "", scheduler.LEGEND],
                                  "the legend comes last")
         source = FakeStatus([], last_update=self.since, usage=USAGE)
         source.usage = lambda: self.fail("a silent slot reads no token")
-        self.engine(source).status()
+        self.engine(source).status(sentences=source.sentences())
         self.assertEqual(source.posts, [], "the usage alone is no reason to post")
 
 
