@@ -1187,18 +1187,20 @@ class GhStatusTests(unittest.TestCase):
             "items": {"pageInfo": {"hasNextPage": more, "endCursor": "c1"}, "nodes": nodes}}}}})
         calls, run, source = self.source([
             page([node(1, **issue)], True, [{"createdAt": "2026-12-09T07:47:00Z"}]),
-            page([node(2, **dict(issue, repository={"nameWithOwner": "x/lib"}, number=4)), node(3, title="draft")],
-                 False, [])])
+            page([node(2, **dict(issue, repository={"nameWithOwner": "x/lib"}, number=4)), node(3, title="draft"),
+                  node(4, title="fix: deploy: red", body="<!-- watch-key: deploy/ci -->\nfailed")], False, [])])
         with run:
             board = source.board()
         self.assertEqual(len(calls), 2)
         self.assertIn("after=c1", calls[1])
         self.assertEqual(board.last_update, utc(2026, 12, 9, 7, 47))
-        self.assertEqual([i.ref for i in board.items], ["app#3", "x/lib#4", "draft"])
+        self.assertEqual([i.ref for i in board.items], ["app#3", "x/lib#4", "draft", "fix: deploy: red"])
         self.assertEqual((board.items[0].labels, board.items[0].assignees, board.items[0].agent),
                          (["watch"], ["ada", "bob"], "dev"))
         self.assertEqual(board.people, {"ada": "Ada"})
         self.assertEqual((board.items[2].url, board.items[2].status), (None, "In Progress"))
+        # A draft the scheduler filed counts as a red check through its marker, since drafts have no labels.
+        self.assertEqual([i.labels for i in board.items[2:]], [[], ["watch"]])
 
 
 class CommandLineTests(unittest.TestCase):

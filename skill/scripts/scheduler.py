@@ -391,6 +391,9 @@ def marker(check_id, key):
     return f"<!-- watch-key: {check_id}/{key} -->"
 
 
+WATCH_MARKER = re.compile(r"<!-- watch-key: \S+/\S+ -->")
+
+
 def ticket_key(check_id, body):
     m = re.search(rf"<!-- watch-key: {re.escape(check_id)}/(\S+) -->", body or "")
     return m.group(1) if m else None
@@ -678,7 +681,7 @@ BOARD_QUERY = (
     " labels(first: 20) { nodes { name } } assignees(first: 5) { nodes { login name } } }"
     " ... on PullRequest { number url title closed closedAt repository { nameWithOwner }"
     " labels(first: 20) { nodes { name } } assignees(first: 5) { nodes { login name } } }"
-    " ... on DraftIssue { title assignees(first: 5) { nodes { login name } } } }"
+    " ... on DraftIssue { title body assignees(first: 5) { nodes { login name } } } }"
     " status: fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " agent: fieldValueByName(name: \"Agent\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " review: fieldValueByName(name: \"Review by\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
@@ -781,7 +784,9 @@ class GhStatus:
                     content.get("url"), content.get("title") or "", repo, value("status") or "", value("agent"),
                     value("review"), bool(content.get("closed")), parse_gh_time(content.get("closedAt")),
                     parse_gh_time(node["updatedAt"]),
-                    [n["name"] for n in (content.get("labels") or {}).get("nodes") or []],
+                    [n["name"] for n in (content.get("labels") or {}).get("nodes") or []]
+                    # A draft has no labels: one the scheduler filed carries its marker in the body instead.
+                    or (["watch"] if not repo and WATCH_MARKER.search(content.get("body") or "") else []),
                     [n["login"] for n in (content.get("assignees") or {}).get("nodes") or []])
 
     def members(self):
