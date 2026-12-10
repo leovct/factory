@@ -12723,12 +12723,25 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue((factory.SKILL / "templates/FACTORY.md").read_text().startswith("# Factory\n"))
 
     def test_a_project_without_its_files_is_told_to_run_setup(self):
-        """The hint names the skill's own invocation, /factory since #228."""
-        directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
-        with self.assertRaises(SystemExit) as stop:
-            factory.Config(directory)
-        self.assertIn("Run `/factory setup`", str(stop.exception))
-        self.assertNotIn("factory2", str(stop.exception))
+        """The hint names the skill's own invocation, /factory since #228. It offers init only where init has a roster
+        to keep or copy (#361): a formation that lacks its brief, or a project sample. With neither, init would write
+        the stock roster, which nobody has agreed to."""
+        for files, offered in (((), False), ((factory.BRIEF,), False), ((factory.SAMPLE,), True),
+                               ((factory.BRIEF, factory.SAMPLE), True), ((factory.CONF,), True)):
+            with self.subTest(files=files):
+                directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+                for name in files:
+                    (directory / name).write_text("")
+                with self.assertRaises(SystemExit) as stop:
+                    factory.Config(directory)
+                said = str(stop.exception)
+                self.assertNotIn("factory2", said)
+                if offered:
+                    self.assertRegex(said, r" or above\. Run `/factory setup`, or `[^`]+ init`, which writes what is missing"
+                                           r" and copies the project's factory\.toml\.sample to factory\.toml if there is one\.$")
+                else:
+                    self.assertTrue(said.endswith(" or above. Run `/factory setup`."), said)
+                    self.assertNotIn(" init`", said)
 
     def test_todo_item_format(self):
         first = "- [x] (1) First\n    * verdict: approved"
@@ -12839,6 +12852,11 @@ class ConfigTests(unittest.TestCase):
             e.write_brief(team_brief('user = "a b"\n' + team))
             self.assertIn("set `user`", e.run("check", check=False).stderr)
             (e.repo / "factory.toml").unlink()                    # a teammate's clone: the brief is there, the formation is not
+            p = e.run("check", check=False)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("no factory.toml in", p.stderr)
+            self.assertNotIn("factory.py init", p.stderr)         # #361: with no sample, init would write the stock roster
+            (e.repo / "factory.toml.sample").write_text(team)      # ... and with the project's sample, init copies it
             p = e.run("check", check=False)
             self.assertEqual(p.returncode, 1)
             self.assertIn("no factory.toml in", p.stderr)
@@ -16303,7 +16321,7 @@ class SkillTextTests(unittest.TestCase):
 
     def test_setup_asks_its_questions_in_order(self):
         setup = (factory.SKILL / "references/cmd_setup.md").read_text()
-        steps = ["1. **Team shape.**", '"Will people use graphical screens or an interactive terminal screen?"',
+        steps = ["1. **Team shape.**", '"Does the work include a graphical app, an interactive terminal UI, or neither?"',
                  '"Is there a decision you\'d like research to inform?"', '"What proves the work is done?"',
                  'Say "checking which harnesses are installed", then run `factory.py harnesses --list-only`',
                  "ask which of them the team may use",                 # #315: the owner chooses before any probe
@@ -16318,6 +16336,82 @@ class SkillTextTests(unittest.TestCase):
                         " tracker is shared or two developers run at once",
             "Elite": "operator, architect, architect-2, lead-dev, lead-dev-2, reviewer, pm | frontend-dev, designer, qa"
                      " | researcher; reviewer-2 for work that could lose data or touch security"})
+
+    def fresh_setup(self):
+        setup = (factory.SKILL / "references/cmd_setup.md").read_text()
+        lead, steps = setup.split("\n1. **Team shape.**", 1)
+        steps, rest = steps.split("\n## Team starting points\n", 1)
+        return setup, lead, steps, rest
+
+    def test_fresh_setup_explains_the_templates_and_asks_about_a_ui(self):
+        """#361: a Codex operator on gpt-6.2-sol recommended "Small with screens" without saying what that was, and
+        took a UI role from the repo without asking. The guide gives the roles and the words for each template and for
+        Custom, and has the UI question asked whatever the repo suggests. An answer the owner already gave skips its
+        question only: step 5 still lists and probes."""
+        setup, lead, steps, rest = self.fresh_setup()
+        for text in ("Steps 1, 2, 3 and 5 are the owner's to answer.",
+                     "Ask each one and wait for the reply, even when the repo or the request seems to answer it: your"
+                     " recommendation is not their answer.",
+                     "If a question comes back without the owner's reply, stop and wait for it.",
+                     "Reuse an explicit answer and skip only that question: step 5 still runs both of its commands, in"
+                     " order.",
+                     "In steps 4 and 7, infer what the repo already answers and ask only for the rest."):
+            self.assertIn(text, lead)
+        self.assertNotIn("Skip a step", setup)
+        self.assertNotIn("Infer the answer from the repo", setup)
+        for text in ("Present the three templates and Custom before you recommend one, each with its roles and these"
+                     " words:",
+                     '- **Small** (operator, lead-dev, reviewer): "One developer plans and builds, and a reviewer checks'
+                     ' the work. The cheapest team, and enough to start with."',
+                     '- **Standard** (operator, architect, lead-dev, reviewer): "Adds an architect, who plans each larger'
+                     ' change before the developer builds it. For work where design choices matter."',
+                     '- **Elite** (operator, architect, architect-2, lead-dev, lead-dev-2, reviewer, pm): "Adds a second'
+                     ' architect to review each plan, a second developer to follow each change, and a pm to keep the'
+                     ' tracker. For large or risky work; seven agents cost the most."',
+                     "Say that each template is a starting point the owner can edit.",
+                     "Then recommend one for their work and ask which they want.",
+                     'Use these four names only, never a label of your own such as "Small with screens".',
+                     "For Custom, ask which roles the owner wants and how many of each; the operator stays.",
+                     "Honor a formation the owner already chose.",
+                     '2. **UI.** "Does the work include a graphical app, an interactive terminal UI, or neither?"',
+                     "Ask it even when the repo suggests the answer, and propose no UI role before the owner replies.",
+                     "say what each UI role would own: frontend-dev builds the interface; the designer specifies its"
+                     " screens and flows and reviews the build against them; qa tests the running product as a user"
+                     " would.",
+                     "Propose the ones in the chosen template's row of the table; for a Custom team, offer all three and"
+                     " assume none.",
+                     "Add only the ones the owner accepts."):
+            self.assertIn(text, steps)
+        custom = re.search(r'(?m)^    - \*\*Custom:\*\* "You choose the roles and how many of each: (.+)\."$', steps)[1]
+        self.assertEqual(sorted(custom.split(", ")), sorted(p.stem for p in (factory.SKILL / "roles").glob("*.md")))
+        self.assertIn("| Starting point | Core | UI roles | Optional |", rest)
+        self.assertNotIn("With screens", setup)
+        core = dict(re.findall(r"(?m)^\| \*\*(Small|Standard|Elite)\*\* \| ([^|]+) \|", rest))
+        said = dict(re.findall(r"(?m)^    - \*\*(Small|Standard|Elite)\*\* \(([^)]+)\): ", steps))
+        self.assertEqual(said, core)                                   # the roles said are the table's Core roles
+        self.assertEqual(len(core["Elite"].split(", ")), 7)            # "seven agents cost the most"
+
+    def test_fresh_setup_writes_nothing_before_the_owner_agrees_to_the_roster(self):
+        """#361: the same operator ran init, which writes the stock Small roster, before the owner had agreed to a
+        team. Steps 1 to 7 only collect answers; init and every file wait for the owner's yes to the roster as shown,
+        and a change request is not that yes. A project with a formation or a sample keeps its own rule."""
+        setup, lead, steps, rest = self.fresh_setup()
+        self.assertIn("Steps 1 to 7 only collect answers: until the owner agrees to the roster in step 8, create and edit"
+                      " no file and do not run `factory.py init`. The `harnesses` commands of step 5 are the only Factory"
+                      " commands before that.", lead)
+        self.assertIn("keep the local roster, or use the project sample if there is no local formation. `factory.py init`"
+                      " copies the sample when it creates `factory.toml`.", lead)
+        self.assertNotIn("factory.py init", steps)
+        self.assertNotIn("Record the test, lint", steps)
+        self.assertIn("Note the test, lint and type-check commands and one end-to-end check. They go under `## Project`"
+                      " in `FACTORY.md` when you write it", steps)
+        self.assertIn("8. **Roster.** Show every member in one table: name, role, harness, model, thinking and what it"
+                      " owns in this project. Ask the owner whether to set the team up as shown. When they ask for a"
+                      " change, show the changed table and ask again: a change request is not a yes. Only a yes to the"
+                      " table as shown starts \"Write and validate\".", steps)
+        write = rest.split("\n## Write and validate\n", 1)[1]
+        self.assertTrue(write.lstrip().startswith("Run `factory.py init`: in a fresh setup, only after the owner agreed to"
+                                                  " the roster in step 8. It writes what is missing"))
 
     def test_template_formation_has_no_active_autonomy_key(self):
         sample = (factory.SKILL / "templates/factory.toml").read_text()

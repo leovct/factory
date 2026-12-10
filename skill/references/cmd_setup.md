@@ -3,20 +3,26 @@
 - **The project already has a formation or sample:** keep the local roster, or use the project sample if there is no local formation. `factory.py init` copies the sample when it creates `factory.toml`. Apply only the changes the owner requests and reconcile the local `[operator]` fields for this session. Confirm the worktree branch prefix if `init` reports a `user` set by the sample.
 - **There is no formation or sample:** follow the steps below in order. Keep any existing `FACTORY.md` unless the owner asks to change it.
 
-Infer what the repo already answers and ask only for the rest.
+Steps 1, 2, 3 and 5 are the owner's to answer. Ask each one and wait for the reply, even when the repo or the request seems to answer it: your recommendation is not their answer. If a question comes back without the owner's reply, stop and wait for it. Reuse an explicit answer and skip only that question: step 5 still runs both of its commands, in order. In steps 4 and 7, infer what the repo already answers and ask only for the rest. Steps 1 to 7 only collect answers: until the owner agrees to the roster in step 8, create and edit no file and do not run `factory.py init`. The `harnesses` commands of step 5 are the only Factory commands before that.
 
-1. **Team shape.** Offer Small, Standard, Elite or a custom team from the starting points below, with a recommendation for their work. Honor a formation the owner already chose.
-2. **Screens.** "Will people use graphical screens or an interactive terminal screen?" Infer the answer from the repo when it is clear, and ask otherwise. A yes adds the members under "With screens".
+1. **Team shape.** Present the three templates and Custom before you recommend one, each with its roles and these words:
+    - **Small** (operator, lead-dev, reviewer): "One developer plans and builds, and a reviewer checks the work. The cheapest team, and enough to start with."
+    - **Standard** (operator, architect, lead-dev, reviewer): "Adds an architect, who plans each larger change before the developer builds it. For work where design choices matter."
+    - **Elite** (operator, architect, architect-2, lead-dev, lead-dev-2, reviewer, pm): "Adds a second architect to review each plan, a second developer to follow each change, and a pm to keep the tracker. For large or risky work; seven agents cost the most."
+    - **Custom:** "You choose the roles and how many of each: architect, lead-dev, frontend-dev, designer, reviewer, qa, pm, researcher."
+
+    Say that each template is a starting point the owner can edit. Then recommend one for their work and ask which they want. Use these four names only, never a label of your own such as "Small with screens". For Custom, ask which roles the owner wants and how many of each; the operator stays. Honor a formation the owner already chose.
+2. **UI.** "Does the work include a graphical app, an interactive terminal UI, or neither?" Ask it even when the repo suggests the answer, and propose no UI role before the owner replies. For a graphical app or a terminal UI, say what each UI role would own: frontend-dev builds the interface; the designer specifies its screens and flows and reviews the build against them; qa tests the running product as a user would. Propose the ones in the chosen template's row of the table; for a Custom team, offer all three and assume none. Add only the ones the owner accepts.
 3. **Research.** "Is there a decision you'd like research to inform?" A yes adds a researcher, and the answer becomes its first job.
-4. **Done.** "What proves the work is done?" Record the test, lint and type-check commands and one end-to-end check under `## Project` in `FACTORY.md`. They are the team's shared definition of done, and the checks its Workflow section asks for.
+4. **Done.** "What proves the work is done?" Note the test, lint and type-check commands and one end-to-end check. They go under `## Project` in `FACTORY.md` when you write it: they are the team's shared definition of done, and the checks its Workflow section asks for.
 5. **Harnesses.** Say "checking which harnesses are installed", then run `factory.py harnesses --list-only`. It reads PATH and runs no harness. Show the installed harnesses with any missing-harness fixes, and ask which of them the team may use; reuse a choice the owner already gave. Then run `factory.py harnesses NAME ...` with only those names. Never run a harness the owner has not chosen.
 6. **Models.** Suggest a harness, model and thinking level for each role from the favourites at the top of the [formation template](../templates/factory.toml): the first that step 5 reported available, under the model-family rule below. A single harness for the whole team is fine when the owner wants it. When the chosen harnesses cannot meet the rule, say so and ask. `[operator]` keeps this pane's own harness and model: its favourites line is advice for the owner, not a change setup makes.
 7. Ask in one round only for what is still missing: project scope, tracker and ready rules, any read-only ready check and its command, notes and a private notes folder, any spec, browser or review tool, and whether work reaches the main branch through pull requests. The skill's `recipes/` hold tested choices for the optional sections. Propose one when its check passes, name the alternative and keep a tracker or tool the project already uses. For tasks, propose `gh` when the remote is GitHub, its check passes and the owner confirms issue-write permission. Otherwise propose `TODO.md`. Use `todos` for a GitHub project board.
-8. Show name, role, harness, model, thinking and project responsibility. Adjust the member roster until agreed.
+8. **Roster.** Show every member in one table: name, role, harness, model, thinking and what it owns in this project. Ask the owner whether to set the team up as shown. When they ask for a change, show the changed table and ask again: a change request is not a yes. Only a yes to the table as shown starts "Write and validate".
 
 ## Team starting points
 
-| Starting point | Core | With screens | Optional |
+| Starting point | Core | UI roles | Optional |
 |---|---|---|---|
 | **Small** | operator, lead-dev, reviewer | frontend-dev | researcher |
 | **Standard** | operator, architect, lead-dev, reviewer | frontend-dev, designer | researcher; pm when the tracker is shared or two developers run at once |
@@ -34,7 +40,7 @@ The owner can change any role, count, harness or model. The stock [formation tem
 
 ## Write and validate
 
-Run `factory.py init`. It writes what is missing (`FACTORY.md`, `factory.toml.sample`, your `factory.toml`), replaces nothing, and adds `factory.toml` to `.gitignore`.
+Run `factory.py init`: in a fresh setup, only after the owner agreed to the roster in step 8. It writes what is missing (`FACTORY.md`, `factory.toml.sample`, your `factory.toml`), replaces nothing, and adds `factory.toml` to `.gitignore`.
 
 Edit `factory.toml`, your formation:
 

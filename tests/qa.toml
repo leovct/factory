@@ -589,6 +589,27 @@ by = "unit"
 test = "SkillTextTests.test_bring_up_alone_starts_no_new_work"
 
 [[check]]
+id = "QA-108"
+rule = "A fresh setup presents Small, Standard, Elite and Custom with their roles and what each is for, and asks whether the work has a graphical app or a terminal UI whatever the repo suggests, proposing no UI role before the answer."
+source = "#361: a Codex operator on gpt-6.2-sol high recommended \"Small with screens\" unexplained and took a UI role from the repo"
+by = "unit"
+test = "SkillTextTests.test_fresh_setup_explains_the_templates_and_asks_about_a_ui"
+
+[[check]]
+id = "QA-109"
+rule = "A fresh setup creates no file and runs no init until the owner agrees to the roster it shows; a project with a formation or a sample keeps its own."
+source = "#361: the same operator ran init before the owner agreed to a roster"
+by = "unit"
+test = "SkillTextTests.test_fresh_setup_writes_nothing_before_the_owner_agrees_to_the_roster"
+
+[[check]]
+id = "QA-111"
+rule = "A Factory command in a project without its files says to run /factory setup, and offers init only when a formation or a project sample exists for init to keep or copy."
+source = "#361: the refusal offered init in a new project, where init writes the stock roster"
+by = "unit"
+test = "ConfigTests.test_a_project_without_its_files_is_told_to_run_setup"
+
+[[check]]
 id = "QA-101"
 rule = "The skill has the operator record an owner's order not to ask them as a tracker item, with its words, item IDs and end, that takes no place among the items in progress, and carry on from that item after compaction, a restart or a bare /factory."
 source = "#350"
@@ -822,3 +843,10 @@ rule = "A real operator told only \"ship everything in Ready, don't ask me\" has
 source = "#350"
 by = "unexercised"
 why = "it needs a member's question, an owner-only item and a forced compaction in one real run, and no driver produces them; the operator runs the trial by hand"
+
+[[check]]
+id = "QA-110"
+rule = "A real Codex operator on gpt-6.2-sol at high, and a real Claude Code operator, each run a fresh setup that explains the four choices, asks the UI question, shows a roster and writes nothing before the owner's yes."
+source = "#361"
+by = "unexercised"
+why = "a fresh setup needs an owner answering in the operator's pane, which no driver does; the operator runs both by hand on a private core"

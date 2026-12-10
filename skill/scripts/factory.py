@@ -459,10 +459,11 @@ class Config:
         missing = [f.name for f in (self.brief_file, self.conf_file) if not f.is_file()]
         if missing and require:
             refuse_dangling_links(self.root)
-            raise SystemExit(f"no {' or '.join(missing)} in {self.root} or above. Run `/factory setup`, or"
-                             f" `{factory_command('init')}`, which writes what is missing and copies the"
-                             f" project's {SAMPLE} to"
-                             f" {CONF} if there is one.")
+            # #361: with neither a formation nor a sample, init would write the stock roster, which nobody agreed to
+            init = (f", or `{factory_command('init')}`, which writes what is missing and copies the project's"
+                    f" {SAMPLE} to {CONF} if there is one"
+                    if self.conf_file.is_file() or (self.root / SAMPLE).is_file() else "")
+            raise SystemExit(f"no {' or '.join(missing)} in {self.root} or above. Run `/factory setup`{init}.")
         try:
             self.team = tomllib.loads(self.conf_file.read_text()) if self.conf_file.is_file() else {}
         except tomllib.TOMLDecodeError as e:
