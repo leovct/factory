@@ -10822,6 +10822,11 @@ class StartMemberTests(unittest.TestCase):
         self.assertTrue(factory._valid_launch_fact(fact))
         self.assertEqual(fact["claude_config_dir"], "/accounts/perso")
         self.assertFalse(factory._valid_launch_fact({**fact, "claude_config_dir": "relative/dir"}))
+        view = factory.View(self.hc.list(factory.team_key(self.cfg.root)))   # the keeper saves the launch fact
+        briefed = type("Box", (), {"briefed": lambda box: {record["address"]}})()
+        self.assertEqual(factory.settle_launches(self.cfg, self.state, self.hc, view, briefed)[0], {})
+        settled = factory.saved_sessions(self.state)[0][name]
+        self.assertEqual((settled["how"], settled["claude_config_dir"]), ("new", "/accounts/perso"))
         sid = str(uuid.uuid4())
         factory.launch_entry(self.state, m, record["address"], "id", sid)
         entry = factory.saved_sessions(self.state)[0][name]
