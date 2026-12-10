@@ -1076,6 +1076,7 @@ class StatusTests(unittest.TestCase):
                 self.engine(source).status()
                 self.assertEqual(source.posts[0][1].splitlines()[-2:], ["", line])
         source = FakeStatus([], last_update=self.since, usage=USAGE)
+        source.usage = lambda: self.fail("a silent slot reads no token")
         self.engine(source).status()
         self.assertEqual(source.posts, [], "the usage alone is no reason to post")
 

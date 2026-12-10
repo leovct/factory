@@ -896,7 +896,8 @@ def worked_items(board, since, until, assignee=None, names=None):
 def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None, usage=None):
     """(status, body) for the window (since, until], or None when no item the team worked on changed in it.
     sentences: item key to the sentence that tells what it changes, else its title; names: login to the name the
-    update shows, before the profile name; usage: the line that closes the body, from usage_line."""
+    update shows, before the profile name; usage: a function that returns the line closing the body, called only
+    when there is an update, since it calls the API."""
     items = worked_items(board, since, until, assignee, names)
     if not items:
         return None
@@ -951,7 +952,7 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
         risks.append(f"{len(red)} check{'s' if len(red) > 1 else ''} rouge{'s' if len(red) > 1 else ''}")
     # Lines that close the body, after every section, go here.
     if usage:
-        lines += ["", usage]
+        lines += ["", usage()]
     if risks:
         lines = [f"À risque : {' ; '.join(risks)}.", ""] + lines
     return ("AT_RISK" if risks else "ON_TRACK"), "\n".join(lines) + "\n"
@@ -1023,7 +1024,7 @@ class Engine:
         else:
             update = compose_status(board, source.members(), since, until, self.config.assignee,
                                     self.config.status.names, self.tz, sentences,
-                                    usage_line(source.usage(), self.now, self.tz))
+                                    lambda: usage_line(source.usage(), self.now, self.tz))
         self.state.data["status"] = {"last_run": iso(self.now)}
         if update is None:
             self.emit("unchanged", "since", iso(since))
