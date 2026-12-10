@@ -480,6 +480,7 @@ ADD_DRAFT = ("mutation($project: ID!, $title: String!, $body: String!, $assignee
 SET_OPTION = ("mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input:"
               " {projectId: $project, itemId: $item, fieldId: $field, value: {singleSelectOptionId: $option}})"
               " { projectV2Item { id } } }")
+DRAFT_BODY_QUERY = "query($draft: ID!) { node(id: $draft) { ... on DraftIssue { body } } }"
 SET_BODY = ("mutation($draft: ID!, $body: String!) { updateProjectV2DraftIssue(input: {draftIssueId: $draft, body: $body})"
             " { draftIssue { id } } }")
 # Statuses a draft is filed in, first match wins: board 8 has Todo, the Work project Pile.
@@ -612,12 +613,14 @@ class DraftTracker:
     def comment(self, ticket, body):
         """A new entry on top of the body, in the format of the team's progress entries."""
         stamp = local(self.now, self.tz).strftime("%Y-%m-%d %H:%M")
-        text = f"> {ENTRY_AUTHOR}, {stamp}\n{body}\n\n---\n\n{ticket.text}"
         if self.dry_run:
             print(f"would add to the top of {ticket.url}: {json.dumps(body)}", file=self.out)
-        else:
-            self.graphql(SET_BODY, draft=ticket.draft_id, body=text)
-        ticket.text = text
+            ticket.text = f"> {ENTRY_AUTHOR}, {stamp}\n{body}\n\n---\n\n{ticket.text}"
+            return
+        # The body is replaced whole: read it again right before, so an edit since the run's first read is kept.
+        node = self.graphql(DRAFT_BODY_QUERY, draft=ticket.draft_id).get("node") or {}
+        ticket.text = f"> {ENTRY_AUTHOR}, {stamp}\n{body}\n\n---\n\n{node.get('body', ticket.text)}"
+        self.graphql(SET_BODY, draft=ticket.draft_id, body=ticket.text)
 
     def close(self, ticket):
         done = self.option("status", "Done")

@@ -658,6 +658,8 @@ class FakeProject:
             item = next(i for i in self.items if i["id"] == v["item"])
             item["status" if v["field"] == "S" else "target"] = self.option(v["field"], v["option"])
             return {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": item["id"]}}}
+        if query == scheduler.DRAFT_BODY_QUERY:
+            return {"node": {"body": next(i["content"]["body"] for i in self.items if i["content"]["id"] == v["draft"])}}
         if query == scheduler.SET_BODY:
             draft = next(i["content"] for i in self.items if i["content"]["id"] == v["draft"])
             draft["body"] = v["body"]
@@ -732,13 +734,14 @@ class DraftTrackerTests(unittest.TestCase):
         t, _, run = self.tracker(project)
         with run:
             ticket = t.open_tickets("deploy")["a"]
+            project.items[0]["content"]["body"] += "\n\nEdited by hand."    # after the run's first read
             t.comment(ticket, "Still failing: red\n\nhttps://ci/2")
             t.comment(ticket, "Recovered.")
             t.close(ticket)
         self.assertEqual(project.items[0]["content"]["body"],
                          "> scheduler, 2026-12-09 17:05\nRecovered.\n\n---\n\n"
                          "> scheduler, 2026-12-09 17:05\nStill failing: red\n\nhttps://ci/2\n\n---\n\n"
-                         "<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1")
+                         "<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1\n\nEdited by hand.")
         self.assertEqual(project.items[0]["status"], "Done")
 
     def test_dry_run_prints_the_writes(self):
