@@ -33,6 +33,13 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
   assignee = "login"       # optional: who a `dispatch: owner` ticket is assigned to
   ```
 
+  Or, for findings with no repo to open an issue in, tickets as draft issues on a GitHub project:
+
+  ```toml
+  drafts = "owner/10"      # GitHub project that holds the tickets as drafts; replaces tracker and project
+  assignee = "login"       # optional
+  ```
+
 - A `[members.scheduler]` table in `factory.toml`, harness with a scheduling tool (Claude Code: session crons).
 - A "Scheduler" section in the brief: the path of this file, the folder, the command, the tracker, the GitHub login the probes run with, and any project rule (labels, what never goes in a ticket).
 - The operator sends `resync` to `scheduler` after merging a change to the checks folder.
@@ -89,11 +96,11 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
 - `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one. If adding it to `project` fails, the ticket stays open and the error names it, to add by hand.
 - `noise <id> <key> "<reason>"`: records a `new` finding of the last `check` as noise. If the key was also noise on the check's previous completed run, it refuses (exit 1) and says to file it. A broken run in between does not count as a run.
 - `noise --list [--since 7d]`: the noise history.
-- `--dry-run` on `check`, `file` and `noise`: prints the writes (GitHub and the state file) instead of doing them. The probe and the GitHub reads still run. A dry run keeps its state in `<repo>.dry-run.json` next to the real one: a dry `check` starts from the real state, and a dry `file` or `noise` continues from the last dry run, so it finds the dry `check`'s `new` findings, unless a real run saved the state since.
+- `--dry-run` on `check`, `file` and `noise`: prints the writes (GitHub and the state file) instead of doing them. The probe and the GitHub reads still run. A dry run keeps its state in `<name>.dry-run.json` next to the real one: a dry `check` starts from the real state, and a dry `file` or `noise` continues from the last dry run, so it finds the dry `check`'s `new` findings, unless a real run saved the state since.
 
 Errors and refusals print `scheduler: <message>` on stderr and exit 1.
 
-State lives outside the repo, in `${XDG_CACHE_HOME:-~/.cache}/factory-scheduler/<owner>/<repo>.json` for the tracker `<owner>/<repo>`: last run and completed runs per check, current findings with their first-seen time, the findings awaiting triage, and the last 20 noise verdicts per key. Losing it costs one catch-up run and the noise history; tickets are found on GitHub, not in the state.
+State lives outside the repo, in `${XDG_CACHE_HOME:-~/.cache}/factory-scheduler/<owner>/<repo>.json` for the tracker `<owner>/<repo>`, or `<owner>/projects/<number>.json` for drafts on `<owner>/<number>`, so two trackers never share a file: last run and completed runs per check, current findings with their first-seen time, the findings awaiting triage, and the last 20 noise verdicts per key. Losing it costs one catch-up run and the noise history; tickets are found on GitHub, not in the state.
 
 ## Tickets and dedup
 
@@ -103,6 +110,15 @@ One open ticket per (check, key), found by label `watch:<id>` and a body marker 
 - Open ticket, same finding, new link: comment with the link. A link already in the ticket's body or comments: nothing, so no daily "still red".
 - Open ticket, finding gone: comment "recovered" and close it, unless someone holds it (an assignee, or project Status `In Progress`, `In review` or `Waiting`): then comment only, once, on the run that recovered.
 - A closed ticket is never reopened: the same key failing again opens a new one that links the old one.
+
+### Drafts
+
+With `drafts`, a ticket is a draft issue on the project. Drafts have no labels and no comments, so the rules above change in four places:
+
+- Find: every draft of the project whose body holds the marker. Done means closed; any other Status, or none, means open. All reads use one GraphQL query that pages the items by 100 and costs 1 point a page; never `gh project item-list` or `field-list`, which cost about 100.
+- File: the same title and body, no labels (an unsure verdict shows in the Triage line). Status `Todo`, or `Pile` on a project without `Todo`; `Target repo` set to the check's repo name when the project has that field and that option. The link is the project URL with `?pane=issue&itemId=<id>`.
+- Follow-up: instead of a comment, an entry on top of the body: a quote line `> scheduler, YYYY-MM-DD HH:MM` (the scheduler's local time), the text on the next lines, then a `---` rule. Newest on top; the description stays below the last rule.
+- Resolve: Status `Done` instead of closing. Held, so left open, also covers `Monitoring`, and `Idea` and `Reference`, which only the owner moves an item out of.
 
 ## Triage
 

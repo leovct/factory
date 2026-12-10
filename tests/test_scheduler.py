@@ -186,8 +186,15 @@ class CheckFileTests(unittest.TestCase):
     def test_config(self):
         (self.dir / "config.toml").write_text('tracker = "o/r"\nproject = "o/8"\nassignee = "ada"\n')
         self.assertEqual(scheduler.load_config(self.dir), scheduler.Config("o/r", "o/8", "ada"))
+        self.assertEqual(scheduler.load_config(self.dir).state_key, "o/r")
+        (self.dir / "config.toml").write_text('drafts = "o/8"\nassignee = "ada"\n')
+        config = scheduler.load_config(self.dir)
+        self.assertEqual(config, scheduler.Config(None, None, "ada", "o/8"))
+        self.assertEqual(config.state_key, "o/projects/8")
         for text, message in (('project = "o/8"\n', "tracker must be"), ('tracker = "o/r"\nproject = "8"\n',
-                              "project must be"), ('tracker = "o/r"\nboard = 8\n', "unknown key")):
+                              "project must be"), ('tracker = "o/r"\nboard = 8\n', "unknown key"),
+                              ('drafts = "o/r"\n', "drafts must be"), ('drafts = "o/8"\ntracker = "o/r"\n',
+                              "drafts replaces"), ('drafts = "o/8"\nproject = "o/8"\n', "drafts replaces")):
             (self.dir / "config.toml").write_text(text)
             with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, message):
                 scheduler.load_config(self.dir)
@@ -248,7 +255,7 @@ class FakeTracker:
                 self.labels.add(name)
                 self.writes.append(("label", name))
 
-    def create(self, title, body, labels, assignee):
+    def create(self, title, body, labels, assignee, repo=None):
         n = len(self.issues) + 1
         url = f"https://github.com/o/r/issues/{n}"
         self.issues[n] = {"title": title, "body": body, "labels": labels, "assignee": assignee, "url": url,
@@ -593,6 +600,164 @@ class GhTrackerTests(unittest.TestCase):
                 scheduler.GhTracker(scheduler.Config("o/r", None, None)).open_tickets("deploy")
 
 
+class FakeProject:
+    """A GitHub project behind `gh api graphql`, holding draft items: answers the draft tracker's queries."""
+
+    def __init__(self, statuses=("Idea", "Todo", "In Progress", "In review", "Waiting", "Done"), targets=None,
+                 page=100):
+        self.page, self.items, self.calls = page, [], []
+        self.fields = [{"id": "S", "name": "Status", "options": [{"id": f"s-{n}", "name": n} for n in statuses]},
+                       {}]    # a field of another type: the query's fragment leaves it empty
+        if targets:
+            self.fields.append({"id": "R", "name": "Target repo",
+                                "options": [{"id": f"r-{n}", "name": n} for n in targets]})
+
+    def add(self, body, status=None, assignees=0, created="2026-12-01T00:00:00Z"):
+        n = len(self.items) + 1
+        self.items.append({"id": f"I{n}", "databaseId": 100 + n, "status": status, "target": None,
+                           "content": {"id": f"D{n}", "body": body, "createdAt": created,
+                                       "assignees": {"totalCount": assignees}}})
+        return self.items[-1]
+
+    def option(self, field, option):
+        field = next(f for f in self.fields if f.get("id") == field)
+        return next(o["name"] for o in field["options"] if o["id"] == option)
+
+    def run(self, argv, **kwargs):
+        args = argv[1:]
+        self.calls.append(args)
+        assert args[:2] == ["api", "graphql"], args
+        query, values = args[3].removeprefix("query="), {}
+        for flag, pair in zip(args[4::2], args[5::2]):
+            name, value = pair.split("=", 1)
+            if name.endswith("[]"):
+                values.setdefault(name[:-2], []).append(value)
+            else:
+                values[name] = int(value) if flag == "-F" else value
+        out = self.answer(query, values)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"data": out}), "")
+
+    def answer(self, query, v):
+        if query == scheduler.DRAFT_ITEMS_QUERY:
+            start = int(v.get("after", 0))
+            nodes = [{"id": i["id"], "databaseId": i["databaseId"], "content": i["content"],
+                      "status": i["status"] and {"name": i["status"]}} for i in self.items[start:start + self.page]]
+            more = start + self.page < len(self.items)
+            return {"repositoryOwner": {"projectV2": {
+                "id": "P", "url": "https://github.com/users/o/projects/8", "fields": {"nodes": self.fields},
+                "items": {"pageInfo": {"hasNextPage": more, "endCursor": str(start + self.page) if more else None},
+                          "nodes": nodes}}}}
+        if query == scheduler.USER_ID_QUERY:
+            return {"user": {"id": f"U-{v['login']}"}}
+        if query == scheduler.ADD_DRAFT:
+            item = self.add(v["body"], assignees=len(v.get("assignees", [])), created="2026-12-09T08:00:00Z")
+            item["content"]["title"] = v["title"]
+            return {"addProjectV2DraftIssue": {"projectItem": {"id": item["id"], "databaseId": item["databaseId"],
+                                                                "content": {"id": item["content"]["id"]}}}}
+        if query == scheduler.SET_OPTION:
+            item = next(i for i in self.items if i["id"] == v["item"])
+            item["status" if v["field"] == "S" else "target"] = self.option(v["field"], v["option"])
+            return {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": item["id"]}}}
+        if query == scheduler.SET_BODY:
+            draft = next(i["content"] for i in self.items if i["content"]["id"] == v["draft"])
+            draft["body"] = v["body"]
+            return {"updateProjectV2DraftIssue": {"draftIssue": {"id": draft["id"]}}}
+        raise AssertionError(query)
+
+    def writes(self):
+        return [c for c in self.calls if c[3].startswith("query=mutation")]
+
+
+class DraftTrackerTests(unittest.TestCase):
+    def tracker(self, project, dry_run=False, drafts="o/8"):
+        out = io.StringIO()
+        t = scheduler.DraftTracker(scheduler.Config(None, None, None, drafts), paris(2026, 12, 9, 17, 5), PARIS,
+                                   dry_run, out)
+        return t, out, patch.object(scheduler.subprocess, "run", side_effect=project.run)
+
+    def test_finds_drafts_by_marker_across_pages(self):
+        project = FakeProject(page=2)
+        project.add("<!-- watch-key: deploy/a -->\nx", "Todo")
+        project.add("<!-- watch-key: deploy/b -->", "In Progress")
+        project.add("<!-- watch-key: deploy/c -->", None, assignees=1)
+        project.add("<!-- watch-key: other/a -->", "Todo")
+        project.items.append({"id": "I9", "databaseId": 9, "status": "Todo", "content": {}})    # an issue or PR
+        project.add("<!-- watch-key: deploy/a -->", "Done", created="2026-11-01T00:00:00Z")
+        project.add("<!-- watch-key: deploy/a -->", "Done", created="2026-11-20T00:00:00Z")
+        project.add("<!-- watch-key: deploy/d -->", "Reference")
+        project.add("<!-- watch-key: deploy/e -->", "Done")
+        t, _, run = self.tracker(project)
+        with run:
+            tickets = t.open_tickets("deploy")
+            closed = t.last_closed("deploy", "a")
+        self.assertEqual(sorted(tickets), ["a", "b", "c", "d"])
+        self.assertEqual([tickets[k].held for k in "abcd"], [False, True, True, True])
+        self.assertEqual(tickets["a"].url, "https://github.com/users/o/projects/8?pane=issue&itemId=101")
+        self.assertEqual(closed.number, 107)
+        self.assertIsNone(t.last_closed("deploy", "b"))
+        # Read once, in pages of the 1-point query; never `gh project item-list` or `field-list`.
+        self.assertEqual([c[4:] for c in project.calls], [
+            ["-f", "owner=o", "-F", "number=8"], ["-f", "owner=o", "-F", "number=8", "-f", "after=2"],
+            ["-f", "owner=o", "-F", "number=8", "-f", "after=4"], ["-f", "owner=o", "-F", "number=8", "-f", "after=6"],
+            ["-f", "owner=o", "-F", "number=8", "-f", "after=8"]])
+
+    def test_create_on_each_board(self):
+        for statuses, targets, status, target in (
+                (("Idea", "Todo", "In Progress", "In review", "Waiting", "Done"), None, "Todo", None),
+                (("Idea", "Pile", "In Progress", "Monitoring", "Waiting", "Done", "Reference"), ["app", "infra"],
+                 "Pile", "app"),
+                (("Todo", "Done"), ["infra"], "Todo", None)):
+            with self.subTest(status=status, target=target):
+                project = FakeProject(statuses, targets)
+                t, _, run = self.tracker(project)
+                with run:
+                    url = t.create("fix: x", "<!-- watch-key: deploy/a -->", ["watch"], "ada", "owner/App")
+                    ticket = t.open_tickets("deploy")["a"]
+                item = project.items[0]
+                self.assertEqual(url, ticket.url)
+                self.assertEqual((item["status"], item["target"], item["content"]["title"]), (status, target, "fix: x"))
+                self.assertEqual(item["content"]["assignees"]["totalCount"], 1)
+                self.assertTrue(ticket.held)    # assigned to the owner
+
+    def test_board_without_a_filing_status_is_an_error(self):
+        project = FakeProject(("Idea", "Done"))
+        t, _, run = self.tracker(project)
+        with run, self.assertRaisesRegex(scheduler.Error, "no Status field with a Todo or Pile option"):
+            t.create("fix: x", "body", [], None)
+        self.assertEqual(project.writes(), [])
+
+    def test_follow_up_and_resolve(self):
+        project = FakeProject()
+        project.add("<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1", "Todo")
+        t, _, run = self.tracker(project)
+        with run:
+            ticket = t.open_tickets("deploy")["a"]
+            t.comment(ticket, "Still failing: red\n\nhttps://ci/2")
+            t.comment(ticket, "Recovered.")
+            t.close(ticket)
+        self.assertEqual(project.items[0]["content"]["body"],
+                         "> scheduler, 2026-12-09 17:05\nRecovered.\n\n---\n\n"
+                         "> scheduler, 2026-12-09 17:05\nStill failing: red\n\nhttps://ci/2\n\n---\n\n"
+                         "<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1")
+        self.assertEqual(project.items[0]["status"], "Done")
+
+    def test_dry_run_prints_the_writes(self):
+        project = FakeProject(("Idea", "Pile", "Done"), ["app"])
+        project.add("<!-- watch-key: deploy/a -->", "Pile")
+        t, out, run = self.tracker(project, dry_run=True)
+        with run:
+            ticket = t.open_tickets("deploy")["a"]
+            self.assertEqual(t.create("fix: x", "body", [], None, "o/app"), "(new draft)")
+            t.comment(ticket, "Still failing")
+            t.close(ticket)
+        self.assertEqual(project.writes(), [])
+        self.assertEqual(out.getvalue().splitlines(), [
+            "would add a draft to project o/8: fix: x",
+            "would set its Status to Pile and its Target repo to app",
+            f"would add to the top of {ticket.url}: \"Still failing\"",
+            f"would set Status of {ticket.url} to Done"])
+
+
 class CommandLineTests(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(tempfile.mkdtemp())
@@ -661,6 +826,30 @@ class CommandLineTests(unittest.TestCase):
             os.utime(scratch, ns=(1, 1))    # older than the real state, whatever the clock's resolution
             code, _, err = self.main("file", "deploy", "deploy", "real failure", "--dry-run")
         self.assertEqual((code, err), (1, "scheduler: deploy/deploy is not a new finding of the last `check deploy`\n"))
+
+    def test_drafts_find_file_and_resolve(self):
+        (self.root / "checks/config.toml").write_text('drafts = "o/8"\n')
+        probe = self.root / "probe.sh"
+        probe.write_text("printf 'deploy\\tdeploy failed\\thttps://ci/1\\n'; exit 1\n")
+        project = FakeProject()
+        with patch.object(scheduler.subprocess, "run", side_effect=project.run):
+            code, out, err = self.main("check", "deploy")
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("new\tdeploy\tdeploy failed\thttps://ci/1", out)
+            self.assertEqual(self.main("file", "deploy", "deploy", "real failure"),
+                             (0, "https://github.com/users/o/projects/8?pane=issue&itemId=101\n", ""))
+            probe.write_text("printf 'deploy\\tdeploy failed\\thttps://ci/2\\n'; exit 1\n")
+            self.assertEqual(self.main("check", "deploy")[0::2], (0, ""))
+            probe.write_text("exit 0\n")
+            self.assertEqual(self.main("check", "deploy")[0::2], (0, ""))
+        item = project.items[0]
+        self.assertEqual(item["status"], "Done")
+        body = item["content"]["body"]
+        self.assertTrue(body.startswith("> scheduler, 2026-12-09 09:00\nRecovered: the `deploy` check"))
+        self.assertIn("\n\n---\n\n> scheduler, 2026-12-09 09:00\nStill failing: deploy failed\n\nhttps://ci/2"
+                      "\n\n---\n\n<!-- watch-key: deploy/deploy -->", body)
+        self.assertTrue(scheduler.state_path("o/projects/8").exists())
+        self.assertEqual(scheduler.state_path("o/projects/8"), self.root / "cache/factory-scheduler/o/projects/8.json")
 
     def test_script_runs(self):
         p = subprocess.run([sys.executable, str(SCRIPT), "--dir", "checks", "crons"], capture_output=True, text=True)

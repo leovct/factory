@@ -202,9 +202,18 @@ def load_checks(folder):
 
 @dataclasses.dataclass
 class Config:
-    tracker: str
+    tracker: str | None     # owner/repo: tickets are issues there
     project: str | None
     assignee: str | None
+    drafts: str | None = None    # owner/number: tickets are drafts on that project instead
+
+    @property
+    def state_key(self):
+        """Names the state file: drafts keep theirs under `<owner>/projects/`, apart from `<owner>/<repo>.json`."""
+        if self.drafts:
+            owner, number = self.drafts.split("/")
+            return f"{owner}/projects/{number}"
+        return self.tracker
 
 
 def load_config(folder):
@@ -215,12 +224,18 @@ def load_config(folder):
         raise Error(f"no {path}: it names the tracker") from None
     except tomllib.TOMLDecodeError as e:
         raise Error(f"{path}: {e}") from None
-    unknown = sorted(set(data) - {"tracker", "project", "assignee"})
+    unknown = sorted(set(data) - {"tracker", "project", "assignee", "drafts"})
     if unknown:
         raise Error(f"{path}: unknown key {', '.join(unknown)}")
-    tracker, project = data.get("tracker"), data.get("project")
+    tracker, project, drafts = data.get("tracker"), data.get("project"), data.get("drafts")
+    if drafts is not None:
+        if tracker is not None or project is not None:
+            raise Error(f"{path}: drafts replaces tracker and project: name one tracker")
+        if not (isinstance(drafts, str) and re.fullmatch(r"[\w.-]+/\d+", drafts)):
+            raise Error(f"{path}: drafts must be owner/number")
+        return Config(None, None, data.get("assignee"), drafts)
     if not isinstance(tracker, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", tracker):
-        raise Error(f"{path}: tracker must be owner/repo")
+        raise Error(f"{path}: tracker must be owner/repo, or drafts owner/number")
     if project is not None and not (isinstance(project, str) and re.fullmatch(r"[\w.-]+/\d+", project)):
         raise Error(f"{path}: project must be owner/number")
     return Config(tracker, project, data.get("assignee"))
@@ -356,6 +371,8 @@ class Ticket:
     key: str
     text: str     # body and comments, to tell whether a link was already posted
     held: bool    # an assignee, or a project Status in HELD_STATUSES
+    item_id: str | None = None     # a draft's project item and draft issue node ids
+    draft_id: str | None = None
 
 
 PROJECT_STATUS_QUERY = ("query($owner: String!, $number: Int!) { repositoryOwner(login: $owner) { ... on ProjectV2Owner {"
@@ -413,7 +430,7 @@ class GhTracker:
             if name not in have:
                 self.gh("label", "create", name, "-R", self.config.tracker, write=True)
 
-    def create(self, title, body, labels, assignee):
+    def create(self, title, body, labels, assignee, repo=None):
         args = ["issue", "create", "-R", self.config.tracker, "--title", title, "--body", body]
         for label in labels:
             args += ["--label", label]
@@ -445,6 +462,168 @@ class GhTracker:
             raise Error(f"project {self.config.project} has no Status field with a Todo option; {url} was added")
         self.gh("project", "item-edit", "--id", item["id"], "--project-id", project["id"], "--field-id",
                 status["id"], "--single-select-option-id", todo["id"])
+
+
+# Every query below reads one project and at most 100 items, so GitHub bills it 1 point; `gh project item-list` and
+# `field-list` cost about 100 each.
+DRAFT_ITEMS_QUERY = (
+    "query($owner: String!, $number: Int!, $after: String) { repositoryOwner(login: $owner) { ... on ProjectV2Owner {"
+    " projectV2(number: $number) { id url"
+    " fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } }"
+    " items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id databaseId"
+    " content { ... on DraftIssue { id body createdAt assignees(first: 1) { totalCount } } }"
+    " status: fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } } }")
+USER_ID_QUERY = "query($login: String!) { user(login: $login) { id } }"
+ADD_DRAFT = ("mutation($project: ID!, $title: String!, $body: String!, $assignees: [ID!]) {"
+             " addProjectV2DraftIssue(input: {projectId: $project, title: $title, body: $body, assigneeIds: $assignees})"
+             " { projectItem { id databaseId content { ... on DraftIssue { id } } } } }")
+SET_OPTION = ("mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input:"
+              " {projectId: $project, itemId: $item, fieldId: $field, value: {singleSelectOptionId: $option}})"
+              " { projectV2Item { id } } }")
+SET_BODY = ("mutation($draft: ID!, $body: String!) { updateProjectV2DraftIssue(input: {draftIssueId: $draft, body: $body})"
+            " { draftIssue { id } } }")
+# Statuses a draft is filed in, first match wins: board 8 has Todo, the Work project Pile.
+FILED_STATUSES = ("Todo", "Pile")
+# Someone holds the draft: working, watching a run, waiting, or the owner's triage (Idea) and archive (Reference),
+# which no agent moves an item out of.
+DRAFT_HELD_STATUSES = (*HELD_STATUSES, "monitoring", "idea", "reference")
+ENTRY_AUTHOR = "scheduler"
+
+
+class DraftTracker:
+    """Draft issues on a GitHub project, for findings with no repo to open an issue in.
+
+    A draft has no labels and no comments: it is found by its marker, a follow-up is an entry on top of its body, and
+    Status Done closes it. Reads always run; with dry_run, writes are printed instead."""
+
+    def __init__(self, config, now, tz=None, dry_run=False, out=sys.stdout):
+        self.config, self.now, self.tz, self.dry_run, self.out = config, now, tz, dry_run, out
+        self.owner, number = config.drafts.split("/")
+        self.number = int(number)
+        self._project = None
+
+    gh = GhTracker.gh
+
+    def graphql(self, query, **variables):
+        """Callers print a dry run's writes themselves, so this always runs."""
+        args = ["api", "graphql", "-f", f"query={query}"]
+        for name, value in variables.items():
+            if isinstance(value, list):
+                args += [a for v in value for a in ("-f", f"{name}[]={v}")]
+            elif isinstance(value, int):
+                args += ["-F", f"{name}={value}"]
+            elif value is not None:
+                args += ["-f", f"{name}={value}"]
+        return json.loads(self.gh(*args) or "{}").get("data") or {}
+
+    def project(self):
+        """The project's ids, Status and Target repo options, and every item; read once per run, paged by 100."""
+        if self._project is None:
+            project, items, after = None, [], None
+            while True:
+                page = ((self.graphql(DRAFT_ITEMS_QUERY, owner=self.owner, number=self.number, after=after)
+                         .get("repositoryOwner") or {}).get("projectV2"))
+                if page is None:
+                    raise Error(f"no project {self.config.drafts}, or `gh` cannot read it")
+                project = project or page
+                items += page["items"]["nodes"]
+                if not page["items"]["pageInfo"]["hasNextPage"]:
+                    break
+                after = page["items"]["pageInfo"]["endCursor"]
+            project["items"] = items
+            # `field(name:)` fails the whole query when a board lacks the field (Target repo is optional), so the
+            # fields are read in full and picked by name.
+            fields = {f["name"]: f for f in project.pop("fields")["nodes"] if f}
+            project["status"], project["target"] = fields.get("Status"), fields.get("Target repo")
+            self._project = project
+        return self._project
+
+    def option(self, field, name):
+        field = self.project().get(field) or {}
+        return next((o for o in field.get("options") or [] if o["name"].lower() == name.lower()), None)
+
+    def tickets(self, check_id):
+        """(ticket, status) for each draft carrying a marker of the check, newest first."""
+        project = self.project()
+        found = []
+        for item in project["items"]:
+            draft = item.get("content") or {}
+            key = ticket_key(check_id, draft.get("body"))
+            if key is None:
+                continue
+            status = ((item.get("status") or {}).get("name") or "").lower()
+            held = status in DRAFT_HELD_STATUSES or bool((draft.get("assignees") or {}).get("totalCount"))
+            url = f"{project['url']}?pane=issue&itemId={item['databaseId']}"
+            found.append((draft.get("createdAt") or "", Ticket(item["databaseId"], url, key, draft["body"], held,
+                                                                 item["id"], draft["id"]), status))
+        found.sort(key=lambda f: f[0], reverse=True)
+        return [(t, status) for _, t, status in found]
+
+    def open_tickets(self, check_id):
+        return {t.key: t for t, status in reversed(self.tickets(check_id)) if status != "done"}
+
+    def last_closed(self, check_id, key):
+        return next((t for t, status in self.tickets(check_id) if status == "done" and t.key == key), None)
+
+    def ensure_labels(self, names):
+        """Drafts have no labels: an unsure verdict shows in the body's Triage line."""
+
+    def set_option(self, ticket, field, option):
+        project = self.project()
+        if self.dry_run:
+            print(f"would set {project[field]['name']} of {ticket.url} to {option['name']}", file=self.out)
+            return
+        self.graphql(SET_OPTION, project=project["id"], item=ticket.item_id,
+                     field=project[field]["id"], option=option["id"])
+
+    def create(self, title, body, labels, assignee, repo=None):
+        project = self.project()
+        status = next(filter(None, (self.option("status", s) for s in FILED_STATUSES)), None)
+        if status is None:
+            raise Error(f"project {self.config.drafts} has no Status field with a {' or '.join(FILED_STATUSES)}"
+                        " option")
+        target = self.option("target", repo.split("/")[-1]) if repo else None
+        if self.dry_run:
+            print(f"would add a draft to project {self.config.drafts}: {title}"
+                  + (f", assigned to {assignee}" if assignee else ""), file=self.out)
+            print(f"would set its Status to {status['name']}"
+                  + (f" and its Target repo to {target['name']}" if target else ""), file=self.out)
+            return "(new draft)"
+        assignees = None
+        if assignee:
+            user = self.graphql(USER_ID_QUERY, login=assignee).get("user")
+            if user is None:
+                raise Error(f"no GitHub user {assignee}")
+            assignees = [user["id"]]
+        item = self.graphql(ADD_DRAFT, project=project["id"], title=title, body=body,
+                            assignees=assignees)["addProjectV2DraftIssue"]["projectItem"]
+        url = f"{project['url']}?pane=issue&itemId={item['databaseId']}"
+        ticket = Ticket(item["databaseId"], url, "", body, False, item["id"], item["content"]["id"])
+        try:
+            self.set_option(ticket, "status", status)
+            if target:
+                self.set_option(ticket, "target", target)
+        except Error as e:
+            raise Error(f"added {url} but did not set its fields: {e}. Set Status {status['name']} by hand") from None
+        finally:
+            self._project = None    # the cached items miss the new draft
+        return url
+
+    def comment(self, ticket, body):
+        """A new entry on top of the body, in the format of the team's progress entries."""
+        stamp = local(self.now, self.tz).strftime("%Y-%m-%d %H:%M")
+        text = f"> {ENTRY_AUTHOR}, {stamp}\n{body}\n\n---\n\n{ticket.text}"
+        if self.dry_run:
+            print(f"would add to the top of {ticket.url}: {json.dumps(body)}", file=self.out)
+        else:
+            self.graphql(SET_BODY, draft=ticket.draft_id, body=text)
+        ticket.text = text
+
+    def close(self, ticket):
+        done = self.option("status", "Done")
+        if done is None:
+            raise Error(f"project {self.config.drafts} has no Status field with a Done option")
+        self.set_option(ticket, "status", done)
 
 
 def _quote(arg):
@@ -566,7 +745,7 @@ class Engine:
         body = "\n".join(lines) + ("\n\n" + text if text else "") + "\n"
         self.tracker.ensure_labels(labels)
         url = self.tracker.create(f"fix: {check.title}: {finding['summary']}", body, labels,
-                                  self.config.assignee if check.dispatch == "owner" else None)
+                                  self.config.assignee if check.dispatch == "owner" else None, check.repo)
         del st["pending"][key]
         self.save()
         if self.config.project:
@@ -647,10 +826,11 @@ def main(argv=None, now=None, tz=None, out=sys.stdout):
     dry_run = getattr(args, "dry_run", False)
     try:
         config = load_config(folder)
-        path = state_path(config.tracker)
+        path = state_path(config.state_key)
         state = dry_state(path, args.command) if dry_run else State(path)
-        engine = Engine(folder, root, config, load_checks(folder), state,
-                        GhTracker(config, dry_run, out), now or datetime.datetime.now(UTC), out, tz, dry_run)
+        now = now or datetime.datetime.now(UTC)
+        tracker = DraftTracker(config, now, tz, dry_run, out) if config.drafts else GhTracker(config, dry_run, out)
+        engine = Engine(folder, root, config, load_checks(folder), state, tracker, now, out, tz, dry_run)
         if args.command == "crons":
             engine.crons()
         elif args.command == "due":
