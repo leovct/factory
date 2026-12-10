@@ -553,7 +553,8 @@ def plan(cfg, name, state=None):
     if m["harness"] == "agy":
         model, thinking = agy_choice(m)
     return {"name": name, "role": role, "harness": m["harness"], "model": model, "thinking": thinking,
-            "readonly": meta["readonly"] == "true", "notes": m.get("notes", ""), "permissions": permissions,
+            "readonly": meta["readonly"] == "true", "on_start": meta.get("on_start", ""),
+            "notes": m.get("notes", ""), "permissions": permissions,
             "args": [str(a) for a in m.get("args", [])], "branch": branch, "reusable": reusable, "dir": str(where),
             "state_dir": state, "message_dir": pathlib.Path(state) / "messages" / name if state else None,
             "instructions": pathlib.Path(state) / f"{name}.md" if state else None}
@@ -5506,6 +5507,13 @@ def closings(operator):
     return ready, pickup, "You are starting in a new session and know nothing of the work so far. " + ready
 
 
+def role_closing(m, closing):
+    """The closing with the role's `on_start` step ahead of it: a role whose first duty at every launch is a setup
+    (the scheduler's timers) would otherwise answer the closing's ready or pickup line and wait, skipping it."""
+    step = m.get("on_start")
+    return f"Before the report below, {step}. Put the result in that report. {closing}" if step else closing
+
+
 def cancel_closings(operator):
     """The brief's last line for a held member (#244): (resumed, new conversation)."""
     cancelled = (f"Your earlier task was cancelled: do not continue it. Send {operator} a report for this launch with"
@@ -6235,7 +6243,7 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
     for n in [n for n in starts if ready.get(n) is None]:
         m, sess, _ = starts[n]
         ran_before = newest.get(n) is not None or view.terminal(n) is not None or view.finished(n) is not None
-        closing = pickup_text if sess["resume"] else fresh_text if ran_before else ready_text
+        closing = role_closing(m, pickup_text if sess["resume"] else fresh_text if ran_before else ready_text)
         if n in held:                                # #244: report and wait, never pick the task up again
             closing = cancelled_text if sess["resume"] else cancelled_fresh
         try:
@@ -6692,7 +6700,7 @@ def _brief_send_locked(cfg, state, hc, me, names):
                 print(f"@{name} is not ready: {why}")
                 code = 1
                 continue
-            closing = cancel_closings(operator)[0] if name in held else ready_text
+            closing = cancel_closings(operator)[0] if name in held else role_closing(m, ready_text)
         try:
             ident, _, warning = log.add(operator, [name], message_for(cfg, m, roster, operator, closing), kind="brief")
         except (LogDamage, NotStored, OSError) as error:

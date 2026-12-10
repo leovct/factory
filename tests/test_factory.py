@@ -1321,6 +1321,19 @@ class UpTests(unittest.TestCase):
             self.assertIn("claude-opus-9 is not among", result.stderr)
             self.assertIn("no model set", out)
 
+    def test_on_start_step_leads_every_closing_of_its_role_only(self):
+        # The scheduler answered the closing's ready or pickup line and skipped its timer setup (agents#16).
+        with Env(formation({n: CATALOG_MEMBERS[n] for n in ("lead-dev", "scheduler")})) as e:
+            with patch.dict(os.environ, e.env, clear=True):
+                cfg = factory.Config(e.repo)
+                scheduler, lead = factory.plan(cfg, "scheduler"), factory.plan(cfg, "lead-dev")
+            self.assertTrue(scheduler["on_start"].startswith("set up your timers"))
+            self.assertEqual(lead["on_start"], "")
+            step = f"Before the report below, {scheduler['on_start']}. Put the result in that report. "
+            for closing in factory.closings("operator"):            # ready, pickup and new conversation
+                self.assertEqual(factory.role_closing(scheduler, closing), step + closing)
+                self.assertEqual(factory.role_closing(lead, closing), closing)
+
     def test_unknown_claude_model_warns_without_blocking(self):
         with Env(formation({"reviewer": {"harness": "claude", "model": "claude-future-9"}})) as e:
             result = e.run("check", "reviewer")
@@ -2386,9 +2399,11 @@ class MessageEnvelopeTests(unittest.TestCase):
 
 
 class TeamCase(HcBackend, unittest.TestCase):
+    brief_toml = UI
+
     def setUp(self):
         super().setUp()
-        self.env = self.enterContext(Env(UI))
+        self.env = self.enterContext(Env(self.brief_toml))
         self.enterContext(patch.dict(os.environ, {"XDG_CACHE_HOME": self.env.env["XDG_CACHE_HOME"]}))
         self.root = self.env.repo
         self.cfg = factory.Config(self.root)
@@ -7289,8 +7304,8 @@ print(f.ensure_keeper(f.Config(sys.argv[2]), Path(sys.argv[3]), f.Hc(), f.View([
 
 
 @fake_only
-class CancelTests(TeamCase):
-    """cancel, down --cancel, up and brief --send for a held member, and release (#244, plan B §§5.3-5.5)."""
+class LiveTeamCase(TeamCase):
+    """A team whose operator pane runs commands and whose lead-dev is up."""
 
     deliver = TeamCommandTests.deliver
     drive_briefs = TeamCommandTests.drive_briefs
@@ -7319,6 +7334,10 @@ class CancelTests(TeamCase):
         code, _, self.first_up_err = self.cmd(self.operator, "up", "lead-dev")
         self.assertEqual(code, 0)
         self.term = self.member_terms()["lead-dev"]
+
+
+class CancelTests(LiveTeamCase):
+    """cancel, down --cancel, up and brief --send for a held member, and release (#244, plan B §§5.3-5.5)."""
 
     def held(self):
         return factory.read_team(self.state_dir).get("held") or {}
@@ -7754,6 +7773,40 @@ class CancelTests(TeamCase):
 
 
 @fake_only
+
+class OnStartUpTests(LiveTeamCase):
+    """up puts the scheduler's timer setup ahead of its ready, pickup or new-conversation closing (agents#16)."""
+    brief_toml = formation({n: CATALOG_MEMBERS[n] for n in ("lead-dev", "reviewer", "scheduler")})
+
+    def brief_of(self, *args):
+        code, out, err = self.cmd(self.operator, "up", "scheduler", *args)
+        self.assertEqual(code, 0, out + err)
+        return out, self.fake.sent(self.member_terms()["scheduler"])[0]
+
+    def step(self):
+        return f"Before the report below, {factory.plan(self.cfg, 'scheduler')['on_start']}. Put the result in that report. "
+
+    def test_first_up_and_resumed_up_lead_with_the_setup(self):
+        ready, pickup, fresh = factory.closings("operator")
+        _, brief = self.brief_of()
+        self.assertIn(self.step() + ready, brief)
+        self.assertEqual(self.cmd(self.operator, "down", "scheduler")[0], 0)
+        out, brief = self.brief_of()
+        self.assertIn(self.step() + (pickup if "resumed @scheduler" in out else fresh), brief)
+
+    def test_fresh_up_leads_with_the_setup_and_other_roles_keep_their_closing(self):
+        self.assertEqual(self.cmd(self.operator, "up", "scheduler")[0], 0)
+        self.assertEqual(self.cmd(self.operator, "down", "scheduler")[0], 0)
+        _, brief = self.brief_of("--fresh")
+        self.assertIn(self.step() + factory.closings("operator")[2], brief)
+        self.assertNotIn("Before the report below", self.fake.sent(self.term)[0])
+
+    def test_held_scheduler_gets_only_the_cancel_closing(self):
+        self.assertEqual(self.cmd(self.operator, "up", "scheduler")[0], 0)
+        self.assertEqual(self.cmd(self.operator, "down", "scheduler", "--cancel")[0], 0)
+        _, brief = self.brief_of()
+        self.assertNotIn("Before the report below", brief)
+
 class StateAccessTests(TeamCase):
     def setUp(self):
         super().setUp()

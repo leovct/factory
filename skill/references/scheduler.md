@@ -138,8 +138,8 @@ A key often judged noise is a flaky test or job, a problem worth its own ticket.
 
 The member's timers are its harness's scheduling tool, created by the member itself. On Claude Code, session crons (`CronCreate`):
 
-1. At every `up scheduler`, fresh or resumed, the brief's first action is the setup, before `ready`: delete every job it holds (`CronList`, `CronDelete`), then one recurring job per line of `crons`, prompt `[scheduler] ping`, then runs the ping procedure once. Session crons live only in memory, so a resumed conversation never brings them back and `--fresh` changes nothing.
-2. The same setup runs on `resync` from the operator, and on the note of a recurring job's 30-day expiry.
+1. At every `up scheduler`, fresh or resumed, the brief's first action is the setup, before `ready` or the pickup report: delete every job it holds (`CronList`, `CronDelete`), then one recurring job per line of `crons`, prompt `[scheduler] ping`, then runs the ping procedure once. The report lists the jobs `CronList` shows after it, ID and schedule. The role's `on_start` front matter puts this step in the brief's last line, ahead of the ready or pickup line, which would otherwise win. A job still listed from before is deleted and created again: whether session crons survive depends on whether the harness process did.
+2. The same setup, and the same report, runs on `resync` from the operator, and on the note of a recurring job's 30-day expiry.
 3. A recurring job can fire up to half its period late (at most 30 minutes) and only while the session is idle, so `due` decides what runs, never the timer's exact minute. Schedules avoid minutes :00 and :30.
 
 ### Keeping idle pings cheap
