@@ -205,6 +205,7 @@ class StatusConfig:
     project: str     # owner/number: the project the status updates are posted on
     schedule: Cron
     repos: list      # owner/repo whose pushes count, beside the repos of the project's items
+    names: dict = dataclasses.field(default_factory=dict)    # login: the name an update calls them by
 
 
 @dataclasses.dataclass
@@ -256,7 +257,7 @@ def load_status_config(data, path):
         return None
     if not isinstance(data, dict):
         raise Error(f"{path}: status must be a table")
-    unknown = sorted(set(data) - {"project", "schedule", "repos"})
+    unknown = sorted(set(data) - {"project", "schedule", "repos", "names"})
     if unknown:
         raise Error(f"{path}: unknown key status.{', status.'.join(unknown)}")
     project, repos = data.get("project"), data.get("repos", [])
@@ -264,11 +265,14 @@ def load_status_config(data, path):
         raise Error(f"{path}: status.project must be owner/number")
     if not (isinstance(repos, list) and all(isinstance(r, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", r) for r in repos)):
         raise Error(f"{path}: status.repos must be a list of owner/repo")
+    names = data.get("names", {})
+    if not (isinstance(names, dict) and all(isinstance(n, str) and n for n in names.values())):
+        raise Error(f"{path}: status.names must be a table of login = \"name\"")
     try:
         cron = parse_cron(data.get("schedule", ""))
     except Error as e:
         raise Error(f"{path}: status.{e}") from None
-    return StatusConfig(project, cron, repos)
+    return StatusConfig(project, cron, repos, names)
 
 
 def guidance(body):
@@ -666,17 +670,17 @@ def _quote(arg):
 # --- status updates ---------------------------------------------------------------------------------------------
 
 STATUS_ID = "status"    # what `due` prints when a status update is due; no check may take this ID
-# One project page: 100 items with their labels and assignees, about 3 GraphQL points.
+# One project page: 100 items with their labels and assignees (with their profile name), about 3 GraphQL points.
 BOARD_QUERY = (
     "query($owner: String!, $number: Int!, $after: String) { repositoryOwner(login: $owner) { ... on ProjectV2Owner {"
     " projectV2(number: $number) { id url"
     " statusUpdates(first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { createdAt } }"
     " items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { updatedAt"
     " content { ... on Issue { number url title closed closedAt repository { nameWithOwner }"
-    " labels(first: 20) { nodes { name } } assignees(first: 5) { nodes { login } } }"
+    " labels(first: 20) { nodes { name } } assignees(first: 5) { nodes { login name } } }"
     " ... on PullRequest { number url title closed closedAt repository { nameWithOwner }"
-    " labels(first: 20) { nodes { name } } assignees(first: 5) { nodes { login } } }"
-    " ... on DraftIssue { title assignees(first: 5) { nodes { login } } } }"
+    " labels(first: 20) { nodes { name } } assignees(first: 5) { nodes { login name } } }"
+    " ... on DraftIssue { title assignees(first: 5) { nodes { login name } } } }"
     " status: fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " agent: fieldValueByName(name: \"Agent\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " review: fieldValueByName(name: \"Review by\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
@@ -717,6 +721,7 @@ class Board:
     url: str
     last_update: datetime.datetime | None
     items: list
+    people: dict = dataclasses.field(default_factory=dict)    # login: GitHub profile name, of the items' assignees
 
 
 def repo_label(repo, owner):
@@ -759,8 +764,10 @@ class GhStatus:
                 break
             after = page["items"]["pageInfo"]["endCursor"]
         last = (project.get("statusUpdates") or {}).get("nodes") or []
+        people = {a["login"]: a["name"] for node in items for a in
+                  ((node.get("content") or {}).get("assignees") or {}).get("nodes") or [] if a.get("name")}
         return Board(project["id"], project["url"], parse_gh_time(last[0]["createdAt"]) if last else None,
-                     [self.item(node) for node in items])
+                     [self.item(node) for node in items], people)
 
     def item(self, node):
         content = node.get("content") or {}
@@ -784,14 +791,6 @@ class GhStatus:
             subjects[sha] = (message or "").split("\n")[0]
         return [(t, ref, sha, subjects.get(sha, "")) for t, ref, sha in found]
 
-    def comments(self, repo, since, until):
-        """(time, html_url, login, body) per issue or pull request comment created in the window."""
-        # A `+00:00` offset would reach GitHub as a space: the query string takes the Z form.
-        stamp = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        raw = self.gh("api", f"repos/{repo}/issues/comments?since={stamp}&sort=created&per_page=100")
-        return [(parse_gh_time(c["created_at"]), c["html_url"], (c.get("user") or {}).get("login") or "", c["body"] or "")
-                for c in json.loads(raw or "[]") if since < parse_gh_time(c["created_at"]) <= until]
-
     def members(self):
         script = pathlib.Path(__file__).with_name("factory.py")
         p = subprocess.run([sys.executable, str(script), "status", "--cwd", str(self.root)], capture_output=True,
@@ -812,26 +811,31 @@ def parse_gh_time(text):
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")) if text else None
 
 
-def comment_line(body):
-    """A comment's gist: its signature (a first line `> name`) and its first line of text, shortened."""
-    lines = [line.strip() for line in body.splitlines() if line.strip()]
-    author = None
-    if lines and re.fullmatch(r">\s*[\w-]+", lines[0]):
-        author = lines.pop(0).lstrip("> ").strip()
-    text = next((line for line in lines if not line.startswith(">")), "")
-    text = re.sub(r"[*_`#]+", "", re.sub(r"^[-*]\s+", "", text)).strip()
-    return author, text if len(text) <= 100 else text[:99] + "…"
-
-
-def compose_status(board, members, pushes, comments, since, until, assignee, tz=None):
-    """(status, body) for the window (since, until], or None when nothing moved in it: no push, no comment and no
-    card changed. pushes: {repo: [(time, ref, sha, subject)]}; comments: [(time, html_url, login, body)]."""
+def compose_status(board, members, pushes, since, until, assignee, names=None, tz=None):
+    """(status, body) for the window (since, until], or None when nothing moved in it: no push and no card changed.
+    pushes: {repo: [(time, ref, sha, subject)]}; names: login to the name the update shows, before the profile name."""
     moved = [i for i in board.items if since < i.updated_at <= until]
-    if not moved and not any(pushes.values()) and not comments:
+    if not moved and not any(pushes.values()):
         return None
     open_items = [i for i in board.items if not i.closed and i.status.lower() != "done"]
     owner = board.url.split("/")[-3] if board.url else ""
-    lines, risks = ["### Équipe"], []
+    lines, risks = [f"### Depuis {local(since, tz).strftime('%H:%M')}"], []
+    news = []
+    for repo, found in sorted(pushes.items()):
+        by_ref = {}
+        for push in found:
+            by_ref.setdefault(push[1], []).append(push)
+        for ref, refs in by_ref.items():
+            _, _, sha, subject = refs[-1]
+            count = f" ({len(refs)} pushs)" if len(refs) > 1 else ""
+            subject = f" « {subject} »" if subject else ""
+            news.append(f"- Poussé : {repo_label(repo, owner)} `{ref}` {sha[:7]}{subject}{count}")
+    for i in board.items:
+        if i.closed_at and since < i.closed_at <= until:
+            news.append(f"- Fermé : {i.link()}")
+    lines += news or ["- Rien de poussé ni de fermé ; des cartes ont bougé."]
+
+    lines += ["", "### Équipe"]
     idle = []
     for name, role, state in members:
         if role in STATUS_SKIPPED_ROLES:
@@ -852,37 +856,15 @@ def compose_status(board, members, pushes, comments, since, until, assignee, tz=
     if idle:
         lines.append(f"- Libres : {', '.join(idle)}")
 
-    lines += ["", f"### Depuis {local(since, tz).strftime('%H:%M')}"]
-    news = []
-    for repo, found in sorted(pushes.items()):
-        by_ref = {}
-        for push in found:
-            by_ref.setdefault(push[1], []).append(push)
-        for ref, refs in by_ref.items():
-            _, _, sha, subject = refs[-1]
-            count = f" ({len(refs)} pushs)" if len(refs) > 1 else ""
-            subject = f" « {subject} »" if subject else ""
-            news.append(f"- Poussé : {repo_label(repo, owner)} `{ref}` {sha[:7]}{subject}{count}")
-    for i in board.items:
-        if i.closed_at and since < i.closed_at <= until:
-            news.append(f"- Fermé : {i.link()}")
-    refs, threads = {i.url: i for i in board.items if i.url}, {}
-    for _, url, login, body in sorted(comments):
-        item = refs.get(url.split("#")[0])
-        if item is not None:    # else a comment on something that is not on the board
-            author, text = comment_line(body)
-            threads.setdefault(item.ref, []).append((url, author or login, text))
-    for ref, thread in threads.items():    # one line per item, with its newest comment
-        url, _, text = thread[-1]
-        authors = ", ".join(dict.fromkeys(a for _, a, _ in thread))
-        count = f" ({len(thread)} commentaires)" if len(thread) > 1 else ""
-        news.append(f"- [{ref}]({url}) {authors}{count}" + (f" : {text}" if text else ""))
-    lines += news or ["- Rien de poussé ni de fermé ; des cartes ont bougé."]
-
-    waiting = [i for i in open_items if i.status.lower() == "waiting"
-               or (assignee and assignee in i.assignees and i.status.lower() not in ("idea", "done"))]
-    if waiting:
-        who = assignee or "le propriétaire"
+    # What waits on someone, under whoever the card is assigned to: a Waiting card without assignee is the owner's.
+    shown = lambda login: (names or {}).get(login) or board.people.get(login) or login
+    waits = {}
+    for i in open_items:
+        if i.status.lower() == "waiting" or (assignee and assignee in i.assignees
+                                              and i.status.lower() not in ("idea", "done")):
+            for login in i.assignees or [assignee]:
+                waits.setdefault(shown(login) if login else "personne", []).append(i)
+    for who, waiting in waits.items():
         lines += ["", f"### Attend {who}"] + [f"- {i.link()} — {i.status}" for i in waiting]
         risks.append(f"{len(waiting)} attend{'ent' if len(waiting) > 1 else ''} {who}")
     red = [i for i in open_items if "watch" in i.labels]
@@ -952,9 +934,8 @@ class Engine:
             since = slot or until - datetime.timedelta(minutes=30)
         repos = sorted({i.repo for i in board.items if i.repo} | set(self.config.status.repos))
         pushes = {repo: source.pushes(repo, since, until) for repo in repos}
-        comments = [c for repo in repos for c in source.comments(repo, since, until)]
-        update = compose_status(board, source.members(), pushes, comments, since, until, self.config.assignee,
-                                self.tz)
+        update = compose_status(board, source.members(), pushes, since, until, self.config.assignee,
+                                self.config.status.names, self.tz)
         self.state.data["status"] = {"last_run": iso(self.now)}
         if update is None:
             self.emit("unchanged", "since", iso(since))

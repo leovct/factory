@@ -48,6 +48,7 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
   project = "owner/8"              # the project the updates are posted on
   schedule = "17,47 * * * *"       # when one is due, a cron like a check's
   repos = ["owner/tooling"]        # optional: repos whose pushes count beside those of the project's items
+  names = { owner = "Ada" }        # optional: the name an update gives a login, before its GitHub profile name
   ```
 
 - A `[members.scheduler]` table in `factory.toml`, harness with a scheduling tool (Claude Code: session crons).
@@ -166,15 +167,15 @@ A key often judged noise is a flaky test or job, a problem worth its own ticket.
 With a `[status]` table, the scheduler also posts the team's state on a GitHub project, as a project status update (the project's « Add a status update »), on its own schedule. `status` builds it without a model:
 
 - Window: from the project's latest status update, whoever posted it, to now; on a project without one, from the schedule's previous slot.
-- Silence: nothing is posted when nothing moved in the window: no card updated, no push to the repos and no comment on the project's items.
+- Silence: nothing is posted when nothing moved in the window: no card updated and no push to the repos.
 - Body, in French, the owner's language, in Markdown:
+  - `Depuis HH:MM`: per repo and branch, the pushes with the newest commit's subject (the repository activity API), then the items closed. Comments stay out.
   - `Équipe`: per member of `factory.py status`, but the operator and the scheduler, its state and its open items (the project's `Agent` field), or the items it reviews (`Review by`, Status `In review`). A member working with no item is `hors board`; idle members without one share a `Libres` line.
-  - `Depuis HH:MM`: per repo and branch, the pushes with the newest commit's subject (the repository activity API); the items closed; the comments on the project's items, one line per item: its signatures (a first line `> name`), their count and the newest one's first line of text.
-  - `Attend <assignee>`: open items in `Waiting`, or assigned to `assignee` outside `Idea`.
+  - `Attend <name>`, one per person: open items in `Waiting`, or assigned to `assignee` outside `Idea`, under each of their assignees (a `Waiting` item without one under `assignee`). The name is the login's entry in `names`, else its GitHub profile name, else the login.
   - `Checks rouges`: open items labelled `watch`.
-- Status: `AT_RISK` when a member is blocked, an item waits on `assignee` or a check is red, with a first line naming why; `ON_TRACK` otherwise.
+- Status: `AT_RISK` when a member is blocked, an item waits on someone or a check is red, with a first line naming why; `ON_TRACK` otherwise.
 
-Cost: one project query per 100 items (about 3 GraphQL points), then REST calls only: per repo of the items, one for its pushes, one for its comments, and one for the newest push's commit. Only the configured project is read: what no item of it links stays out of the update.
+Cost: one project query per 100 items (about 3 GraphQL points), then REST calls only: per repo of the items, one for its pushes and one for the newest push's commit. Only the configured project is read: what no item of it links stays out of the update.
 
 ## Timers
 
