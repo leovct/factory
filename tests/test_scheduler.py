@@ -762,7 +762,7 @@ class DraftTrackerTests(unittest.TestCase):
 
 
 STATUS_CONFIG = ('tracker = "o/r"\nassignee = "ada"\n[status]\nproject = "o/8"\nschedule = "17,47 * * * *"\n'
-                 'names = { ada = "Ada" }\n')
+                 'names = { ada = "Ada" }\nemojis = { app = "🛒" }\n')
 
 
 def item(ref, status, agent=None, review=None, closed_at=None, updated="2026-12-09T07:00:00Z", labels=(),
@@ -823,13 +823,14 @@ class StatusTests(unittest.TestCase):
     def board(self, items=(), people=None):
         return scheduler.Board("P1", "https://github.com/users/o/projects/8", None, list(items), people or {})
 
-    def compose(self, items=(), members=(), names=None, people=None, sentences=None):
+    def compose(self, items=(), members=(), names=None, people=None, sentences=None, emojis=None):
         return scheduler.compose_status(self.board(items, people), list(members), self.since, self.until, "ada",
-                                        names, PARIS, sentences)
+                                        names, PARIS, sentences, emojis=emojis)
 
     def test_config(self):
         status = scheduler.load_config(self.folder).status
-        self.assertEqual((status.project, status.schedule.text, status.names), ("o/8", "17,47 * * * *", {"ada": "Ada"}))
+        self.assertEqual((status.project, status.schedule.text, status.names, status.emojis),
+                         ("o/8", "17,47 * * * *", {"ada": "Ada"}, {"app": "🛒"}))
         self.assertIsNone(scheduler.Config("o/r", None, None).status)
         for text, message in (("[status]\nschedule = \"17 * * * *\"\n", "status.project must be"),
                               ("[status]\nproject = \"o/8\"\n", "status.schedule"),
@@ -839,6 +840,8 @@ class StatusTests(unittest.TestCase):
                                "unknown key status.every"),
                               ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nnames = [\"ada\"]\n",
                                "status.names must be"),
+                              ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nemojis = { app = \"\" }\n",
+                               "status.emojis must be"),
                               ("status = \"o/8\"\n", "status must be a table")):
             (self.folder / "config.toml").write_text('tracker = "o/r"\n' + text)
             with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, message):
@@ -937,12 +940,14 @@ class StatusTests(unittest.TestCase):
                    ("rev", "reviewer", "working"), ("scheduler", "scheduler", "working")]
         url = lambda repo, n: f"https://github.com/o/{repo}/issues/{n}"
         sentences = {url("app", 1): "Les clients peuvent chercher un produit par son nom."}
-        status, body = self.compose(items, members, sentences=sentences)
+        status, body = self.compose(items, members, sentences=sentences, emojis={"app": "🛒"})
         self.assertEqual(status, "ON_TRACK")
         self.assertEqual(body, "\n".join([
-            "De 08:47 à 09:17.",
+            "> De 08:47 à 09:17.",
             "",
-            "### app",
+            "---",
+            "",
+            "### 🛒 app",
             "",
             "Fonctionnalités :",
             f"- 🟠 [Les clients peuvent chercher un produit par son nom.]({url('app', 1)})",
@@ -953,19 +958,23 @@ class StatusTests(unittest.TestCase):
             "Améliorations :",
             f"- 🟢 [split the cart module]({url('app', 3)})",
             "",
+            "---",
+            "",
             "### lib",
             "",
             "Améliorations :",
             f"- 🟠 [bump the parser]({url('lib', 5)})",
             "",
-            "### Équipe",
+            "---",
+            "",
+            "### 👥 Équipe",
             "- dev-4, au travail : hors board",
             "- Libres : dev-3",
             "",
             "🟢 mergé · 🔵 en revue · 🟠 en cours d'implémentation · 🟣 en attente",
         ]) + "\n")
         for jargon in ("#", "feat", "fix:", "In Progress", "Poussé", "Fermé", "dev-1", "dev-2", "rev"):
-            self.assertNotIn(jargon, body.replace("https://github.com", "").split("### Équipe")[0].replace(
+            self.assertNotIn(jargon, body.replace("https://github.com", "").split("### 👥 Équipe")[0].replace(
                 "### ", ""), jargon)
 
     def test_projects(self):
@@ -1008,7 +1017,7 @@ class StatusTests(unittest.TestCase):
             with self.subTest(name=name):
                 status, body = self.compose(items, members)
                 self.assertEqual(status, "AT_RISK")
-                self.assertTrue(body.startswith(f"À risque : {risk}.\n\nDe 08:47 à 09:17.\n"), body)
+                self.assertTrue(body.startswith(f"À risque : {risk}.\n\n> De 08:47 à 09:17.\n"), body)
                 if section:
                     self.assertIn(section, body)
 
@@ -1026,9 +1035,9 @@ class StatusTests(unittest.TestCase):
     def test_window(self):
         moved = item("app#1", "In Progress", updated="2026-12-09T07:48:00Z")
         for last, since, until, header in (
-                (utc(2026, 12, 9, 7, 47, 40), None, None, "De 08:47 à 09:17."),    # the last post, on its slot
-                (None, None, None, "De 08:47 à 09:17."),                         # the previous slot without one
-                (utc(2026, 12, 9, 7, 30), utc(2026, 12, 9, 7, 0), utc(2026, 12, 9, 7, 50), "De 08:00 à 08:50.")):
+                (utc(2026, 12, 9, 7, 47, 40), None, None, "> De 08:47 à 09:17."),    # the last post, on its slot
+                (None, None, None, "> De 08:47 à 09:17."),                       # the previous slot without one
+                (utc(2026, 12, 9, 7, 30), utc(2026, 12, 9, 7, 0), utc(2026, 12, 9, 7, 50), "> De 08:00 à 08:50.")):
             with self.subTest(header=header, since=since):
                 source = FakeStatus([moved], last_update=last)
                 self.engine(source).status(since=since, until=until, sentences=source.sentences())
@@ -1042,17 +1051,19 @@ class StatusTests(unittest.TestCase):
     def test_a_post_past_the_slot_skips_none(self):
         """An update computed just before the 08:47 slot ends at 08:17 even when GitHub stamps it 08:47:01."""
         moved = item("app#1", "In review", updated="2026-12-09T07:30:00Z")    # 08:30 Paris, after 08:17
-        for body in ("De 07:47 à 08:17.\n", "À risque : 1 attend Ada.\n\nDe 07:47 à 08:17.\n"):
+        for body in ("> De 07:47 à 08:17.\n", "À risque : 1 attend Ada.\n\n> De 07:47 à 08:17.\n",
+                     # the header of an update posted before it was quoted
+                     "De 07:47 à 08:17.\n", "À risque : 1 attend Ada.\n\nDe 07:47 à 08:17.\n"):
             with self.subTest(body=body):
                 source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 47, 1), last_body=body)
                 self.engine(source).status(sentences=source.sentences())
-                self.assertTrue(source.posts[0][1].startswith("De 08:17 à 09:17.\n"), source.posts[0][1])
+                self.assertTrue(source.posts[0][1].startswith("> De 08:17 à 09:17.\n"), source.posts[0][1])
         source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 47, 1), last_body="posted by hand")
         self.engine(source).status(sentences=source.sentences())
         self.assertEqual(source.posts, [], "without the header, the slot of its post: 08:47")
         board = scheduler.Board("P1", "", utc(2026, 12, 9, 0, 5), [], last_body="De 00:30 à 01:00.\n")
         self.assertEqual(scheduler.previous_end(board, PARIS), utc(2026, 12, 9, 0, 0), "a window ending at midnight")
-        board.last_body = "De 23:30 à 23:59.\n"
+        board.last_body = "> De 23:30 à 23:59.\n"
         self.assertEqual(scheduler.previous_end(board, PARIS), utc(2026, 12, 8, 22, 59), "the day before")
 
     def test_consecutive_updates_chain(self):
@@ -1062,10 +1073,10 @@ class StatusTests(unittest.TestCase):
         c = item("app#3", "In review", updated="2026-12-09T09:00:00Z", title="c")    # before the catch-up's post
         source = FakeStatus([a, b, c], last_update=utc(2026, 12, 9, 7, 47, 40))
         for now, header, listed in (
-                (utc(2026, 12, 9, 8, 17, 30), "De 08:47 à 09:17.", "a"),
-                (utc(2026, 12, 9, 9, 5), "De 09:17 à 09:47.", "b"),     # catch-up: the 09:47 slot, posted at 10:05
+                (utc(2026, 12, 9, 8, 17, 30), "> De 08:47 à 09:17.", "a"),
+                (utc(2026, 12, 9, 9, 5), "> De 09:17 à 09:47.", "b"),     # catch-up: the 09:47 slot, posted at 10:05
                 (utc(2026, 12, 9, 9, 6), None, None),                   # the same slot again, after a second resync
-                (utc(2026, 12, 9, 9, 17, 20), "De 09:47 à 10:17.", "c")):
+                (utc(2026, 12, 9, 9, 17, 20), "> De 09:47 à 10:17.", "c")):
             with self.subTest(now=now):
                 self.now, posts = now, len(source.posts)
                 self.engine(source).status(sentences=source.sentences())
@@ -1118,6 +1129,7 @@ class StatusTests(unittest.TestCase):
         e.status(sentences=source.sentences())
         self.assertEqual(self.out.getvalue(), "posted\tON_TRACK\n")
         self.assertEqual(source.posts[0][0], "ON_TRACK")
+        self.assertIn("\n### 🛒 app\n", source.posts[0][1], "the emoji the config gives the project")
         (self.root / "state.json").unlink()
         self.state = scheduler.dry_state(self.root / "state.json", "status")
         with patch.object(scheduler.subprocess, "run") as run:

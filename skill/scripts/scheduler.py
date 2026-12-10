@@ -206,6 +206,7 @@ class StatusConfig:
     project: str     # owner/number: the project the status updates are posted on
     schedule: Cron
     names: dict = dataclasses.field(default_factory=dict)    # login: the name an update calls them by
+    emojis: dict = dataclasses.field(default_factory=dict)   # project label: the emoji before its section's name
 
 
 @dataclasses.dataclass
@@ -257,7 +258,7 @@ def load_status_config(data, path):
         return None
     if not isinstance(data, dict):
         raise Error(f"{path}: status must be a table")
-    unknown = sorted(set(data) - {"project", "schedule", "names"})
+    unknown = sorted(set(data) - {"project", "schedule", "names", "emojis"})
     if unknown:
         raise Error(f"{path}: unknown key status.{', status.'.join(unknown)}")
     project = data.get("project")
@@ -266,11 +267,14 @@ def load_status_config(data, path):
     names = data.get("names", {})
     if not (isinstance(names, dict) and all(isinstance(n, str) and n for n in names.values())):
         raise Error(f"{path}: status.names must be a table of login = \"name\"")
+    emojis = data.get("emojis", {})
+    if not (isinstance(emojis, dict) and all(isinstance(e, str) and e for e in emojis.values())):
+        raise Error(f"{path}: status.emojis must be a table of repo = \"emoji\"")
     try:
         cron = parse_cron(data.get("schedule", ""))
     except Error as e:
         raise Error(f"{path}: status.{e}") from None
-    return StatusConfig(project, cron, names)
+    return StatusConfig(project, cron, names, emojis)
 
 
 def guidance(body):
@@ -909,8 +913,11 @@ def item_line(text, url, state):
     return f"{STATE_DOTS[state]} {link}" if state in STATE_DOTS else f"{link} — {state}"
 
 
-# The header of an update, « De 23:00 à 23:30. », after an optional À risque line.
-WINDOW_HEADER = re.compile(r"^De \d{2}:\d{2} à (\d{2}:\d{2})\.$", re.M)
+# The header of an update, « > De 23:00 à 23:30. », after an optional À risque line; older updates have it unquoted.
+WINDOW_HEADER = re.compile(r"^(?:> )?De \d{2}:\d{2} à (\d{2}:\d{2})\.$", re.M)
+# Blank lines around the rule, or GitHub reads it as a setext heading under the line above.
+RULE = ["", "---", ""]
+TEAM_EMOJI = "👥"
 
 
 def previous_end(board, tz=None):
@@ -929,24 +936,27 @@ def previous_end(board, tz=None):
     return None
 
 
-def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None, usage=None):
+def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None, usage=None,
+                   emojis=None):
     """(status, body) for the window (since, until], on the schedule's slots, or None when no item the team worked
     on changed in it.
     sentences: item key to the sentence that tells what it changes, else its title (a dry run only); names: login to
     the name the update shows, before the profile name; usage: a function that returns the line closing the body,
-    called only when there is an update, since it calls the API."""
+    called only when there is an update, since it calls the API; emojis: project label to the emoji before its
+    section's name."""
     items = worked_items(board, since, until, assignee, names)
     if not items:
         return None
     open_items = [i for i in board.items if not i.closed and i.status.lower() != "done"]
     clock = lambda t: local(t, tz).strftime("%H:%M")
-    lines, risks = [f"De {clock(since)} à {clock(until)}."], []
+    lines, risks = [f"> De {clock(since)} à {clock(until)}."], []
     # One section per project, the busiest first, then one list per category.
     projects = {}
     for it in items:
         projects.setdefault(it["project"], {}).setdefault(it["category"], []).append(it)
     for label, by_category in sorted(projects.items(), key=lambda kv: (-sum(map(len, kv[1].values())), kv[0])):
-        lines += ["", f"### {label}"]
+        emoji = (emojis or {}).get(label)
+        lines += RULE + [f"### {emoji} {label}" if emoji else f"### {label}"]
         for category in CATEGORIES:
             if category in by_category:
                 # The blank line keeps Markdown from folding the category into the previous list's last item.
@@ -971,7 +981,7 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
     if idle:
         team.append(f"- Libres : {', '.join(idle)}")
     if team:
-        lines += ["", "### Équipe"] + team
+        lines += RULE + [f"### {TEAM_EMOJI} Équipe"] + team
 
     # What waits on someone, under whoever the card is assigned to: a Waiting card without assignee is the owner's.
     shown = lambda login: (names or {}).get(login) or board.people.get(login) or login
@@ -1076,7 +1086,7 @@ class Engine:
                             "write one sentence per item it prints")
             update = compose_status(board, source.members(), since, until, self.config.assignee,
                                     self.config.status.names, self.tz, sentences,
-                                    lambda: usage_line(source.usage(), self.now, self.tz))
+                                    lambda: usage_line(source.usage(), self.now, self.tz), self.config.status.emojis)
         self.state.data["status"] = {"last_run": iso(self.now)}
         if update is None:
             self.emit("unchanged", "since", iso(since))
