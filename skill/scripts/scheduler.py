@@ -818,7 +818,7 @@ def worked_items(board, since, until, assignee=None, names=None):
         elif i.closed or status in ("idea", "todo", "done") or not (i.agent or within(i.updated_at)):
             continue
         elif status == "in progress":
-            state = f"en cours, {i.agent}" if i.agent else "en cours"
+            state = "en cours"
         elif status == "in review":
             state = "en relecture"
         elif status == "waiting":
