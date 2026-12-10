@@ -255,7 +255,7 @@ class State:
     """Per check: last run, completed probe runs, current findings and those awaiting triage. Per key: noise verdicts."""
 
     def __init__(self, path):
-        self.path = path
+        self.path, self.scratch = path, None    # scratch: where a dry run keeps its state for the next dry run
         try:
             self.data = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -272,13 +272,23 @@ class State:
     def noise(self, check_id, key):
         return self.data["noise"].get(f"{check_id}/{key}", [])
 
-    def save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".state-")
+    def save(self, path=None):
+        path = path or self.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".state-")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(self.data, f, indent=1, sort_keys=True)
             f.write("\n")
-        os.replace(tmp, self.path)
+        os.replace(tmp, path)
+
+
+def dry_state(path, command):
+    """The state a dry run works on: `check` starts from the real state, `file` and `noise` from the last dry run's,
+    so a dry `file` finds the `new` findings of a dry `check`. It is saved to a scratch file, never to the real one."""
+    scratch = path.with_name(path.stem + ".dry-run.json")
+    state = State(scratch if command != "check" and scratch.exists() else path)
+    state.path, state.scratch = path, scratch
+    return state
 
 
 # --- probe ------------------------------------------------------------------------------------------------------
@@ -442,6 +452,8 @@ class Engine:
     def save(self):
         if self.dry_run:
             print(f"would save {self.state.path}", file=self.out)
+            if self.state.scratch:
+                self.state.save(self.state.scratch)
         else:
             self.state.save()
 
@@ -623,7 +635,9 @@ def main(argv=None, now=None, tz=None, out=sys.stdout):
     dry_run = getattr(args, "dry_run", False)
     try:
         config = load_config(folder)
-        engine = Engine(folder, root, config, load_checks(folder), State(state_path(config.tracker)),
+        path = state_path(config.tracker)
+        state = dry_state(path, args.command) if dry_run else State(path)
+        engine = Engine(folder, root, config, load_checks(folder), state,
                         GhTracker(config, dry_run, out), now or datetime.datetime.now(UTC), out, tz, dry_run)
         if args.command == "crons":
             engine.crons()

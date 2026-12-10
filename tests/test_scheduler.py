@@ -614,6 +614,25 @@ class CommandLineTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.main("noise", "--list", "deploy")
 
+    def test_dry_run_file_follows_a_dry_run_check(self):
+        # A dry `check` did not keep its `new` findings, so a dry `file` refused them (leovct/agents#11).
+        (self.root / "probe.sh").write_text("printf 'deploy\\tdeploy failed\\thttps://ci/1\\n'; exit 1\n")
+        gh_reads = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "[]", "")
+        with patch.object(scheduler.subprocess, "run", side_effect=gh_reads):
+            code, out, err = self.main("check", "deploy", "--dry-run")
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("new\tdeploy\tdeploy failed\thttps://ci/1", out)
+            code, out, err = self.main("file", "deploy", "deploy", "real failure", "--dry-run")
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("would run: gh issue create -R o/r --title", out)
+            self.assertEqual(self.main("noise", "deploy", "deploy", "x", "--dry-run")[2],
+                             "scheduler: deploy/deploy is not a new finding of the last `check deploy`\n")
+        real = scheduler.state_path("o/r")
+        self.assertFalse(real.exists())
+        self.assertTrue(real.with_name("r.dry-run.json").exists())
+        code, _, err = self.main("file", "deploy", "deploy", "real failure")
+        self.assertEqual((code, err), (1, "scheduler: deploy/deploy is not a new finding of the last `check deploy`\n"))
+
     def test_script_runs(self):
         p = subprocess.run([sys.executable, str(SCRIPT), "--dir", "checks", "crons"], capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "47 8 * * 1-5\n", ""))
