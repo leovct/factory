@@ -7772,8 +7772,6 @@ class CancelTests(LiveTeamCase):
         self.assertIn("lead-dev", self.held())
 
 
-@fake_only
-
 class OnStartUpTests(LiveTeamCase):
     """up puts the scheduler's timer setup ahead of its ready, pickup or new-conversation closing (agents#16)."""
     brief_toml = formation({n: CATALOG_MEMBERS[n] for n in ("lead-dev", "reviewer", "scheduler")})
@@ -7813,6 +7811,8 @@ class OnStartUpTests(LiveTeamCase):
         self.assertEqual(code, 0, out + err)
         self.assertIn(self.step() + "Send operator one line saying `ready`", self.fake.sent(unbriefed)[-1])
 
+
+@fake_only
 class StateAccessTests(TeamCase):
     def setUp(self):
         super().setUp()
