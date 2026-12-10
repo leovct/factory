@@ -967,15 +967,13 @@ class StatusTests(unittest.TestCase):
             "",
             "---",
             "",
-            "### 👥 Équipe",
-            "- dev-4, au travail : hors board",
-            "- Libres : dev-3",
-            "",
             "🟢 mergé · 🔵 en revue · 🟠 en cours d'implémentation · 🟣 en attente",
         ]) + "\n")
-        for jargon in ("#", "feat", "fix:", "In Progress", "Poussé", "Fermé", "dev-1", "dev-2", "rev"):
-            self.assertNotIn(jargon, body.replace("https://github.com", "").split("### 👥 Équipe")[0].replace(
-                "### ", ""), jargon)
+        # No jargon and no member name, working, idle or reviewing; the legend's « en revue » aside.
+        for jargon in ("#", "feat", "fix:", "In Progress", "Poussé", "Fermé", "dev-1", "dev-2", "dev-3", "dev-4",
+                       "rev"):
+            self.assertNotIn(jargon, body.replace("https://github.com", "").replace("### ", "").replace(
+                scheduler.LEGEND, ""), jargon)
 
     def test_projects(self):
         at = "2026-12-09T08:00:00Z"
@@ -985,9 +983,9 @@ class StatusTests(unittest.TestCase):
                  item("web#3", "In review", agent="dev-2"), draft]
         _, body = self.compose(items, [("dev-1", "lead-dev", "working"), ("dev-2", "lead-dev", "done")])
         sections = [line for line in body.splitlines() if line.startswith("### ")]
-        self.assertEqual(sections, ["### web", "### Hors dépôt", "### app"], "most items first, name breaks ties")
+        self.assertEqual(sections, ["### app", "### Hors dépôt", "### web"],
+                         "by name, case aside, whatever the item count: web has the most")
         self.assertIn("### Hors dépôt\n\nAméliorations :\n- 🟠 note\n", body, "a draft has no link")
-        self.assertNotIn("### Équipe", body, "no Équipe section when every member has an item")
 
     def test_waiting_names(self):
         moved = item("app#1", "In Progress", updated="2026-12-09T08:00:00Z")
@@ -995,23 +993,23 @@ class StatusTests(unittest.TestCase):
                  item("app#4", "Waiting"), item("app#5", "Todo", assignees=["ada"])]
         status, body = self.compose(items, people={"ada": "Ada Lovelace", "bob": "Bob B"})
         self.assertTrue(body.startswith("À risque : 3 attendent Ada Lovelace ; 1 attend Bob B.\n"), body)
-        self.assertIn("### Attend Ada Lovelace\n- [app#2]", body, "the profile name")
+        self.assertIn("### ⏳ Attend Ada Lovelace\n- [app#2]", body, "the profile name")
         self.assertIn("- [app#4](https://github.com/o/app/issues/4) title app#4 — Waiting\n- [app#5]", body,
                       "a Waiting card without assignee is the owner's")
         _, body = self.compose(items, names={"ada": "Ada"}, people={"ada": "Ada Lovelace"})
-        self.assertIn("### Attend Ada\n", body, "the configured name first")
-        self.assertIn("### Attend bob\n", body, "the login without a profile name")
+        self.assertIn("### ⏳ Attend Ada\n", body, "the configured name first")
+        self.assertIn("### ⏳ Attend bob\n", body, "the login without a profile name")
 
     def test_at_risk(self):
         moved = item("app#1", "In Progress", updated="2026-12-09T08:00:00Z")
         cases = {
-            "blocked": ([moved], [("dev", "lead-dev", "blocked")], "dev bloqué", None),
-            "waiting": ([moved, item("app#2", "Waiting")], [], "1 attend ada", "### Attend ada"),
+            "blocked": ([moved], [("dev", "lead-dev", "blocked")], "1 agent bloqué", None),
+            "waiting": ([moved, item("app#2", "Waiting")], [], "1 attend ada", "### ⏳ Attend ada"),
             "assigned": ([moved, item("app#2", "Todo", assignees=["ada"]),
-                          item("app#3", "Idea", assignees=["ada"])], [], "1 attend ada", "### Attend ada"),
+                          item("app#3", "Idea", assignees=["ada"])], [], "1 attend ada", "### ⏳ Attend ada"),
             "red check": ([moved, item("agents#4", "Todo", labels=["watch"]),
                            item("agents#5", "Done", labels=["watch"], closed_at="2026-12-09T06:00:00Z")], [],
-                          "1 check rouge", "### Checks rouges"),
+                          "1 check rouge", "### 🚨 Checks rouges"),
         }
         for name, (items, members, risk, section) in cases.items():
             with self.subTest(name=name):
@@ -1019,7 +1017,7 @@ class StatusTests(unittest.TestCase):
                 self.assertEqual(status, "AT_RISK")
                 self.assertTrue(body.startswith(f"À risque : {risk}.\n\n> De 08:47 à 09:17.\n"), body)
                 if section:
-                    self.assertIn(section, body)
+                    self.assertIn(f"\n---\n\n{section}\n", body, "its own section, after a rule")
 
     def test_item_lines(self):
         url = "https://github.com/o/app/issues/1"
@@ -1156,8 +1154,8 @@ class StatusTests(unittest.TestCase):
             with self.subTest(line=line):
                 source = FakeStatus([moved], last_update=self.since, usage=usage)
                 self.engine(source).status(sentences=source.sentences())
-                self.assertEqual(source.posts[0][1].splitlines()[-4:], ["", line, "", scheduler.LEGEND],
-                                 "the legend comes last")
+                self.assertEqual(source.posts[0][1].splitlines()[-5:], ["---", "", line, "", scheduler.LEGEND],
+                                 "a rule, the usage, then the legend last")
         source = FakeStatus([], last_update=self.since, usage=USAGE)
         source.usage = lambda: self.fail("a silent slot reads no token")
         self.engine(source).status(sentences=source.sentences())

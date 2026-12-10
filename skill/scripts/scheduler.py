@@ -696,7 +696,6 @@ POST_STATUS = ("mutation($project: ID!, $status: ProjectV2StatusUpdateStatus!, $
 # Members the update leaves out: the operator's pane cannot be seen, and the scheduler is the one posting.
 STATUS_SKIPPED_ROLES = ("operator", "scheduler")
 # The body is in French, the owner's language.
-STATE_WORDS = {"working": "au travail", "done": "à l'arrêt", "idle": "à l'arrêt", "blocked": "bloqué"}
 # Where /usage reads the plan's limits, with the login's OAuth token; neither is a documented API.
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_TIMEOUT = 10
@@ -917,7 +916,6 @@ def item_line(text, url, state):
 WINDOW_HEADER = re.compile(r"^(?:> )?De \d{2}:\d{2} à (\d{2}:\d{2})\.$", re.M)
 # Blank lines around the rule, or GitHub reads it as a setext heading under the line above.
 RULE = ["", "---", ""]
-TEAM_EMOJI = "👥"
 
 
 def previous_end(board, tz=None):
@@ -950,11 +948,11 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
     open_items = [i for i in board.items if not i.closed and i.status.lower() != "done"]
     clock = lambda t: local(t, tz).strftime("%H:%M")
     lines, risks = [f"> De {clock(since)} à {clock(until)}."], []
-    # One section per project, the busiest first, then one list per category.
+    # One section per project, by name as its header reads, then one list per category.
     projects = {}
     for it in items:
         projects.setdefault(it["project"], {}).setdefault(it["category"], []).append(it)
-    for label, by_category in sorted(projects.items(), key=lambda kv: (-sum(map(len, kv[1].values())), kv[0])):
+    for label, by_category in sorted(projects.items(), key=lambda kv: kv[0].casefold()):
         emoji = (emojis or {}).get(label)
         lines += RULE + [f"### {emoji} {label}" if emoji else f"### {label}"]
         for category in CATEGORIES:
@@ -965,23 +963,10 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
                     text = (sentences or {}).get(it["key"]) or it["title"]
                     lines.append(f"- {item_line(text, it['url'], it['state'])}")
 
-    # Members on an item show beside it; the others go under Équipe.
-    team, idle = [], []
-    for name, role, state in members:
-        if role in STATUS_SKIPPED_ROLES:
-            continue
-        if state == "blocked":
-            risks.append(f"{name} bloqué")
-        if any(i.agent == name or (i.review == name and i.status.lower() == "in review") for i in open_items):
-            continue
-        if state in ("working", "blocked"):
-            team.append(f"- {name}, {STATE_WORDS.get(state, state)} : hors board")
-        else:
-            idle.append(name)
-    if idle:
-        team.append(f"- Libres : {', '.join(idle)}")
-    if team:
-        lines += RULE + [f"### {TEAM_EMOJI} Équipe"] + team
+    # Members stay out of the body: a blocked one only counts in the risk line, without its name.
+    blocked = sum(1 for _, role, state in members if role not in STATUS_SKIPPED_ROLES and state == "blocked")
+    if blocked:
+        risks.append(f"{blocked} agent{'s' if blocked > 1 else ''} bloqué{'s' if blocked > 1 else ''}")
 
     # What waits on someone, under whoever the card is assigned to: a Waiting card without assignee is the owner's.
     shown = lambda login: (names or {}).get(login) or board.people.get(login) or login
@@ -992,16 +977,17 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
             for login in i.assignees or [assignee]:
                 waits.setdefault(shown(login) if login else "personne", []).append(i)
     for who, waiting in waits.items():
-        lines += ["", f"### Attend {who}"] + [f"- {i.link()} — {i.status}" for i in waiting]
+        lines += RULE + [f"### ⏳ Attend {who}"] + [f"- {i.link()} — {i.status}" for i in waiting]
         risks.append(f"{len(waiting)} attend{'ent' if len(waiting) > 1 else ''} {who}")
     red = [i for i in open_items if "watch" in i.labels]
     if red:
-        lines += ["", "### Checks rouges"] + [f"- {i.link()}" for i in red]
+        lines += RULE + ["### 🚨 Checks rouges"] + [f"- {i.link()}" for i in red]
         risks.append(f"{len(red)} check{'s' if len(red) > 1 else ''} rouge{'s' if len(red) > 1 else ''}")
     # Lines that close the body, after every section, go here.
+    lines += RULE
     if usage:
-        lines += ["", usage()]
-    lines += ["", LEGEND]
+        lines += [usage(), ""]
+    lines += [LEGEND]
     if risks:
         lines = [f"À risque : {' ; '.join(risks)}.", ""] + lines
     return ("AT_RISK" if risks else "ON_TRACK"), "\n".join(lines) + "\n"
