@@ -24,6 +24,8 @@ UTC = datetime.timezone.utc
 LOOKBACK = datetime.timedelta(days=7)
 PROBE_TIMEOUT = 60
 NOISE_KEEP = 20
+# Project Statuses in which someone is on the ticket, so a recovery leaves it open.
+HELD_STATUSES = ("in progress", "in review", "waiting")
 REQUIRED = ("title", "schedule", "repo", "probe")
 OPTIONAL = ("dispatch", "labels")
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -353,7 +355,7 @@ class Ticket:
     url: str
     key: str
     text: str     # body and comments, to tell whether a link was already posted
-    held: bool    # an assignee, or a project Status of In Progress
+    held: bool    # an assignee, or a project Status in HELD_STATUSES
 
 
 class GhTracker:
@@ -387,7 +389,7 @@ class GhTracker:
                 continue
             text = "\n".join([issue.get("body") or ""] + [c.get("body") or "" for c in issue.get("comments") or []])
             held = bool(issue.get("assignees")) or any(
-                ((item.get("status") or {}).get("name") or "").lower() == "in progress"
+                ((item.get("status") or {}).get("name") or "").lower() in HELD_STATUSES
                 for item in issue.get("projectItems") or [])
             tickets.append(Ticket(issue["number"], issue["url"], key, text, held))
         return tickets
