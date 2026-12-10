@@ -485,7 +485,7 @@ class Config:
         if not re.fullmatch(r"[A-Za-z0-9._-]+", self.user):
             raise SystemExit(f"{self.conf_file}: set `user` to your name for branches, e.g. user = \"peter\"")
         unknown = self.team.keys() - {"user", "permissions", "worktree_dir", "operator", "members",
-                                      "quiet_grace", "ready_check", "ready_check_every"}
+                                      "quiet_grace", "ready_check", "ready_check_every", "claude_config_dir"}
         if unknown:
             raise SystemExit(f"{self.conf_file}: unknown top-level key(s): {sorted(unknown)};"
                              " operator fields belong under [operator].")
@@ -498,6 +498,9 @@ class Config:
         self.ready_check = self.team.get("ready_check")
         if self.ready_check is not None and (not isinstance(self.ready_check, str) or not self.ready_check.strip()):
             raise SystemExit(f"{self.conf_file}: ready_check must be a non-blank string")
+        config_dir = self.team.get("claude_config_dir")
+        if config_dir is not None and (not isinstance(config_dir, str) or not config_dir.strip()):
+            raise SystemExit(f"{self.conf_file}: claude_config_dir must be a non-blank path")
         for name, m in self.members.items():
             role = m.get("role", name)
             if role not in self.roles:
@@ -519,6 +522,13 @@ class Config:
         self.disabled = {name: m for name, m in self.members.items() if m.get("disabled")}
         self.members = {name: m for name, m in self.members.items() if name not in self.disabled}
 
+
+    @property
+    def claude_config_dir(self):
+        """The Claude Code config directory, hence the account, of the team's Claude members: None keeps the one the
+        hc terminal has. A relative path is from the team root, like worktree_dir."""
+        config_dir = self.team.get("claude_config_dir")
+        return str((self.root / pathlib.Path(config_dir).expanduser()).resolve()) if config_dir else None
 
     @property
     def worktree_dir(self):
@@ -556,6 +566,7 @@ def plan(cfg, name, state=None):
             "readonly": meta["readonly"] == "true", "on_start": meta.get("on_start", ""),
             "notes": m.get("notes", ""), "permissions": permissions,
             "args": [str(a) for a in m.get("args", [])], "branch": branch, "reusable": reusable, "dir": str(where),
+            "claude_config_dir": cfg.claude_config_dir if m["harness"] == "claude" else None,
             "state_dir": state, "message_dir": pathlib.Path(state) / "messages" / name if state else None,
             "instructions": pathlib.Path(state) / f"{name}.md" if state else None}
 
@@ -4391,6 +4402,10 @@ class Checker:
         if thinking in never:
             raise Problem(f"thinking {thinking!r} is not allowed for {harness} (`never` in harnesses.toml)",
                           "Use a lower level such as high or xhigh.")
+        if p.get("claude_config_dir") and not os.path.isdir(p["claude_config_dir"]):
+            raise Problem(f"no Claude config directory at {p['claude_config_dir']}",
+                          f"Log in once with `CLAUDE_CONFIG_DIR={p['claude_config_dir']} claude`, or fix"
+                          f" claude_config_dir in {CONF}.")
         if p.get("branch"):
             self.check_worktree(p)
         p = dict(p)
@@ -4457,7 +4472,8 @@ def model_claude(checker, model, harness):
 def argv_claude(m, prompt_file, sess):
     argv = ["--model", m["model"], "--effort", m["thinking"], "--append-system-prompt-file", str(prompt_file),
             "--name", m["name"], "--settings", str(prompt_file.with_suffix(".settings.json"))]
-    return argv + (sess["args"] if sess else []), {}
+    env = {"CLAUDE_CONFIG_DIR": m["claude_config_dir"]} if m.get("claude_config_dir") else {}
+    return argv + (sess["args"] if sess else []), env
 
 
 # ---- codex

@@ -12707,6 +12707,26 @@ class ConfigTests(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaisesRegex(SystemExit, rf"factory\.toml: {key}"):
                     self.load_config(f"{key} = {value}\n")
 
+    def test_claude_config_dir_reaches_claude_members_only(self):
+        """leovct/agents#30: a factory runs its Claude members under its own account; without the key, the default."""
+        members = '[members.lead-dev]\nharness = "claude"\nmodel = "claude-opus-5-5"\n[members.reviewer]\nharness = "codex"\n'
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            cfg = self.load_config('claude_config_dir = "~/.claude-perso"\n' + members)
+            claude, codex = factory.plan(cfg, "lead-dev"), factory.plan(cfg, "reviewer")
+            self.assertEqual(claude["claude_config_dir"], str(pathlib.Path(home).resolve() / ".claude-perso"))
+            self.assertIsNone(codex["claude_config_dir"])
+            _, env = factory.launch_argv(claude, pathlib.Path("/p.md"))
+            self.assertEqual(env, {"CLAUDE_CONFIG_DIR": claude["claude_config_dir"]})
+            with patch.object(factory.shutil, "which", return_value="/bin/claude"), \
+                    self.assertRaisesRegex(factory.Problem, "no Claude config directory"):
+                factory.Checker(cfg).check(claude)
+        default = factory.plan(self.load_config(members), "lead-dev")
+        self.assertIsNone(default["claude_config_dir"])
+        self.assertNotIn("CLAUDE_CONFIG_DIR", factory.launch_argv(default, pathlib.Path("/p.md"))[1])
+        for value in ('""', '"  "', "true", "1"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, r"factory\.toml: claude_config_dir"):
+                self.load_config(f"claude_config_dir = {value}\n")
+
     def test_unknown_top_level_key_still_rejected(self):
         with self.assertRaisesRegex(SystemExit, r"unknown top-level key.*ready_checks"):
             self.load_config("ready_checks = 10\n")
