@@ -201,11 +201,19 @@ def load_checks(folder):
 
 
 @dataclasses.dataclass
+class StatusConfig:
+    project: str     # owner/number: the project the status updates are posted on
+    schedule: Cron
+    repos: list      # owner/repo whose pushes count, beside the repos of the project's items
+
+
+@dataclasses.dataclass
 class Config:
     tracker: str | None     # owner/repo: tickets are issues there
     project: str | None
     assignee: str | None
     drafts: str | None = None    # owner/number: tickets are drafts on that project instead
+    status: StatusConfig | None = None
 
     @property
     def state_key(self):
@@ -224,21 +232,43 @@ def load_config(folder):
         raise Error(f"no {path}: it names the tracker") from None
     except tomllib.TOMLDecodeError as e:
         raise Error(f"{path}: {e}") from None
-    unknown = sorted(set(data) - {"tracker", "project", "assignee", "drafts"})
+    unknown = sorted(set(data) - {"tracker", "project", "assignee", "drafts", "status"})
     if unknown:
         raise Error(f"{path}: unknown key {', '.join(unknown)}")
+    status = load_status_config(data.get("status"), path)
     tracker, project, drafts = data.get("tracker"), data.get("project"), data.get("drafts")
     if drafts is not None:
         if tracker is not None or project is not None:
             raise Error(f"{path}: drafts replaces tracker and project: name one tracker")
         if not (isinstance(drafts, str) and re.fullmatch(r"[\w.-]+/\d+", drafts)):
             raise Error(f"{path}: drafts must be owner/number")
-        return Config(None, None, data.get("assignee"), drafts)
+        return Config(None, None, data.get("assignee"), drafts, status)
     if not isinstance(tracker, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", tracker):
         raise Error(f"{path}: tracker must be owner/repo, or drafts owner/number")
     if project is not None and not (isinstance(project, str) and re.fullmatch(r"[\w.-]+/\d+", project)):
         raise Error(f"{path}: project must be owner/number")
-    return Config(tracker, project, data.get("assignee"))
+    return Config(tracker, project, data.get("assignee"), status=status)
+
+
+def load_status_config(data, path):
+    """The optional `[status]` table: where and when the team's status updates are posted."""
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise Error(f"{path}: status must be a table")
+    unknown = sorted(set(data) - {"project", "schedule", "repos"})
+    if unknown:
+        raise Error(f"{path}: unknown key status.{', status.'.join(unknown)}")
+    project, repos = data.get("project"), data.get("repos", [])
+    if not (isinstance(project, str) and re.fullmatch(r"[\w.-]+/\d+", project)):
+        raise Error(f"{path}: status.project must be owner/number")
+    if not (isinstance(repos, list) and all(isinstance(r, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", r) for r in repos)):
+        raise Error(f"{path}: status.repos must be a list of owner/repo")
+    try:
+        cron = parse_cron(data.get("schedule", ""))
+    except Error as e:
+        raise Error(f"{path}: status.{e}") from None
+    return StatusConfig(project, cron, repos)
 
 
 def guidance(body):
@@ -633,12 +663,247 @@ def _quote(arg):
     return arg if re.fullmatch(r"[\w@%+=:,./-]+", arg) else json.dumps(arg)
 
 
+# --- status updates ---------------------------------------------------------------------------------------------
+
+STATUS_ID = "status"    # what `due` prints when a status update is due; no check may take this ID
+# One project page: 100 items with their labels and assignees, about 3 GraphQL points.
+BOARD_QUERY = (
+    "query($owner: String!, $number: Int!, $after: String) { repositoryOwner(login: $owner) { ... on ProjectV2Owner {"
+    " projectV2(number: $number) { id url"
+    " statusUpdates(first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { createdAt } }"
+    " items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { updatedAt"
+    " content { ... on Issue { number url title closed closedAt repository { nameWithOwner }"
+    " labels(first: 20) { nodes { name } } assignees(first: 5) { nodes { login } } }"
+    " ... on PullRequest { number url title closed closedAt repository { nameWithOwner }"
+    " labels(first: 20) { nodes { name } } assignees(first: 5) { nodes { login } } }"
+    " ... on DraftIssue { title assignees(first: 5) { nodes { login } } } }"
+    " status: fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
+    " agent: fieldValueByName(name: \"Agent\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
+    " review: fieldValueByName(name: \"Review by\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
+    " } } } } } }")
+POST_STATUS = ("mutation($project: ID!, $status: ProjectV2StatusUpdateStatus!, $body: String!) {"
+               " createProjectV2StatusUpdate(input: {projectId: $project, status: $status, body: $body})"
+               " { statusUpdate { id } } }")
+# Members the update leaves out: the operator's pane cannot be seen, and the scheduler is the one posting.
+STATUS_SKIPPED_ROLES = ("operator", "scheduler")
+# The body is in French, the owner's language.
+STATE_WORDS = {"working": "au travail", "done": "à l'arrêt", "idle": "à l'arrêt", "blocked": "bloqué"}
+TITLE_WIDTH = 70
+
+
+@dataclasses.dataclass
+class Item:
+    ref: str            # cocina#64, owner/repo#3 outside the project owner's repos, or a draft's title
+    url: str | None
+    title: str
+    repo: str | None
+    status: str
+    agent: str | None
+    review: str | None
+    closed: bool
+    closed_at: datetime.datetime | None
+    updated_at: datetime.datetime
+    labels: list
+    assignees: list
+
+    def link(self):
+        title = self.title if len(self.title) <= TITLE_WIDTH else self.title[:TITLE_WIDTH - 1] + "…"
+        return f"[{self.ref}]({self.url}) {title}" if self.url else title
+
+
+@dataclasses.dataclass
+class Board:
+    id: str
+    url: str
+    last_update: datetime.datetime | None
+    items: list
+
+
+def repo_label(repo, owner):
+    """The repo's name alone when the project owner owns it, owner/repo otherwise."""
+    return repo.split("/")[1] if repo.split("/")[0] == owner else repo
+
+
+def parse_members(text):
+    """(name, role, state) per row of `factory.py status`; the rows start with @name."""
+    members = []
+    for line in text.splitlines():
+        if line.startswith("@"):
+            cols = re.split(r"\s{2,}", line.strip())
+            if len(cols) >= 6:
+                members.append((cols[0][1:], cols[1], cols[5]))
+    return members
+
+
+class GhStatus:
+    """The reads a status update needs, through `gh` and `factory.py status`; with dry_run, the post is printed."""
+
+    def __init__(self, config, root, dry_run=False, out=sys.stdout):
+        self.config, self.root, self.dry_run, self.out = config, root, dry_run, out
+        self.owner, number = config.project.split("/")
+        self.number = int(number)
+
+    gh = GhTracker.gh
+    graphql = DraftTracker.graphql
+
+    def board(self):
+        project, items, after = None, [], None
+        while True:
+            page = ((self.graphql(BOARD_QUERY, owner=self.owner, number=self.number, after=after)
+                     .get("repositoryOwner") or {}).get("projectV2"))
+            if page is None:
+                raise Error(f"no project {self.config.project}, or `gh` cannot read it")
+            project = project or page
+            items += page["items"]["nodes"]
+            if not page["items"]["pageInfo"]["hasNextPage"]:
+                break
+            after = page["items"]["pageInfo"]["endCursor"]
+        last = (project.get("statusUpdates") or {}).get("nodes") or []
+        return Board(project["id"], project["url"], parse_gh_time(last[0]["createdAt"]) if last else None,
+                     [self.item(node) for node in items])
+
+    def item(self, node):
+        content = node.get("content") or {}
+        repo = (content.get("repository") or {}).get("nameWithOwner")
+        value = lambda name: (node.get(name) or {}).get("name")
+        return Item(f"{repo_label(repo, self.owner)}#{content['number']}" if repo else content.get("title") or "(draft)",
+                    content.get("url"), content.get("title") or "", repo, value("status") or "", value("agent"),
+                    value("review"), bool(content.get("closed")), parse_gh_time(content.get("closedAt")),
+                    parse_gh_time(node["updatedAt"]),
+                    [n["name"] for n in (content.get("labels") or {}).get("nodes") or []],
+                    [n["login"] for n in (content.get("assignees") or {}).get("nodes") or []])
+
+    def pushes(self, repo, since, until):
+        """(time, ref, sha, subject) per push to the repo in the window, oldest first."""
+        events = json.loads(self.gh("api", f"repos/{repo}/activity?activity_type=push&per_page=100") or "[]")
+        found = sorted((parse_gh_time(e["timestamp"]), e["ref"].removeprefix("refs/heads/"), e["after"])
+                       for e in events if since < parse_gh_time(e["timestamp"]) <= until)
+        subjects = {}
+        for _, _, sha in found[-1:]:    # only the newest push's subject is shown
+            message = json.loads(self.gh("api", f"repos/{repo}/commits/{sha}") or "{}").get("commit", {}).get("message")
+            subjects[sha] = (message or "").split("\n")[0]
+        return [(t, ref, sha, subjects.get(sha, "")) for t, ref, sha in found]
+
+    def comments(self, repo, since, until):
+        """(time, html_url, login, body) per issue or pull request comment created in the window."""
+        # A `+00:00` offset would reach GitHub as a space: the query string takes the Z form.
+        stamp = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        raw = self.gh("api", f"repos/{repo}/issues/comments?since={stamp}&sort=created&per_page=100")
+        return [(parse_gh_time(c["created_at"]), c["html_url"], (c.get("user") or {}).get("login") or "", c["body"] or "")
+                for c in json.loads(raw or "[]") if since < parse_gh_time(c["created_at"]) <= until]
+
+    def members(self):
+        script = pathlib.Path(__file__).with_name("factory.py")
+        p = subprocess.run([sys.executable, str(script), "status", "--cwd", str(self.root)], capture_output=True,
+                           text=True, timeout=60)
+        if p.returncode != 0:
+            raise Error(f"factory.py status failed: {p.stderr.strip()[:300]}")
+        return parse_members(p.stdout)
+
+    def post(self, board, status, body):
+        if self.dry_run:
+            print(f"would post this status update on project {self.config.project}, {status}:", file=self.out)
+            print(body, file=self.out)
+            return
+        self.graphql(POST_STATUS, project=board.id, status=status, body=body)
+
+
+def parse_gh_time(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")) if text else None
+
+
+def comment_line(body):
+    """A comment's gist: its signature (a first line `> name`) and its first line of text, shortened."""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    author = None
+    if lines and re.fullmatch(r">\s*[\w-]+", lines[0]):
+        author = lines.pop(0).lstrip("> ").strip()
+    text = next((line for line in lines if not line.startswith(">")), "")
+    text = re.sub(r"[*_`#]+", "", re.sub(r"^[-*]\s+", "", text)).strip()
+    return author, text if len(text) <= 100 else text[:99] + "…"
+
+
+def compose_status(board, members, pushes, comments, since, until, assignee, tz=None):
+    """(status, body) for the window (since, until], or None when nothing moved in it: no push, no comment and no
+    card changed. pushes: {repo: [(time, ref, sha, subject)]}; comments: [(time, html_url, login, body)]."""
+    moved = [i for i in board.items if since < i.updated_at <= until]
+    if not moved and not any(pushes.values()) and not comments:
+        return None
+    open_items = [i for i in board.items if not i.closed and i.status.lower() != "done"]
+    owner = board.url.split("/")[-3] if board.url else ""
+    lines, risks = ["### Équipe"], []
+    idle = []
+    for name, role, state in members:
+        if role in STATUS_SKIPPED_ROLES:
+            continue
+        word = STATE_WORDS.get(state, state)
+        if state == "blocked":
+            risks.append(f"{name} bloqué")
+        work = [f"{i.link()} — {i.status}" for i in open_items if i.agent == name]
+        work += [f"relit {i.link()}" for i in open_items if i.review == name and i.status.lower() == "in review"]
+        if len(work) == 1:
+            lines.append(f"- {name}, {word} : {work[0]}")
+        elif work:
+            lines += [f"- {name}, {word} :"] + [f"  - {w}" for w in work]
+        elif state == "working" or state == "blocked":
+            lines.append(f"- {name}, {word} : hors board")
+        else:
+            idle.append(name)
+    if idle:
+        lines.append(f"- Libres : {', '.join(idle)}")
+
+    lines += ["", f"### Depuis {local(since, tz).strftime('%H:%M')}"]
+    news = []
+    for repo, found in sorted(pushes.items()):
+        by_ref = {}
+        for push in found:
+            by_ref.setdefault(push[1], []).append(push)
+        for ref, refs in by_ref.items():
+            _, _, sha, subject = refs[-1]
+            count = f" ({len(refs)} pushs)" if len(refs) > 1 else ""
+            subject = f" « {subject} »" if subject else ""
+            news.append(f"- Poussé : {repo_label(repo, owner)} `{ref}` {sha[:7]}{subject}{count}")
+    for i in board.items:
+        if i.closed_at and since < i.closed_at <= until:
+            news.append(f"- Fermé : {i.link()}")
+    refs, threads = {i.url: i for i in board.items if i.url}, {}
+    for _, url, login, body in sorted(comments):
+        item = refs.get(url.split("#")[0])
+        if item is not None:    # else a comment on something that is not on the board
+            author, text = comment_line(body)
+            threads.setdefault(item.ref, []).append((url, author or login, text))
+    for ref, thread in threads.items():    # one line per item, with its newest comment
+        url, _, text = thread[-1]
+        authors = ", ".join(dict.fromkeys(a for _, a, _ in thread))
+        count = f" ({len(thread)} commentaires)" if len(thread) > 1 else ""
+        news.append(f"- [{ref}]({url}) {authors}{count}" + (f" : {text}" if text else ""))
+    lines += news or ["- Rien de poussé ni de fermé ; des cartes ont bougé."]
+
+    waiting = [i for i in open_items if i.status.lower() == "waiting"
+               or (assignee and assignee in i.assignees and i.status.lower() not in ("idea", "done"))]
+    if waiting:
+        who = assignee or "le propriétaire"
+        lines += ["", f"### Attend {who}"] + [f"- {i.link()} — {i.status}" for i in waiting]
+        risks.append(f"{len(waiting)} attend{'ent' if len(waiting) > 1 else ''} {who}")
+    red = [i for i in open_items if "watch" in i.labels]
+    if red:
+        lines += ["", "### Checks rouges"] + [f"- {i.link()}" for i in red]
+        risks.append(f"{len(red)} check{'s' if len(red) > 1 else ''} rouge{'s' if len(red) > 1 else ''}")
+    if risks:
+        lines = [f"À risque : {' ; '.join(risks)}.", ""] + lines
+    return ("AT_RISK" if risks else "ON_TRACK"), "\n".join(lines) + "\n"
+
+
 # --- commands ---------------------------------------------------------------------------------------------------
 
 class Engine:
-    def __init__(self, folder, root, config, checks, state, tracker, now, out=sys.stdout, tz=None, dry_run=False):
+    def __init__(self, folder, root, config, checks, state, tracker, now, out=sys.stdout, tz=None, dry_run=False,
+                 status_source=None):
         self.folder, self.root, self.config, self.checks = folder, root, config, checks
         self.state, self.tracker, self.now, self.out, self.tz, self.dry_run = state, tracker, now, out, tz, dry_run
+        self.status_source = status_source
+        if config.status and STATUS_ID in checks:
+            raise Error(f"{folder}/{STATUS_ID}.md: {STATUS_ID} names the status update; rename the check")
 
     def emit(self, *fields):
         print("\t".join(str(f) for f in fields), file=self.out)
@@ -657,13 +922,47 @@ class Engine:
         return self.checks[check_id]
 
     def crons(self):
-        for text in dict.fromkeys(c.schedule.text for c in self.checks.values()):
+        schedules = [c.schedule.text for c in self.checks.values()]
+        if self.config.status:
+            schedules.append(self.config.status.schedule.text)
+        for text in dict.fromkeys(schedules):
             self.emit(text)
 
     def due(self):
         for check in self.checks.values():
             if is_due(check.schedule, self.state.last_run(check.id), self.now, self.tz):
                 self.emit(check.id)
+        status = self.config.status
+        if status and is_due(status.schedule, parse_time(self.state.data.get("status", {}).get("last_run")),
+                             self.now, self.tz):
+            self.emit(STATUS_ID)
+
+    def status(self, since=None, until=None):
+        """Posts a status update on what moved since the last one, or prints `unchanged` when nothing did. since and
+        until replay a past window; without since, the window starts at the project's last update, or at the
+        schedule's previous slot when it has none."""
+        if not self.config.status:
+            raise Error(f"{self.folder}/config.toml has no [status] table")
+        source, until = self.status_source, until or self.now
+        board = source.board()
+        if since is None:
+            since = board.last_update
+        if since is None:
+            slot = latest_slot(self.config.status.schedule, until - datetime.timedelta(minutes=1), self.tz)
+            since = slot or until - datetime.timedelta(minutes=30)
+        repos = sorted({i.repo for i in board.items if i.repo} | set(self.config.status.repos))
+        pushes = {repo: source.pushes(repo, since, until) for repo in repos}
+        comments = [c for repo in repos for c in source.comments(repo, since, until)]
+        update = compose_status(board, source.members(), pushes, comments, since, until, self.config.assignee,
+                                self.tz)
+        self.state.data["status"] = {"last_run": iso(self.now)}
+        if update is None:
+            self.emit("unchanged", "since", iso(since))
+        else:
+            source.post(board, *update)
+            if not self.dry_run:
+                self.emit("posted", update[0])
+        self.save()
 
     def history(self, check_id, key, runs):
         entries = self.state.noise(check_id, key)
@@ -789,6 +1088,14 @@ def parse_since(text):
     return datetime.timedelta(**{"days" if m.group(2) == "d" else "hours": int(m.group(1))})
 
 
+def parse_instant(text):
+    try:
+        t = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected an ISO 8601 time such as 2026-12-10T21:00Z") from None
+    return t if t.tzinfo else t.astimezone()    # a naive time is the machine's local time
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="scheduler.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("--dir", default="watch", help="the checks folder, relative to the project root (default watch)")
@@ -804,6 +1111,10 @@ def build_parser():
     p.add_argument("reason")
     p.add_argument("--unsure", action="store_true", help="label the ticket to-triage")
     p.add_argument("--dry-run", action="store_true", help="print the writes instead of doing them")
+    p = sub.add_parser("status", help="post a status update on the [status] project, unless nothing moved")
+    p.add_argument("--since", type=parse_instant, help="start of the window, ISO 8601 (default: the last update)")
+    p.add_argument("--until", type=parse_instant, help="end of the window, ISO 8601 (default: now)")
+    p.add_argument("--dry-run", action="store_true", help="print the update instead of posting it")
     p = sub.add_parser("noise", help="record a new finding as noise, or list the noise history with --list")
     p.add_argument("id", nargs="?")
     p.add_argument("key", nargs="?")
@@ -833,7 +1144,8 @@ def main(argv=None, now=None, tz=None, out=sys.stdout):
         state = dry_state(path, args.command) if dry_run else State(path)
         now = now or datetime.datetime.now(UTC)
         tracker = DraftTracker(config, now, tz, dry_run, out) if config.drafts else GhTracker(config, dry_run, out)
-        engine = Engine(folder, root, config, load_checks(folder), state, tracker, now, out, tz, dry_run)
+        source = GhStatus(config.status, root, dry_run, out) if config.status else None
+        engine = Engine(folder, root, config, load_checks(folder), state, tracker, now, out, tz, dry_run, source)
         if args.command == "crons":
             engine.crons()
         elif args.command == "due":
@@ -842,6 +1154,8 @@ def main(argv=None, now=None, tz=None, out=sys.stdout):
             engine.check(args.id)
         elif args.command == "file":
             engine.file(args.id, args.key, args.reason, args.unsure)
+        elif args.command == "status":
+            engine.status(args.since, args.until)
         elif args.list:
             engine.noise_list(args.since)
         else:

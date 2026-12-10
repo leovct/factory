@@ -761,6 +761,282 @@ class DraftTrackerTests(unittest.TestCase):
             f"would set Status of {ticket.url} to Done"])
 
 
+STATUS_CONFIG = 'tracker = "o/r"\nassignee = "ada"\n[status]\nproject = "o/8"\nschedule = "17,47 * * * *"\n'
+
+
+def item(ref, status, agent=None, review=None, closed_at=None, updated="2026-12-09T07:00:00Z", labels=(),
+         assignees=()):
+    number = ref.split("#")[1]
+    return scheduler.Item(ref, f"https://github.com/o/{ref.split('#')[0]}/issues/{number}", f"title {ref}",
+                          f"o/{ref.split('#')[0]}", status, agent, review, closed_at is not None,
+                          scheduler.parse_gh_time(closed_at), scheduler.parse_gh_time(updated), list(labels),
+                          list(assignees))
+
+
+class FakeStatus:
+    """The status source in memory: a board, pushes and comments per repo, members, and the posts it gets."""
+
+    def __init__(self, items=(), last_update=None, pushes=None, comments=None, members=()):
+        self.items, self.last_update = list(items), last_update
+        self.push_data, self.comment_data, self.member_rows = pushes or {}, comments or {}, list(members)
+        self.posts, self.windows = [], []
+
+    def board(self):
+        return scheduler.Board("P1", "https://github.com/users/o/projects/8", self.last_update, self.items)
+
+    def pushes(self, repo, since, until):
+        self.windows.append((repo, since, until))
+        return [p for p in self.push_data.get(repo, []) if since < p[0] <= until]
+
+    def comments(self, repo, since, until):
+        return [c for c in self.comment_data.get(repo, []) if since < c[0] <= until]
+
+    def members(self):
+        return self.member_rows
+
+    def post(self, board, status, body):
+        self.posts.append((status, body))
+
+
+class StatusTests(unittest.TestCase):
+    """The status update: config, timer, what it says, its status and its silence."""
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.folder = self.root / "watch"
+        self.folder.mkdir()
+        (self.folder / "config.toml").write_text(STATUS_CONFIG)
+        (self.folder / "deploy.md").write_text(CHECK)
+        self.state = scheduler.State(self.root / "state.json")
+        self.now = paris(2026, 12, 9, 9, 0)
+        self.since, self.until = utc(2026, 12, 9, 7, 47), utc(2026, 12, 9, 8, 17)
+
+    def engine(self, source, dry_run=False):
+        self.out = io.StringIO()
+        return scheduler.Engine(self.folder, self.root, scheduler.load_config(self.folder),
+                                scheduler.load_checks(self.folder), self.state, FakeTracker(), self.now, self.out,
+                                PARIS, dry_run, source)
+
+    def compose(self, items=(), members=(), pushes=None, comments=()):
+        board = scheduler.Board("P1", "https://github.com/users/o/projects/8", None, list(items))
+        return scheduler.compose_status(board, list(members), pushes or {}, list(comments), self.since, self.until,
+                                        "ada", PARIS)
+
+    def test_config(self):
+        status = scheduler.load_config(self.folder).status
+        self.assertEqual((status.project, status.schedule.text, status.repos), ("o/8", "17,47 * * * *", []))
+        self.assertIsNone(scheduler.Config("o/r", None, None).status)
+        for text, message in (("[status]\nschedule = \"17 * * * *\"\n", "status.project must be"),
+                              ("[status]\nproject = \"o/8\"\n", "status.schedule"),
+                              ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nrepos = \"o/r\"\n",
+                               "status.repos must be"),
+                              ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nevery = 30\n",
+                               "unknown key status.every"),
+                              ("status = \"o/8\"\n", "status must be a table")):
+            (self.folder / "config.toml").write_text('tracker = "o/r"\n' + text)
+            with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, message):
+                scheduler.load_config(self.folder)
+
+    def test_crons_and_due(self):
+        e = self.engine(FakeStatus())
+        e.crons()
+        self.assertEqual(self.out.getvalue(), "47 8 * * 1-5\n17,47 * * * *\n")
+        e = self.engine(FakeStatus())
+        e.due()
+        self.assertEqual(self.out.getvalue(), "deploy\nstatus\n")
+        self.engine(FakeStatus()).status()
+        e = self.engine(FakeStatus())
+        e.due()
+        self.assertEqual(self.out.getvalue(), "deploy\n", "the status update ran for this slot")
+        self.now += datetime.timedelta(minutes=30)
+        e = self.engine(FakeStatus())
+        e.due()
+        self.assertEqual(self.out.getvalue(), "deploy\nstatus\n")
+
+    def test_a_check_cannot_take_the_status_id(self):
+        (self.folder / "status.md").write_text(CHECK)
+        with self.assertRaisesRegex(scheduler.Error, "status names the status update"):
+            self.engine(FakeStatus())
+
+    def test_status_needs_the_table(self):
+        (self.folder / "config.toml").write_text('tracker = "o/r"\n')
+        with self.assertRaisesRegex(scheduler.Error, "no \\[status\\] table"):
+            self.engine(None).status()
+
+    def test_nothing_moved_is_silent(self):
+        old = item("app#1", "In Progress", agent="dev", updated="2026-12-09T07:00:00Z")
+        self.assertIsNone(self.compose([old], [("dev", "lead-dev", "working")]))
+        source = FakeStatus([old], last_update=self.since, members=[("dev", "lead-dev", "working")])
+        e = self.engine(source)
+        e.status()
+        self.assertEqual((source.posts, self.out.getvalue()), ([], "unchanged\tsince\t2026-12-09T07:47:00+00:00\n"))
+        self.assertEqual(scheduler.State(self.root / "state.json").data["status"], {"last_run": scheduler.iso(self.now)})
+
+    def test_each_change_posts(self):
+        at = "2026-12-09T08:00:00Z"
+        cases = {
+            "card": dict(items=[item("app#1", "In review", updated=at)]),
+            "push": dict(pushes={"o/app": [(utc(2026, 12, 9, 8), "main", "abcdef12", "feat: x")]}),
+            "comment": dict(items=[item("app#1", "Todo")],
+                            comments=[(utc(2026, 12, 9, 8), "https://github.com/o/app/issues/1#c1", "ada", "hi")]),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name=name):
+                self.assertIsNotNone(self.compose(**kwargs))
+
+    def test_body(self):
+        items = [
+            item("app#1", "In Progress", agent="dev-1", updated="2026-12-09T08:00:00Z"),
+            item("app#2", "In review", agent="dev-2", review="rev"),
+            item("app#3", "In Progress", agent="dev-2"),
+            item("app#4", "Done", agent="dev-3", closed_at="2026-12-09T08:05:00Z"),
+            item("app#5", "Done", closed_at="2026-12-09T07:00:00Z"),
+        ]
+        members = [("operator", "operator", "done"), ("dev-1", "lead-dev", "working"),
+                   ("dev-2", "lead-dev", "done"), ("dev-3", "lead-dev", "done"), ("dev-4", "lead-dev", "working"),
+                   ("rev", "reviewer", "working"), ("scheduler", "scheduler", "working")]
+        pushes = {"o/app": [(utc(2026, 12, 9, 7, 50), "dev", "1111111aaa", "first"),
+                            (utc(2026, 12, 9, 8, 10), "dev", "2222222bbb", "fix: second")],
+                  "x/lib": [(utc(2026, 12, 9, 8, 1), "main", "3333333ccc", "")]}
+        comments = [(utc(2026, 12, 9, 8, 2), "https://github.com/o/app/issues/2#c1", "ada",
+                     "> rev\n\nstatus: **approve**; ran: tests\n> quoted"),
+                    (utc(2026, 12, 9, 8, 3), "https://github.com/o/app/issues/9#c2", "ada", "not on the board"),
+                    (utc(2026, 12, 9, 8, 4), "https://github.com/o/app/issues/1#c3", "bob", "> dev-1"),
+                    (utc(2026, 12, 9, 8, 5), "https://github.com/o/app/issues/2#c4", "ada", "> pm\n\n- relayed")]
+        status, body = self.compose(items, members, pushes, comments)
+        self.assertEqual(status, "ON_TRACK")
+        link = lambda n: f"[app#{n}](https://github.com/o/app/issues/{n}) title app#{n}"
+        self.assertEqual(body, "\n".join([
+            "### Équipe",
+            f"- dev-1, au travail : {link(1)} — In Progress",
+            "- dev-2, à l'arrêt :",
+            f"  - {link(2)} — In review",
+            f"  - {link(3)} — In Progress",
+            "- dev-4, au travail : hors board",
+            f"- rev, au travail : relit {link(2)}",
+            "- Libres : dev-3",
+            "",
+            "### Depuis 08:47",
+            "- Poussé : app `dev` 2222222 « fix: second » (2 pushs)",
+            "- Poussé : x/lib `main` 3333333",
+            f"- Fermé : {link(4)}",
+            "- [app#2](https://github.com/o/app/issues/2#c4) rev, pm (2 commentaires) : relayed",
+            "- [app#1](https://github.com/o/app/issues/1#c3) dev-1",
+        ]) + "\n")
+
+    def test_at_risk(self):
+        moved = item("app#1", "Todo", updated="2026-12-09T08:00:00Z")
+        cases = {
+            "blocked": ([moved], [("dev", "lead-dev", "blocked")], "dev bloqué", None),
+            "waiting": ([moved, item("app#2", "Waiting")], [], "1 attend ada", "### Attend ada"),
+            "assigned": ([moved, item("app#2", "Todo", assignees=["ada"]),
+                          item("app#3", "Idea", assignees=["ada"])], [], "1 attend ada", "### Attend ada"),
+            "red check": ([moved, item("agents#4", "Todo", labels=["watch"]),
+                           item("agents#5", "Done", labels=["watch"], closed_at="2026-12-09T06:00:00Z")], [],
+                          "1 check rouge", "### Checks rouges"),
+        }
+        for name, (items, members, risk, section) in cases.items():
+            with self.subTest(name=name):
+                status, body = self.compose(items, members)
+                self.assertEqual(status, "AT_RISK")
+                self.assertTrue(body.startswith(f"À risque : {risk}.\n\n### Équipe\n"), body)
+                if section:
+                    self.assertIn(section, body)
+
+    def test_window(self):
+        moved = item("app#1", "Todo", updated="2026-12-09T07:48:00Z")
+        source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 30))
+        self.engine(source).status()
+        self.assertEqual(source.windows, [("o/app", utc(2026, 12, 9, 7, 30), self.now)], "from the last update")
+        source = FakeStatus([moved])
+        self.engine(source).status()
+        self.assertEqual(source.windows[0][1], utc(2026, 12, 9, 7, 47), "from the previous slot without an update")
+        source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 30))
+        self.engine(source).status(since=utc(2026, 12, 9, 7, 0), until=utc(2026, 12, 9, 7, 50))
+        self.assertEqual(source.windows[0][1:], (utc(2026, 12, 9, 7, 0), utc(2026, 12, 9, 7, 50)), "a replay")
+        self.assertEqual(len(source.posts), 1)
+
+    def test_post_and_dry_run(self):
+        moved = item("app#1", "Todo", updated="2026-12-09T07:55:00Z")
+        source = FakeStatus([moved], last_update=self.since)
+        e = self.engine(source)
+        e.status()
+        self.assertEqual(self.out.getvalue(), "posted\tON_TRACK\n")
+        self.assertEqual(source.posts[0][0], "ON_TRACK")
+        (self.root / "state.json").unlink()
+        self.state = scheduler.dry_state(self.root / "state.json", "status")
+        with patch.object(scheduler.subprocess, "run") as run:
+            gh_source = scheduler.GhStatus(scheduler.load_config(self.folder).status, self.root, True, io.StringIO())
+            gh_source.post(source.board(), "AT_RISK", "body\n")
+            run.assert_not_called()
+        self.assertEqual(gh_source.out.getvalue(), "would post this status update on project o/8, AT_RISK:\nbody\n\n")
+        self.engine(source, dry_run=True).status()
+        self.assertFalse((self.root / "state.json").exists(), "a dry run keeps the real state")
+
+    def test_members(self):
+        text = ("factory x\nMember       Role       Harness  Model  Thinking  State    Turn  Terminal\n"
+                "-----------  ---------  -------  -----  --------  -------  ----  --------\n"
+                "@operator    operator   claude   m      medium    done     839   t1\n"
+                "@lead-dev    lead-dev   claude   m      medium    working  1     t2t\n"
+                "@operator's row is from factory.toml\npending: none\n")
+        self.assertEqual(scheduler.parse_members(text), [("operator", "operator", "done"),
+                                                         ("lead-dev", "lead-dev", "working")])
+
+
+class GhStatusTests(unittest.TestCase):
+    def source(self, outputs):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv[1:])
+            return subprocess.CompletedProcess(argv, 0, outputs.pop(0), "")
+        config = scheduler.StatusConfig("o/8", scheduler.parse_cron("17 * * * *"), [])
+        return calls, patch.object(scheduler.subprocess, "run", side_effect=run), scheduler.GhStatus(config, "/")
+
+    def test_board_pages_and_items(self):
+        node = lambda n, **c: {"updatedAt": "2026-12-09T08:00:00Z", "content": c,
+                               "status": {"name": "In Progress"}, "agent": {"name": "dev"}, "review": None}
+        issue = dict(number=3, url="https://github.com/o/app/issues/3", title="t", closed=False, closedAt=None,
+                     repository={"nameWithOwner": "o/app"}, labels={"nodes": [{"name": "watch"}]},
+                     assignees={"nodes": [{"login": "ada"}]})
+        page = lambda nodes, more, updates: json.dumps({"data": {"repositoryOwner": {"projectV2": {
+            "id": "P1", "url": "https://github.com/users/o/projects/8", "statusUpdates": {"nodes": updates},
+            "items": {"pageInfo": {"hasNextPage": more, "endCursor": "c1"}, "nodes": nodes}}}}})
+        calls, run, source = self.source([
+            page([node(1, **issue)], True, [{"createdAt": "2026-12-09T07:47:00Z"}]),
+            page([node(2, **dict(issue, repository={"nameWithOwner": "x/lib"}, number=4)), node(3, title="draft")],
+                 False, [])])
+        with run:
+            board = source.board()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("after=c1", calls[1])
+        self.assertEqual(board.last_update, utc(2026, 12, 9, 7, 47))
+        self.assertEqual([i.ref for i in board.items], ["app#3", "x/lib#4", "draft"])
+        self.assertEqual((board.items[0].labels, board.items[0].assignees, board.items[0].agent),
+                         (["watch"], ["ada"], "dev"))
+        self.assertEqual((board.items[2].url, board.items[2].status), (None, "In Progress"))
+
+    def test_pushes_and_comments_in_the_window(self):
+        since, until = utc(2026, 12, 9, 7, 47), utc(2026, 12, 9, 8, 17)
+        events = [{"timestamp": t, "ref": "refs/heads/dev", "after": sha} for t, sha in (
+            ("2026-12-09T08:10:00Z", "bbb"), ("2026-12-09T07:50:00Z", "aaa"), ("2026-12-09T07:40:00Z", "old"))]
+        calls, run, source = self.source([json.dumps(events), json.dumps({"commit": {"message": "fix: b\n\nmore"}})])
+        with run:
+            pushes = source.pushes("o/app", since, until)
+        self.assertEqual(pushes, [(utc(2026, 12, 9, 7, 50), "dev", "aaa", ""), (utc(2026, 12, 9, 8, 10), "dev", "bbb",
+                                                                                 "fix: b")])
+        self.assertEqual(calls[1], ["api", "repos/o/app/commits/bbb"], "only the newest push's subject")
+        comments = [{"created_at": "2026-12-09T08:00:00Z", "html_url": "u1", "user": {"login": "ada"}, "body": "b"},
+                    {"created_at": "2026-12-09T07:00:00Z", "html_url": "u0", "user": {"login": "ada"}, "body": "x"}]
+        calls, run, source = self.source([json.dumps(comments)])
+        with run:
+            found = source.comments("o/app", since, until)
+        self.assertEqual(calls, [["api", "repos/o/app/issues/comments?since=2026-12-09T07:47:00Z&sort=created"
+                                         "&per_page=100"]])
+        self.assertEqual(found, [(utc(2026, 12, 9, 8), "u1", "ada", "b")], "edited since, created before: left out")
+
+
 class CommandLineTests(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(tempfile.mkdtemp())

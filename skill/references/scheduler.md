@@ -8,11 +8,12 @@ The role is in [`roles/scheduler.md`](../roles/scheduler.md). This file is the m
 
 ```
 factory.py up scheduler (fresh or resumed)
-  └─ brief → scheduler creates one recurring prompt per distinct check schedule, then catches up
+  └─ brief → scheduler creates one recurring prompt per line of `crons`, then catches up
 
 a recurring prompt fires (only while scheduler is idle)
   └─ "[scheduler] ping"
        └─ scheduler.py due                     → nothing due: end the turn
+            ├─ scheduler.py status              → `status` was due: one update on the project, or none if nothing moved
             └─ scheduler.py check <id>          → probe (shell); known findings: ticket updated or closed
                  └─ each new finding → triage (the model reads the failure)
                       ├─ noise  → scheduler.py noise <id> <key> "<reason>"           (state file, no ticket)
@@ -38,6 +39,15 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
   ```toml
   drafts = "owner/10"      # GitHub project that holds the tickets as drafts; replaces tracker and project
   assignee = "login"       # optional
+  ```
+
+- Optional, a status update of the team on a GitHub project, from the same file (see [Status updates](#status-updates)):
+
+  ```toml
+  [status]
+  project = "owner/8"              # the project the updates are posted on
+  schedule = "17,47 * * * *"       # when one is due, a cron like a check's
+  repos = ["owner/tooling"]        # optional: repos whose pushes count beside those of the project's items
   ```
 
 - A `[members.scheduler]` table in `factory.toml`, harness with a scheduling tool (Claude Code: session crons).
@@ -86,8 +96,8 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
 
 `python3 skill/scripts/scheduler.py [--dir watch] <command>`, standard library only:
 
-- `crons`: the distinct `schedule` values.
-- `due`: the IDs whose latest slot at or before now is after their last run. It looks back at most seven days, and a missed slot runs once, however many were missed. It matches the 5-field cron itself, in local time: a time skipped when clocks go forward has no slot, and a time repeated when they go back is a slot once. When both day fields are restricted, either may match, as in cron.
+- `crons`: the distinct `schedule` values, the status update's included.
+- `due`: the IDs whose latest slot at or before now is after their last run, and `status` when a status update is due. No check may be named `status` when `[status]` is set. It looks back at most seven days, and a missed slot runs once, however many were missed. It matches the 5-field cron itself, in local time: a time skipped when clocks go forward has no slot, and a time repeated when they go back is a slot once. When both day fields are restricted, either may match, as in cron.
 - `check <id>`: runs the probe, records the slot, updates and closes the tickets of known findings, and prints one tab-separated line per event, nothing when nothing changed:
   - `new <key> <summary> <url> <noise history>`: a finding with no open ticket, to triage. The history counts the noise verdicts of the last seven days and ends with `noise on the previous run too: file it` when the repeat rule applies.
   - `updated <key> <ticket>`: a new link was commented on the open ticket.
@@ -96,7 +106,8 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
 - `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one. If adding it to `project` fails, the ticket stays open and the error names it, to add by hand.
 - `noise <id> <key> "<reason>"`: records a `new` finding of the last `check` as noise. If the key was also noise on the check's previous completed run, it refuses (exit 1) and says to file it. A broken run in between does not count as a run.
 - `noise --list [--since 7d]`: the noise history.
-- `--dry-run` on `check`, `file` and `noise`: prints the writes (GitHub and the state file) instead of doing them. The probe and the GitHub reads still run. A dry run keeps its state in `<name>.dry-run.json` next to the real one: a dry `check` starts from the real state, and a dry `file` or `noise` continues from the last dry run, so it finds the dry `check`'s `new` findings, unless a real run saved the state since.
+- `status [--since T] [--until T]`: posts a status update on the `[status]` project and prints `posted <status>`, or prints `unchanged since <time>` and posts nothing. `--since` and `--until` (ISO 8601) replay a past window, e.g. with `--dry-run` to preview the updates a schedule would have posted.
+- `--dry-run` on `check`, `file`, `noise` and `status`: prints the writes (GitHub and the state file) instead of doing them. The probe and the GitHub reads still run. A dry run keeps its state in `<name>.dry-run.json` next to the real one: a dry `check` starts from the real state, and a dry `file` or `noise` continues from the last dry run, so it finds the dry `check`'s `new` findings, unless a real run saved the state since.
 
 Errors and refusals print `scheduler: <message>` on stderr and exit 1.
 
@@ -150,11 +161,26 @@ An unsure finding opens its ticket with the label `to-triage` and the reason. Th
 
 A key often judged noise is a flaky test or job, a problem worth its own ticket. The pm, or the operator without one, reads `noise --list --since 7d` weekly and files one.
 
+## Status updates
+
+With a `[status]` table, the scheduler also posts the team's state on a GitHub project, as a project status update (the project's « Add a status update »), on its own schedule. `status` builds it without a model:
+
+- Window: from the project's latest status update, whoever posted it, to now; on a project without one, from the schedule's previous slot.
+- Silence: nothing is posted when nothing moved in the window: no card updated, no push to the repos and no comment on the project's items.
+- Body, in French, the owner's language, in Markdown:
+  - `Équipe`: per member of `factory.py status`, but the operator and the scheduler, its state and its open items (the project's `Agent` field), or the items it reviews (`Review by`, Status `In review`). A member working with no item is `hors board`; idle members without one share a `Libres` line.
+  - `Depuis HH:MM`: per repo and branch, the pushes with the newest commit's subject (the repository activity API); the items closed; the comments on the project's items, one line per item: its signatures (a first line `> name`), their count and the newest one's first line of text.
+  - `Attend <assignee>`: open items in `Waiting`, or assigned to `assignee` outside `Idea`.
+  - `Checks rouges`: open items labelled `watch`.
+- Status: `AT_RISK` when a member is blocked, an item waits on `assignee` or a check is red, with a first line naming why; `ON_TRACK` otherwise.
+
+Cost: one project query per 100 items (about 3 GraphQL points), then REST calls only: per repo of the items, one for its pushes, one for its comments, and one for the newest push's commit. Only the configured project is read: what no item of it links stays out of the update.
+
 ## Timers
 
 The member's timers are its harness's scheduling tool, created by the member itself. On Claude Code, session crons (`CronCreate`):
 
-1. At every `up scheduler`, fresh or resumed, the brief's first action is the setup, before `ready` or the pickup report: delete every job it holds (`CronList`, `CronDelete`), then one recurring job per line of `crons`, prompt `[scheduler] ping`, then runs the ping procedure once. The report lists the jobs `CronList` shows after it, ID and schedule. The role's `on_start` front matter puts this step in the brief's last line, ahead of the ready or pickup line, which would otherwise win. A job still listed from before is deleted and created again: whether session crons survive depends on whether the harness process did.
+1. At every `up scheduler`, fresh or resumed, the brief's first action is the setup, before `ready` or the pickup report: delete every job it holds (`CronList`, `CronDelete`), then one recurring job per line of `crons`, prompt `[scheduler] ping`, then runs the ping procedure once. The status update's schedule is one of those lines. The report lists the jobs `CronList` shows after it, ID and schedule. The role's `on_start` front matter puts this step in the brief's last line, ahead of the ready or pickup line, which would otherwise win. A job still listed from before is deleted and created again: whether session crons survive depends on whether the harness process did.
 2. The same setup, and the same report, runs on `resync` from the operator, and on the note of a recurring job's 30-day expiry.
 3. A recurring job can fire up to half its period late (at most 30 minutes) and only while the session is idle, so `due` decides what runs, never the timer's exact minute. Schedules avoid minutes :00 and :30.
 
