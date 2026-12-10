@@ -7807,6 +7807,12 @@ class OnStartUpTests(LiveTeamCase):
         _, brief = self.brief_of()
         self.assertNotIn("Before the report below", brief)
 
+    def test_brief_send_leads_with_the_setup(self):
+        unbriefed = self.terminal("scheduler")[0]
+        code, out, err = self.cmd(self.operator, "brief", "--send", "scheduler")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(self.step() + "Send operator one line saying `ready`", self.fake.sent(unbriefed)[-1])
+
 class StateAccessTests(TeamCase):
     def setUp(self):
         super().setUp()
