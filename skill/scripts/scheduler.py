@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.request
 
 UTC = datetime.timezone.utc
 LOOKBACK = datetime.timedelta(days=7)
@@ -689,6 +690,12 @@ POST_STATUS = ("mutation($project: ID!, $status: ProjectV2StatusUpdateStatus!, $
 STATUS_SKIPPED_ROLES = ("operator", "scheduler")
 # The body is in French, the owner's language.
 STATE_WORDS = {"working": "au travail", "done": "à l'arrêt", "idle": "à l'arrêt", "blocked": "bloqué"}
+# Where /usage reads the plan's limits, with the login's OAuth token; neither is a documented API.
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+USAGE_TIMEOUT = 10
+MONTHS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
+          "novembre", "décembre")
+CURRENCIES = {"USD": "$", "EUR": "€"}
 TITLE_WIDTH = 70
 
 
@@ -785,6 +792,9 @@ class GhStatus:
             raise Error(f"factory.py status failed: {p.stderr.strip()[:300]}")
         return parse_members(p.stdout)
 
+    def usage(self):
+        return fetch_usage(datetime.datetime.now(UTC))
+
     def post(self, board, status, body):
         if self.dry_run:
             print(f"would post this status update on project {self.config.project}, {status}:", file=self.out)
@@ -795,6 +805,52 @@ class GhStatus:
 
 def parse_gh_time(text):
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")) if text else None
+
+
+def fetch_usage(now, config_dir=None, opener=urllib.request.urlopen):
+    """The usage JSON /usage shows, read with the Claude Code login's access token, or None on any failure. The token
+    is read at each call and never kept, logged or put in an error: a failure only makes the line say inconnu."""
+    try:
+        folder = pathlib.Path(config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude")
+        oauth = json.loads((folder / ".credentials.json").read_text())["claudeAiOauth"]
+        if oauth["expiresAt"] / 1000 <= now.timestamp():    # Claude Code refreshes it; an expired one would get a 401
+            return None
+        request = urllib.request.Request(USAGE_URL, headers={
+            "Authorization": f"Bearer {oauth['accessToken']}", "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "factory-scheduler"})
+        with opener(request, timeout=USAGE_TIMEOUT) as response:
+            data = json.loads(response.read())
+        return {k: data[k] for k in ("extra_usage", "limits") if k in data} if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def usage_line(data, now, tz=None):
+    """The French line on the plan's spend cap, from fetch_usage's dict; inconnu when it is missing or odd."""
+    unknown = "Usage Claude : inconnu"
+    try:
+        extra = data["extra_usage"]
+        used, cap = extra["used_credits"], extra.get("monthly_limit")
+        currency = CURRENCIES.get(extra.get("currency") or "USD", extra.get("currency"))
+        money = lambda cents: f"{round(cents / 100):,}".replace(",", " ") + f" {currency}"
+        if not isinstance(used, (int, float)):
+            return unknown
+        if cap is None:
+            return f"Usage Claude : {money(used)} dépensés ce mois, sans plafond"
+        if not isinstance(cap, (int, float)) or cap <= 0:
+            return unknown
+        # The cap's reset comes with its row in limits; without one, a monthly cap resets on the 1st.
+        active = [r for r in data.get("limits") or [] if r.get("is_active") and r.get("resets_at")]
+        if active:
+            reset = local(parse_gh_time(active[0]["resets_at"]), tz).date()
+        else:
+            today = local(now, tz).date()
+            reset = datetime.date(today.year + today.month // 12, today.month % 12 + 1, 1)
+        day = "1er" if reset.day == 1 else str(reset.day)
+        return (f"Usage Claude : {round(used * 100 / cap)} % du mois ({money(used)} / {money(cap)}), "
+                f"remise à zéro le {day} {MONTHS[reset.month - 1]}")
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return unknown
 
 
 # The conventional label of a title (`feat(ui)!: …`) picks the item's category; it never shows in the update.
@@ -837,10 +893,10 @@ def worked_items(board, since, until, assignee=None, names=None):
     return items if changed else []
 
 
-def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None):
+def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None, usage=None):
     """(status, body) for the window (since, until], or None when no item the team worked on changed in it.
     sentences: item key to the sentence that tells what it changes, else its title; names: login to the name the
-    update shows, before the profile name."""
+    update shows, before the profile name; usage: the line that closes the body, from usage_line."""
     items = worked_items(board, since, until, assignee, names)
     if not items:
         return None
@@ -894,6 +950,8 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
         lines += ["", "### Checks rouges"] + [f"- {i.link()}" for i in red]
         risks.append(f"{len(red)} check{'s' if len(red) > 1 else ''} rouge{'s' if len(red) > 1 else ''}")
     # Lines that close the body, after every section, go here.
+    if usage:
+        lines += ["", usage]
     if risks:
         lines = [f"À risque : {' ; '.join(risks)}.", ""] + lines
     return ("AT_RISK" if risks else "ON_TRACK"), "\n".join(lines) + "\n"
@@ -964,7 +1022,8 @@ class Engine:
             update = None
         else:
             update = compose_status(board, source.members(), since, until, self.config.assignee,
-                                    self.config.status.names, self.tz, sentences)
+                                    self.config.status.names, self.tz, sentences,
+                                    usage_line(source.usage(), self.now, self.tz))
         self.state.data["status"] = {"last_run": iso(self.now)}
         if update is None:
             self.emit("unchanged", "since", iso(since))

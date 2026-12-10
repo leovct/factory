@@ -777,8 +777,8 @@ def item(ref, status, agent=None, review=None, closed_at=None, updated="2026-12-
 class FakeStatus:
     """The status source in memory: a board, members, and the posts it gets."""
 
-    def __init__(self, items=(), last_update=None, members=()):
-        self.items, self.last_update, self.member_rows = list(items), last_update, list(members)
+    def __init__(self, items=(), last_update=None, members=(), usage=None):
+        self.items, self.last_update, self.member_rows, self.usage_data = list(items), last_update, list(members), usage
         self.posts = []
 
     def board(self):
@@ -786,6 +786,9 @@ class FakeStatus:
 
     def members(self):
         return self.member_rows
+
+    def usage(self):
+        return self.usage_data
 
     def post(self, board, status, body):
         self.posts.append((status, body))
@@ -1059,6 +1062,103 @@ class StatusTests(unittest.TestCase):
                 "@operator's row is from factory.toml\npending: none\n")
         self.assertEqual(scheduler.parse_members(text), [("operator", "operator", "done"),
                                                          ("lead-dev", "lead-dev", "working")])
+
+    def test_usage_closes_the_body(self):
+        moved = item("app#1", "In Progress", updated="2026-12-09T07:48:00Z")
+        for usage, line in ((USAGE, "Usage Claude : 62 % du mois (1 551 $ / 2 500 $), remise à zéro le 1er janvier"),
+                            (None, "Usage Claude : inconnu")):
+            with self.subTest(line=line):
+                source = FakeStatus([moved], last_update=self.since, usage=usage)
+                self.engine(source).status()
+                self.assertEqual(source.posts[0][1].splitlines()[-2:], ["", line])
+        source = FakeStatus([], last_update=self.since, usage=USAGE)
+        self.engine(source).status()
+        self.assertEqual(source.posts, [], "the usage alone is no reason to post")
+
+
+USAGE = {"extra_usage": {"is_enabled": True, "monthly_limit": 250000, "used_credits": 155124, "utilization": 62,
+                         "currency": "USD"},
+         "limits": [{"kind": "spend", "group": "monthly", "percent": 62, "resets_at": "2026-12-31T23:00:00.000Z",
+                     "severity": "normal", "is_active": True}]}
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class UsageTests(unittest.TestCase):
+    """The line on the plan's spend cap, and the read behind it: the token stays in the request, never anywhere else."""
+
+    def setUp(self):
+        self.now = utc(2026, 12, 10, 21, 0)
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.write_credentials(self.now + datetime.timedelta(hours=1))
+        self.requests = []
+
+    def write_credentials(self, expires):
+        (self.dir / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-secret", "refreshToken": "rt-secret", "expiresAt": int(expires.timestamp() * 1000)}}))
+
+    def opener(self, body=None, error=None):
+        def open_(request, timeout):
+            self.requests.append((request, timeout))
+            if error:
+                raise error
+            return FakeResponse(body if isinstance(body, bytes) else json.dumps(body).encode())
+        return open_
+
+    def fetch(self, **kwargs):
+        return scheduler.fetch_usage(self.now, self.dir, self.opener(**kwargs))
+
+    def test_fetch(self):
+        body = dict(USAGE, five_hour=None, account={"email": "x@y"})
+        self.assertEqual(self.fetch(body=body), USAGE, "only extra_usage and limits are kept")
+        (request, timeout), = self.requests
+        self.assertEqual((request.full_url, request.get_method(), timeout),
+                         ("https://api.anthropic.com/api/oauth/usage", "GET", scheduler.USAGE_TIMEOUT))
+        self.assertEqual(request.get_header("Authorization"), "Bearer sk-secret")
+
+    def test_fetch_failures(self):
+        for name, kwargs in (("http error", {"error": OSError("HTTP Error 401")}),
+                             ("timeout", {"error": TimeoutError()}),
+                             ("not json", {"body": b"<html>"}),
+                             ("not an object", {"body": [1]})):
+            with self.subTest(name):
+                self.assertIsNone(self.fetch(**kwargs))
+        self.requests.clear()
+        self.write_credentials(self.now - datetime.timedelta(seconds=1))
+        self.assertIsNone(self.fetch(body=USAGE))
+        self.assertEqual(self.requests, [], "an expired token is not sent")
+        for text in ("{}", "not json", '{"claudeAiOauth": {"accessToken": "sk-secret"}}'):
+            (self.dir / ".credentials.json").write_text(text)
+            self.assertIsNone(self.fetch(body=USAGE))
+        (self.dir / ".credentials.json").unlink()
+        self.assertIsNone(self.fetch(body=USAGE))
+
+    def test_line(self):
+        cap = lambda **extra: {"extra_usage": dict(USAGE["extra_usage"], **extra)}
+        for data, line in (
+                (USAGE, "62 % du mois (1 551 $ / 2 500 $), remise à zéro le 1er janvier"),
+                # Without a limits row, a monthly cap resets on the 1st of next month, in Paris.
+                (cap(), "62 % du mois (1 551 $ / 2 500 $), remise à zéro le 1er janvier"),
+                (dict(USAGE, limits=[dict(USAGE["limits"][0], resets_at="2027-02-14T23:00:00Z")]),
+                 "62 % du mois (1 551 $ / 2 500 $), remise à zéro le 15 février"),
+                (cap(used_credits=260000, currency="EUR"), "104 % du mois (2 600 € / 2 500 €), remise à zéro le 1er janvier"),
+                (cap(monthly_limit=None, utilization=None), "1 551 $ dépensés ce mois, sans plafond")):
+            with self.subTest(line):
+                self.assertEqual(scheduler.usage_line(data, self.now, PARIS), f"Usage Claude : {line}")
+
+    def test_line_unknown(self):
+        for data in (None, {}, [], {"extra_usage": None}, {"extra_usage": {"used_credits": "12"}},
+                     {"extra_usage": {"used_credits": 1, "monthly_limit": 0}},
+                     dict(USAGE, limits=[{"is_active": True, "resets_at": "soon"}])):
+            with self.subTest(data=data):
+                self.assertEqual(scheduler.usage_line(data, self.now, PARIS), "Usage Claude : inconnu")
 
 
 class GhStatusTests(unittest.TestCase):
