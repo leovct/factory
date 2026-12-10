@@ -4072,7 +4072,8 @@ def cmd_say(args):
         disabled = sender in cfg.disabled
         if sender not in cfg.members and not disabled:
             refuse(f"@{sender} is no longer in factory.toml")
-        warning = record_session(cfg, state, sender, me["address"], model=labels.get("factory.model"))
+        warning = record_session(cfg, state, sender, me["address"], model=labels.get("factory.model"),
+                                 config_dir=labels.get("factory.claude_config_dir"))
         if warning:
             print(warning, file=sys.stderr)
         if disabled:
@@ -4752,7 +4753,8 @@ def _session_entry(line):
         return None
     if not isinstance(e, dict) or e.get("how") not in SESSION_HOWS \
             or not all(isinstance(e.get(k), str) for k in ("member", "harness", "term", "at")) \
-            or not (e.get("model") is None or isinstance(e.get("model"), str)):
+            or not (e.get("model") is None or isinstance(e.get("model"), str)) \
+            or not (e.get("claude_config_dir") is None or isinstance(e.get("claude_config_dir"), str)):
         return None
     value = e.get("value")
     if e["how"] == "new":
@@ -4829,9 +4831,10 @@ def _member_model(m):
     return agy_choice(m)[0] if m["harness"] == "agy" else m.get("model")
 
 
-def record_session(cfg, state, member, term, environ=os.environ, model=None):
-    """Called by say for a member: save the harness's session_env value when it should, with the model its
-    terminal was launched with (its factory.model label). -> a warning or None."""
+def record_session(cfg, state, member, term, environ=os.environ, model=None, config_dir=None):
+    """Called by say for a member: save the harness's session_env value when it should, with the model and Claude
+    config directory its terminal was launched with (its factory.model and factory.claude_config_dir labels).
+    -> a warning or None."""
     m = cfg.members.get(member) or cfg.disabled[member]
     harness, t = m["harness"], TABLE[m["harness"]]
     value = environ.get(t["session_env"]) if t.get("session_env") else None
@@ -4850,8 +4853,10 @@ def record_session(cfg, state, member, term, environ=os.environ, model=None):
         # "openai/..."), so the next up's provider check compares like with like: its label, else its launch's
         # entry, else the formation's
         launched = model or (e["model"] if e is not None and e["term"] == term and e.get("model") else None)
-        return {"member": member, "harness": harness, "model": launched or _member_model(m), "term": term, "how": "env",
-                "value": value, "at": utc_now()}
+        entry = {"member": member, "harness": harness, "model": launched or _member_model(m), "term": term,
+                 "how": "env", "value": value, "at": utc_now()}
+        where = config_dir or (e.get("claude_config_dir") if e is not None and e["term"] == term else None)
+        return {**entry, "claude_config_dir": where} if where else entry
     try:
         _sessions(state, decide)
     except (OSError, LogDamage, Problem) as error:
@@ -4868,8 +4873,9 @@ def launch_entry(state, m, term, how, value):
         if e is not None and e["term"] == term and (how == "new" or e["how"] == "env"
                                                      or (e["how"], e["value"]) == (how, value)):
             return None                              # never "new" after anything for this terminal (@architect-3)
-        return {"member": m["name"], "harness": m["harness"], "model": m.get("model"), "term": term, "how": how,
-                "value": value, "at": utc_now()}
+        entry = {"member": m["name"], "harness": m["harness"], "model": m.get("model"), "term": term, "how": how,
+                 "value": value, "at": utc_now()}
+        return {**entry, "claude_config_dir": m["claude_config_dir"]} if m.get("claude_config_dir") else entry
     _sessions(state, decide)
 
 
@@ -4894,6 +4900,8 @@ def compatible(entry, m):
     with no provider prefix does not tell, and is allowed)."""
     if entry is None or entry["harness"] != m["harness"] or entry["value"] is None:
         return False
+    if entry.get("claude_config_dir") != m.get("claude_config_dir"):
+        return False      # Claude Code keeps conversations in its config directory: --resume elsewhere exits 1
     if entry["how"] == "dir" and TABLE[m["harness"]].get("session") != "dir":
         return False      # --continue outside the member's own session folder would reopen another conversation
     if TABLE[m["harness"]].get("resume_model", "any") == "provider":
@@ -4916,7 +4924,10 @@ def session_plan(m, state, entry, fresh):
         return sess
     if entry is not None and not fresh:
         unrecorded = entry["value"] is None or entry["harness"] == harness and entry.get("model") == m.get("model")
-        sess["notice"] = (f"@{m['name']} starts in a new conversation: none was recorded for it" if unrecorded
+        moved = entry["value"] is not None and entry.get("claude_config_dir") != m.get("claude_config_dir")
+        sess["notice"] = (f"@{m['name']} starts fresh: its saved conversation is in the Claude config directory"
+                          f" {entry.get('claude_config_dir') or '(default)'}" if moved
+                          else f"@{m['name']} starts in a new conversation: none was recorded for it" if unrecorded
                           else f"@{m['name']} starts fresh: its saved conversation is for {entry['harness']}"
                                f" {entry.get('model')}")
     if t.get("session") == "id":
@@ -5005,11 +5016,15 @@ def start_member(cfg, state, hc, m, operator, sess):
               "factory.dir": str(state), "name": "@" + name}
     if m.get("model"):
         labels["factory.model"] = m["model"]     # as resolved for this launch, for the sessions say records
+    if m.get("claude_config_dir"):
+        labels["factory.claude_config_dir"] = m["claude_config_dir"]
     fact = _launch_fact(m, state, sess)
     if fact is not None:
         how, value = fact
         labels["factory.launch"] = json.dumps({"how": how, "value": value, "fresh": not sess["resume"],
-                                               "harness": harness, "model": m.get("model")},
+                                               "harness": harness, "model": m.get("model"),
+                                               **({"claude_config_dir": m["claude_config_dir"]}
+                                                  if m.get("claude_config_dir") else {})},
                                               separators=(",", ":"))
     try:
         return hc.run([exe, *argv], cwd=m["dir"], env={"PATH": os.environ.get("PATH", ""), **env}, labels=labels)
@@ -5895,7 +5910,9 @@ def _valid_launch_fact(fact):
     if not isinstance(fact, dict) or "model" not in fact or "value" not in fact \
             or type(fact.get("fresh")) is not bool \
             or not isinstance(fact.get("harness"), str) \
-            or not (fact.get("model") is None or isinstance(fact["model"], str)):
+            or not (fact.get("model") is None or isinstance(fact["model"], str)) \
+            or not (fact.get("claude_config_dir") is None or isinstance(fact["claude_config_dir"], str)
+                    and os.path.isabs(fact["claude_config_dir"])):
         return False
     how, value = fact.get("how"), fact.get("value")
     if how == "new":
@@ -5923,7 +5940,8 @@ def settle_launches(cfg, state, hc, view, box):
         if not _valid_launch_fact(fact):
             warnings.append(f"@{name}: malformed factory.launch label on {record['address']}; left in place")
             continue
-        member = {"name": name, "harness": fact["harness"], "model": fact["model"]}
+        member = {"name": name, "harness": fact["harness"], "model": fact["model"],
+                  "claude_config_dir": fact.get("claude_config_dir")}
         address, how = record["address"], fact["how"]
         try:
             if fact["fresh"]:

@@ -10809,6 +10809,43 @@ class StartMemberTests(unittest.TestCase):
         self.assertTrue(run["no_parent"])
         self.assertFalse(any(k.startswith("herdr.") for k in record["labels"]))
 
+    def test_a_conversation_resumes_only_under_the_claude_config_dir_it_was_saved_in(self):
+        """leovct/agents#30 review: Claude Code keeps conversations in its config directory, so a --resume after
+        claude_config_dir changes exits 1. The launch and its saved entry carry the directory; a change starts fresh."""
+        name = next(n for n, m in self.cfg.members.items() if m["harness"] == "claude")
+        self.cfg.team["claude_config_dir"] = "/accounts/perso"
+        m, record = self.start(name)
+        run = self.fake.calls("terminal.run")[-1]["params"]
+        self.assertEqual(run["env"]["CLAUDE_CONFIG_DIR"], "/accounts/perso")
+        self.assertEqual(run["labels"]["factory.claude_config_dir"], "/accounts/perso")
+        fact = json.loads(run["labels"]["factory.launch"])
+        self.assertTrue(factory._valid_launch_fact(fact))
+        self.assertEqual(fact["claude_config_dir"], "/accounts/perso")
+        self.assertFalse(factory._valid_launch_fact({**fact, "claude_config_dir": "relative/dir"}))
+        sid = str(uuid.uuid4())
+        factory.launch_entry(self.state, m, record["address"], "id", sid)
+        entry = factory.saved_sessions(self.state)[0][name]
+        self.assertEqual((entry["value"], entry["claude_config_dir"]), (sid, "/accounts/perso"))
+        self.assertTrue(factory.session_plan(m, self.state, entry, fresh=False)["resume"])
+        moved = factory.session_plan({**m, "claude_config_dir": "/accounts/pro"}, self.state, entry, fresh=False)
+        self.assertFalse(moved["resume"])
+        self.assertIn("Claude config directory /accounts/perso", moved["notice"])
+        said = str(uuid.uuid4())                                  # say's entry, from the terminal's label
+        factory.record_session(self.cfg, self.state, name, "relaunched", {"CLAUDE_CODE_SESSION_ID": said},
+                               config_dir="/accounts/perso")
+        entry = factory.saved_sessions(self.state)[0][name]
+        self.assertEqual((entry["value"], entry["claude_config_dir"]), (said, "/accounts/perso"))
+        again = str(uuid.uuid4())                                 # no label: the same terminal's entry tells
+        factory.record_session(self.cfg, self.state, name, "relaunched", {"CLAUDE_CODE_SESSION_ID": again})
+        entry = factory.saved_sessions(self.state)[0][name]
+        self.assertEqual((entry["value"], entry["claude_config_dir"]), (again, "/accounts/perso"))
+        self.cfg.team.pop("claude_config_dir")
+        default = factory.plan(self.cfg, name)
+        self.assertFalse(factory.session_plan(default, self.state, entry, fresh=False)["resume"])
+        old = {k: v for k, v in entry.items() if k != "claude_config_dir"}       # an entry from before the key
+        self.assertTrue(factory.session_plan(default, self.state, old, fresh=False)["resume"])
+        self.assertFalse(factory.session_plan(m, self.state, old, fresh=False)["resume"])
+
     def test_a_claude_member_is_launched_without_its_question_tool(self):
         """#329: a member's question goes to the operator. The switch is in the member's own launch command."""
         name = next(n for n, m in self.cfg.members.items() if m["harness"] == "claude")
@@ -12723,6 +12760,9 @@ class ConfigTests(unittest.TestCase):
         default = factory.plan(self.load_config(members), "lead-dev")
         self.assertIsNone(default["claude_config_dir"])
         self.assertNotIn("CLAUDE_CONFIG_DIR", factory.launch_argv(default, pathlib.Path("/p.md"))[1])
+        relative = self.load_config('claude_config_dir = "../accounts/perso"\n' + members)
+        self.assertEqual(factory.plan(relative, "lead-dev")["claude_config_dir"],
+                         str((relative.root / "../accounts/perso").resolve()))
         for value in ('""', '"  "', "true", "1"):
             with self.subTest(value=value), self.assertRaisesRegex(SystemExit, r"factory\.toml: claude_config_dir"):
                 self.load_config(f"claude_config_dir = {value}\n")
