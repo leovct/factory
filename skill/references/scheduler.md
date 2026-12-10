@@ -101,7 +101,7 @@ One open ticket per (check, key), found by label `watch:<id>` and a body marker 
 
 - New finding, no open ticket: triage first. Noise: no ticket. Real or unsure: open it. Title `fix: <title>: <summary>`. Labels `watch`, `watch:<id>`, the check's `labels`, and `to-triage` when unsure, created on first use. Body: the marker, the repo, the first-seen date, the link, the verdict and reason, and the check's body without `## Triage`. Add it to `project` with Status `Todo` when set; with `dispatch: owner`, assign `assignee`.
 - Open ticket, same finding, new link: comment with the link. A link already in the ticket's body or comments: nothing, so no daily "still red".
-- Open ticket, finding gone: comment "recovered" and close it, unless someone holds it (an assignee, or project Status `In Progress`): then comment only, once, on the run that recovered.
+- Open ticket, finding gone: comment "recovered" and close it, unless someone holds it (an assignee, or project Status `In Progress`, `In review` or `Waiting`): then comment only, once, on the run that recovered.
 - A closed ticket is never reopened: the same key failing again opens a new one that links the old one.
 
 ## Triage

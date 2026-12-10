@@ -233,7 +233,7 @@ class FakeTracker:
             key = scheduler.ticket_key(check_id, i["body"])
             if key and i["state"] == state and f"watch:{check_id}" in i["labels"]:
                 tickets.append(scheduler.Ticket(n, i["url"], key, "\n".join([i["body"], *i["comments"]]),
-                                                bool(i["assignee"]) or i["status"] == "In Progress"))
+                                                bool(i["assignee"]) or (i["status"] or "").lower() in scheduler.HELD_STATUSES))
         return tickets
 
     def open_tickets(self, check_id):
@@ -386,7 +386,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(out, ["recovered\tdeploy\thttps://github.com/o/r/issues/1\tclosed"])
         self.assertEqual(self.tracker.writes, [("comment", 1), ("close", 1)])
         self.assertIn("no longer reports `deploy`", self.tracker.issues[1]["comments"][0])
-        for hold in ({"assignee": "bob"}, {"status": "In Progress"}):
+        for hold in ({"assignee": "bob"}, {"status": "In Progress"}, {"status": "In review"}, {"status": "Waiting"}):
             with self.subTest(hold=hold):
                 self.run_check(("deploy", "deploy failed", "https://ci/9"))
                 self.engine().file("deploy", "deploy", "real")
@@ -540,6 +540,8 @@ class GhTrackerTests(unittest.TestCase):
              "assignees": [{"login": "ada"}], "projectItems": []},
             {"number": 1, "url": "u1", "body": "<!-- watch-key: deploy/c -->", "comments": [], "assignees": [],
              "projectItems": [{"status": {"name": "Todo"}}]},
+            {"number": 5, "url": "u5", "body": "<!-- watch-key: deploy/d -->", "comments": [], "assignees": [],
+             "projectItems": [{"status": {"name": "In review"}}]},
             {"number": 4, "url": "u4", "body": "no marker", "comments": [], "assignees": [], "projectItems": []},
         ]
         calls, run = self.gh([json.dumps(issues)])
@@ -547,8 +549,8 @@ class GhTrackerTests(unittest.TestCase):
             tickets = scheduler.GhTracker(scheduler.Config("o/r", None, None)).open_tickets("deploy")
         self.assertEqual(calls, [["issue", "list", "-R", "o/r", "--label", "watch:deploy", "--state", "open",
                                   "--limit", "200", "--json", "number,url,body,comments,assignees,projectItems"]])
-        self.assertEqual(sorted(tickets), ["a", "b", "c"])
-        self.assertEqual([tickets[k].held for k in "abc"], [True, True, False])
+        self.assertEqual(sorted(tickets), ["a", "b", "c", "d"])
+        self.assertEqual([tickets[k].held for k in "abcd"], [True, True, False, True])
         self.assertIn("https://ci/2", tickets["a"].text)
 
     def test_create_with_labels_and_project(self):
