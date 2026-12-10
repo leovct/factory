@@ -204,7 +204,6 @@ def load_checks(folder):
 class StatusConfig:
     project: str     # owner/number: the project the status updates are posted on
     schedule: Cron
-    repos: list      # owner/repo whose pushes count, beside the repos of the project's items
     names: dict = dataclasses.field(default_factory=dict)    # login: the name an update calls them by
 
 
@@ -257,14 +256,12 @@ def load_status_config(data, path):
         return None
     if not isinstance(data, dict):
         raise Error(f"{path}: status must be a table")
-    unknown = sorted(set(data) - {"project", "schedule", "repos", "names"})
+    unknown = sorted(set(data) - {"project", "schedule", "names"})
     if unknown:
         raise Error(f"{path}: unknown key status.{', status.'.join(unknown)}")
-    project, repos = data.get("project"), data.get("repos", [])
+    project = data.get("project")
     if not (isinstance(project, str) and re.fullmatch(r"[\w.-]+/\d+", project)):
         raise Error(f"{path}: status.project must be owner/number")
-    if not (isinstance(repos, list) and all(isinstance(r, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", r) for r in repos)):
-        raise Error(f"{path}: status.repos must be a list of owner/repo")
     names = data.get("names", {})
     if not (isinstance(names, dict) and all(isinstance(n, str) and n for n in names.values())):
         raise Error(f"{path}: status.names must be a table of login = \"name\"")
@@ -272,7 +269,7 @@ def load_status_config(data, path):
         cron = parse_cron(data.get("schedule", ""))
     except Error as e:
         raise Error(f"{path}: status.{e}") from None
-    return StatusConfig(project, cron, repos, names)
+    return StatusConfig(project, cron, names)
 
 
 def guidance(body):
@@ -780,17 +777,6 @@ class GhStatus:
                     [n["name"] for n in (content.get("labels") or {}).get("nodes") or []],
                     [n["login"] for n in (content.get("assignees") or {}).get("nodes") or []])
 
-    def pushes(self, repo, since, until):
-        """(time, ref, sha, subject) per push to the repo in the window, oldest first."""
-        events = json.loads(self.gh("api", f"repos/{repo}/activity?activity_type=push&per_page=100") or "[]")
-        found = sorted((parse_gh_time(e["timestamp"]), e["ref"].removeprefix("refs/heads/"), e["after"])
-                       for e in events if since < parse_gh_time(e["timestamp"]) <= until)
-        subjects = {}
-        for _, _, sha in found[-1:]:    # only the newest push's subject is shown
-            message = json.loads(self.gh("api", f"repos/{repo}/commits/{sha}") or "{}").get("commit", {}).get("message")
-            subjects[sha] = (message or "").split("\n")[0]
-        return [(t, ref, sha, subjects.get(sha, "")) for t, ref, sha in found]
-
     def members(self):
         script = pathlib.Path(__file__).with_name("factory.py")
         p = subprocess.run([sys.executable, str(script), "status", "--cwd", str(self.root)], capture_output=True,
@@ -811,50 +797,86 @@ def parse_gh_time(text):
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")) if text else None
 
 
-def compose_status(board, members, pushes, since, until, assignee, names=None, tz=None):
-    """(status, body) for the window (since, until], or None when nothing moved in it: no push and no card changed.
-    pushes: {repo: [(time, ref, sha, subject)]}; names: login to the name the update shows, before the profile name."""
-    moved = [i for i in board.items if since < i.updated_at <= until]
-    if not moved and not any(pushes.values()):
+# The conventional label of a title (`feat(ui)!: …`) picks the item's category; it never shows in the update.
+TITLE_LABEL = re.compile(r"^([a-z]+)(\([^)]*\))?!?:\s*")
+CATEGORIES = ("Fonctionnalités", "Correctifs", "Améliorations")
+LABEL_CATEGORIES = {"feat": "Fonctionnalités", "fix": "Correctifs"}    # every other label is an improvement
+
+
+def worked_items(board, since, until, assignee=None, names=None):
+    """What the team worked on in the window, one dict per item, or [] when none of them changed in it: the items
+    closed in it, and the open ones held by an agent or updated in it, outside Idea and Todo. `key` names the item in
+    a sentences file; `title` is the ticket's title without its label, the sentence it falls back to."""
+    owner = board.url.split("/")[-3] if board.url else ""
+    shown = lambda login: (names or {}).get(login) or board.people.get(login) or login
+    within = lambda t: t is not None and since < t <= until
+    items, changed = [], False
+    for i in board.items:
+        status = i.status.lower()
+        if within(i.closed_at) or (not i.closed and status == "done" and within(i.updated_at)):
+            state = "terminé"
+        elif i.closed or status in ("idea", "todo", "done") or not (i.agent or within(i.updated_at)):
+            continue
+        elif status == "in progress":
+            state = f"en cours, {i.agent}" if i.agent else "en cours"
+        elif status == "in review":
+            state = "en relecture"
+        elif status == "waiting":
+            who = i.assignees or ([assignee] if assignee else [])
+            state = f"en attente de {', '.join(map(shown, who))}" if who else "en attente"
+        elif status == "monitoring":
+            state = "en surveillance"
+        else:
+            state = status
+        changed = changed or within(i.updated_at) or within(i.closed_at)
+        label = TITLE_LABEL.match(i.title)
+        items.append({"key": i.url or i.ref, "url": i.url,
+                      "project": repo_label(i.repo, owner) if i.repo else "Hors dépôt",
+                      "category": LABEL_CATEGORIES.get(label.group(1) if label else "", "Améliorations"),
+                      "state": state, "title": i.title[label.end():] if label else i.title})
+    return items if changed else []
+
+
+def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None):
+    """(status, body) for the window (since, until], or None when no item the team worked on changed in it.
+    sentences: item key to the sentence that tells what it changes, else its title; names: login to the name the
+    update shows, before the profile name."""
+    items = worked_items(board, since, until, assignee, names)
+    if not items:
         return None
     open_items = [i for i in board.items if not i.closed and i.status.lower() != "done"]
-    owner = board.url.split("/")[-3] if board.url else ""
-    lines, risks = [f"### Depuis {local(since, tz).strftime('%H:%M')}"], []
-    news = []
-    for repo, found in sorted(pushes.items()):
-        by_ref = {}
-        for push in found:
-            by_ref.setdefault(push[1], []).append(push)
-        for ref, refs in by_ref.items():
-            _, _, sha, subject = refs[-1]
-            count = f" ({len(refs)} pushs)" if len(refs) > 1 else ""
-            subject = f" « {subject} »" if subject else ""
-            news.append(f"- Poussé : {repo_label(repo, owner)} `{ref}` {sha[:7]}{subject}{count}")
-    for i in board.items:
-        if i.closed_at and since < i.closed_at <= until:
-            news.append(f"- Fermé : {i.link()}")
-    lines += news or ["- Rien de poussé ni de fermé ; des cartes ont bougé."]
+    lines, risks = [f"Depuis {local(since, tz).strftime('%H:%M')}."], []
+    # One section per project, the busiest first, then one list per category.
+    projects = {}
+    for it in items:
+        projects.setdefault(it["project"], {}).setdefault(it["category"], []).append(it)
+    for label, by_category in sorted(projects.items(), key=lambda kv: (-sum(map(len, kv[1].values())), kv[0])):
+        lines += ["", f"### {label}"]
+        for category in CATEGORIES:
+            if category in by_category:
+                lines.append(f"- {category} :")
+                for it in by_category[category]:
+                    text = (sentences or {}).get(it["key"]) or it["title"]
+                    lines.append(f"  - [{text}]({it['url']}) — {it['state']}" if it["url"]
+                                 else f"  - {text} — {it['state']}")
 
-    lines += ["", "### Équipe"]
-    idle = []
+    # Members on an item show beside it; the others go under Équipe.
+    team, idle = [], []
     for name, role, state in members:
         if role in STATUS_SKIPPED_ROLES:
             continue
-        word = STATE_WORDS.get(state, state)
         if state == "blocked":
             risks.append(f"{name} bloqué")
-        work = [f"{i.link()} — {i.status}" for i in open_items if i.agent == name]
-        work += [f"relit {i.link()}" for i in open_items if i.review == name and i.status.lower() == "in review"]
-        if len(work) == 1:
-            lines.append(f"- {name}, {word} : {work[0]}")
-        elif work:
-            lines += [f"- {name}, {word} :"] + [f"  - {w}" for w in work]
-        elif state == "working" or state == "blocked":
-            lines.append(f"- {name}, {word} : hors board")
+        if any(i.agent == name or (i.review == name and i.status.lower() == "in review") for i in open_items):
+            continue
+        if state in ("working", "blocked"):
+            team.append(f"- {name}, {STATE_WORDS.get(state, state)} : hors board")
         else:
             idle.append(name)
     if idle:
-        lines.append(f"- Libres : {', '.join(idle)}")
+        team.append(f"- Libres : {', '.join(idle)}")
+    if team:
+        lines += ["", "### Équipe"] + team
 
     # What waits on someone, under whoever the card is assigned to: a Waiting card without assignee is the owner's.
     shown = lambda login: (names or {}).get(login) or board.people.get(login) or login
@@ -871,6 +893,7 @@ def compose_status(board, members, pushes, since, until, assignee, names=None, t
     if red:
         lines += ["", "### Checks rouges"] + [f"- {i.link()}" for i in red]
         risks.append(f"{len(red)} check{'s' if len(red) > 1 else ''} rouge{'s' if len(red) > 1 else ''}")
+    # Lines that close the body, after every section, go here.
     if risks:
         lines = [f"À risque : {' ; '.join(risks)}.", ""] + lines
     return ("AT_RISK" if risks else "ON_TRACK"), "\n".join(lines) + "\n"
@@ -919,10 +942,11 @@ class Engine:
                              self.now, self.tz):
             self.emit(STATUS_ID)
 
-    def status(self, since=None, until=None):
+    def status(self, since=None, until=None, items=False, sentences=None):
         """Posts a status update on what moved since the last one, or prints `unchanged` when nothing did. since and
         until replay a past window; without since, the window starts at the project's last update, or at the
-        schedule's previous slot when it has none."""
+        schedule's previous slot when it has none. items prints the window's items as JSON instead of posting, for
+        the scheduler to write their sentences; sentences maps an item's key to its sentence."""
         if not self.config.status:
             raise Error(f"{self.folder}/config.toml has no [status] table")
         source, until = self.status_source, until or self.now
@@ -932,10 +956,15 @@ class Engine:
         if since is None:
             slot = latest_slot(self.config.status.schedule, until - datetime.timedelta(minutes=1), self.tz)
             since = slot or until - datetime.timedelta(minutes=30)
-        repos = sorted({i.repo for i in board.items if i.repo} | set(self.config.status.repos))
-        pushes = {repo: source.pushes(repo, since, until) for repo in repos}
-        update = compose_status(board, source.members(), pushes, since, until, self.config.assignee,
-                                self.config.status.names, self.tz)
+        if items:
+            found = worked_items(board, since, until, self.config.assignee, self.config.status.names)
+            if found:    # the post that follows saves the run
+                print(json.dumps(found, ensure_ascii=False, indent=2), file=self.out)
+                return
+            update = None
+        else:
+            update = compose_status(board, source.members(), since, until, self.config.assignee,
+                                    self.config.status.names, self.tz, sentences)
         self.state.data["status"] = {"last_run": iso(self.now)}
         if update is None:
             self.emit("unchanged", "since", iso(since))
@@ -1077,6 +1106,18 @@ def parse_instant(text):
     return t if t.tzinfo else t.astimezone()    # a naive time is the machine's local time
 
 
+def load_sentences(path):
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise Error(f"{path}: {e}") from None
+    if not (isinstance(data, dict) and all(isinstance(v, str) for v in data.values())):
+        raise Error(f"{path}: expected a JSON object of item key to sentence")
+    return {k: " ".join(v.split()) for k, v in data.items()}
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="scheduler.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("--dir", default="watch", help="the checks folder, relative to the project root (default watch)")
@@ -1095,6 +1136,9 @@ def build_parser():
     p = sub.add_parser("status", help="post a status update on the [status] project, unless nothing moved")
     p.add_argument("--since", type=parse_instant, help="start of the window, ISO 8601 (default: the last update)")
     p.add_argument("--until", type=parse_instant, help="end of the window, ISO 8601 (default: now)")
+    p.add_argument("--items", action="store_true", help="print the items the update would list, as JSON, and post nothing")
+    p.add_argument("--sentences", type=pathlib.Path, metavar="FILE",
+                   help="JSON object: item key to the sentence that replaces its title")
     p.add_argument("--dry-run", action="store_true", help="print the update instead of posting it")
     p = sub.add_parser("noise", help="record a new finding as noise, or list the noise history with --list")
     p.add_argument("id", nargs="?")
@@ -1116,6 +1160,8 @@ def main(argv=None, now=None, tz=None, out=sys.stdout):
             parser.error("noise needs a check, a key and a reason, or --list")
         if args.since and not args.list:
             parser.error("--since goes with --list")
+    if args.command == "status" and args.items and args.sentences:
+        parser.error("--items and --sentences do not go together")
     root = pathlib.Path.cwd()
     folder = root / args.dir
     dry_run = getattr(args, "dry_run", False)
@@ -1136,7 +1182,7 @@ def main(argv=None, now=None, tz=None, out=sys.stdout):
         elif args.command == "file":
             engine.file(args.id, args.key, args.reason, args.unsure)
         elif args.command == "status":
-            engine.status(args.since, args.until)
+            engine.status(args.since, args.until, args.items, load_sentences(args.sentences))
         elif args.list:
             engine.noise_list(args.since)
         else:

@@ -13,7 +13,8 @@ factory.py up scheduler (fresh or resumed)
 a recurring prompt fires (only while scheduler is idle)
   └─ "[scheduler] ping"
        └─ scheduler.py due                     → nothing due: end the turn
-            ├─ scheduler.py status              → `status` was due: one update on the project, or none if nothing moved
+            ├─ scheduler.py status --items      → `status` was due: the items worked on, as JSON, or `unchanged`
+            │    └─ the model writes one sentence per item → scheduler.py status --sentences FILE   (update posted)
             └─ scheduler.py check <id>          → probe (shell); known findings: ticket updated or closed
                  └─ each new finding → triage (the model reads the failure)
                       ├─ noise  → scheduler.py noise <id> <key> "<reason>"           (state file, no ticket)
@@ -47,7 +48,6 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
   [status]
   project = "owner/8"              # the project the updates are posted on
   schedule = "17,47 * * * *"       # when one is due, a cron like a check's
-  repos = ["owner/tooling"]        # optional: repos whose pushes count beside those of the project's items
   names = { owner = "Ada" }        # optional: the name an update gives a login, before its GitHub profile name
   ```
 
@@ -107,7 +107,7 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
 - `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one. If adding it to `project` fails, the ticket stays open and the error names it, to add by hand.
 - `noise <id> <key> "<reason>"`: records a `new` finding of the last `check` as noise. If the key was also noise on the check's previous completed run, it refuses (exit 1) and says to file it. A broken run in between does not count as a run.
 - `noise --list [--since 7d]`: the noise history.
-- `status [--since T] [--until T]`: posts a status update on the `[status]` project and prints `posted <status>`, or prints `unchanged since <time>` and posts nothing. `--since` and `--until` (ISO 8601) replay a past window, e.g. with `--dry-run` to preview the updates a schedule would have posted.
+- `status [--since T] [--until T] [--items | --sentences FILE]`: posts a status update on the `[status]` project and prints `posted <status>`, or prints `unchanged since <time>` and posts nothing. `--items` posts nothing and prints the items the update would list as a JSON array (`key`, `url`, `project`, `category`, `state`, `title`), or `unchanged` as above; it saves the run only then, since the post that follows saves it. `--sentences` reads a JSON object of item `key` to sentence and shows each sentence in place of its item's title. `--since` and `--until` (ISO 8601) replay a past window, e.g. with `--dry-run` to preview the updates a schedule would have posted.
 - `--dry-run` on `check`, `file`, `noise` and `status`: prints the writes (GitHub and the state file) instead of doing them. The probe and the GitHub reads still run. A dry run keeps its state in `<name>.dry-run.json` next to the real one: a dry `check` starts from the real state, and a dry `file` or `noise` continues from the last dry run, so it finds the dry `check`'s `new` findings, unless a real run saved the state since.
 
 Errors and refusals print `scheduler: <message>` on stderr and exit 1.
@@ -164,18 +164,19 @@ A key often judged noise is a flaky test or job, a problem worth its own ticket.
 
 ## Status updates
 
-With a `[status]` table, the scheduler also posts the team's state on a GitHub project, as a project status update (the project's « Add a status update »), on its own schedule. `status` builds it without a model:
+With a `[status]` table, the scheduler also posts the team's state on a GitHub project, as a project status update (the project's « Add a status update »), on its own schedule. `status` builds it; the model writes only one sentence per item (see the role):
 
 - Window: from the project's latest status update, whoever posted it, to now; on a project without one, from the schedule's previous slot.
-- Silence: nothing is posted when nothing moved in the window: no card updated and no push to the repos.
+- Items worked on: those closed in the window (a draft: moved to `Done` in it), and the open ones outside `Idea` and `Todo` held by an `Agent` or updated in the window.
+- Silence: nothing is posted when none of those items was updated or closed in the window: a card moved to `Idea` or `Todo` alone stays silent.
 - Body, in French, the owner's language, in Markdown:
-  - `Depuis HH:MM`: per repo and branch, the pushes with the newest commit's subject (the repository activity API), then the items closed. Comments stay out.
-  - `Équipe`: per member of `factory.py status`, but the operator and the scheduler, its state and its open items (the project's `Agent` field), or the items it reviews (`Review by`, Status `In review`). A member working with no item is `hors board`; idle members without one share a `Libres` line.
+  - `Depuis HH:MM.`, then one section per project (the item's repo, `Hors dépôt` for a draft), the most items first, then by name. In each, the items under `Fonctionnalités` (title label `feat`), `Correctifs` (`fix`) or `Améliorations` (any other label, or none): its sentence, else its title without the label, linked to the item, then its state: `terminé`, `en cours, <agent>`, `en relecture`, `en attente de <name>`, `en surveillance`, or the Status as is. No commit, branch, pull request state or ticket number; comments stay out.
+  - `Équipe`: members of `factory.py status`, but the operator and the scheduler, with no open item (`Agent`, or `Review by` with Status `In review`): one working is `hors board`; idle ones share a `Libres` line. Left out when empty.
   - `Attend <name>`, one per person: open items in `Waiting`, or assigned to `assignee` outside `Idea`, under each of their assignees (a `Waiting` item without one under `assignee`). The name is the login's entry in `names`, else its GitHub profile name, else the login.
   - `Checks rouges`: open items labelled `watch`.
 - Status: `AT_RISK` when a member is blocked, an item waits on someone or a check is red, with a first line naming why; `ON_TRACK` otherwise.
 
-Cost: one project query per 100 items (about 3 GraphQL points), then REST calls only: per repo of the items, one for its pushes and one for the newest push's commit. Only the configured project is read: what no item of it links stays out of the update.
+Cost: one project query per 100 items (about 3 GraphQL points) per run, so two for an update with sentences. Only the configured project is read: what no item of it links stays out of the update.
 
 ## Timers
 

@@ -766,28 +766,23 @@ STATUS_CONFIG = ('tracker = "o/r"\nassignee = "ada"\n[status]\nproject = "o/8"\n
 
 
 def item(ref, status, agent=None, review=None, closed_at=None, updated="2026-12-09T07:00:00Z", labels=(),
-         assignees=()):
+         assignees=(), title=None):
     number = ref.split("#")[1]
-    return scheduler.Item(ref, f"https://github.com/o/{ref.split('#')[0]}/issues/{number}", f"title {ref}",
+    return scheduler.Item(ref, f"https://github.com/o/{ref.split('#')[0]}/issues/{number}", title or f"title {ref}",
                           f"o/{ref.split('#')[0]}", status, agent, review, closed_at is not None,
                           scheduler.parse_gh_time(closed_at), scheduler.parse_gh_time(updated), list(labels),
                           list(assignees))
 
 
 class FakeStatus:
-    """The status source in memory: a board, pushes per repo, members, and the posts it gets."""
+    """The status source in memory: a board, members, and the posts it gets."""
 
-    def __init__(self, items=(), last_update=None, pushes=None, members=()):
-        self.items, self.last_update = list(items), last_update
-        self.push_data, self.member_rows = pushes or {}, list(members)
-        self.posts, self.windows = [], []
+    def __init__(self, items=(), last_update=None, members=()):
+        self.items, self.last_update, self.member_rows = list(items), last_update, list(members)
+        self.posts = []
 
     def board(self):
         return scheduler.Board("P1", "https://github.com/users/o/projects/8", self.last_update, self.items)
-
-    def pushes(self, repo, since, until):
-        self.windows.append((repo, since, until))
-        return [p for p in self.push_data.get(repo, []) if since < p[0] <= until]
 
     def members(self):
         return self.member_rows
@@ -816,20 +811,21 @@ class StatusTests(unittest.TestCase):
                                 scheduler.load_checks(self.folder), self.state, FakeTracker(), self.now, self.out,
                                 PARIS, dry_run, source)
 
-    def compose(self, items=(), members=(), pushes=None, names=None, people=None):
-        board = scheduler.Board("P1", "https://github.com/users/o/projects/8", None, list(items), people or {})
-        return scheduler.compose_status(board, list(members), pushes or {}, self.since, self.until, "ada", names,
-                                        PARIS)
+    def board(self, items=(), people=None):
+        return scheduler.Board("P1", "https://github.com/users/o/projects/8", None, list(items), people or {})
+
+    def compose(self, items=(), members=(), names=None, people=None, sentences=None):
+        return scheduler.compose_status(self.board(items, people), list(members), self.since, self.until, "ada",
+                                        names, PARIS, sentences)
 
     def test_config(self):
         status = scheduler.load_config(self.folder).status
-        self.assertEqual((status.project, status.schedule.text, status.repos, status.names),
-                         ("o/8", "17,47 * * * *", [], {"ada": "Ada"}))
+        self.assertEqual((status.project, status.schedule.text, status.names), ("o/8", "17,47 * * * *", {"ada": "Ada"}))
         self.assertIsNone(scheduler.Config("o/r", None, None).status)
         for text, message in (("[status]\nschedule = \"17 * * * *\"\n", "status.project must be"),
                               ("[status]\nproject = \"o/8\"\n", "status.schedule"),
-                              ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nrepos = \"o/r\"\n",
-                               "status.repos must be"),
+                              ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nrepos = [\"o/r\"]\n",
+                               "unknown key status.repos"),
                               ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nevery = 30\n",
                                "unknown key status.every"),
                               ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nnames = [\"ada\"]\n",
@@ -865,60 +861,112 @@ class StatusTests(unittest.TestCase):
         with self.assertRaisesRegex(scheduler.Error, "no \\[status\\] table"):
             self.engine(None).status()
 
-    def test_nothing_moved_is_silent(self):
-        old = item("app#1", "In Progress", agent="dev", updated="2026-12-09T07:00:00Z")
-        self.assertIsNone(self.compose([old], [("dev", "lead-dev", "working")]))
-        source = FakeStatus([old], last_update=self.since, members=[("dev", "lead-dev", "working")])
-        e = self.engine(source)
-        e.status()
-        self.assertEqual((source.posts, self.out.getvalue()), ([], "unchanged\tsince\t2026-12-09T07:47:00+00:00\n"))
-        self.assertEqual(scheduler.State(self.root / "state.json").data["status"], {"last_run": scheduler.iso(self.now)})
+    def test_nothing_worked_on_is_silent(self):
+        at = "2026-12-09T08:00:00Z"
+        quiet = [item("app#1", "In Progress", agent="dev"),                  # held, but not touched in the window
+                 item("app#2", "Todo", updated=at), item("app#3", "Idea", updated=at),    # triage is no work
+                 item("app#4", "Done", closed_at="2026-12-09T07:00:00Z", updated=at)]     # closed before it
+        self.assertIsNone(self.compose(quiet, [("dev", "lead-dev", "working")]))
+        self.assertEqual(scheduler.worked_items(self.board(quiet), self.since, self.until), [])
+        source = FakeStatus(quiet, last_update=self.since, members=[("dev", "lead-dev", "working")])
+        for items in (False, True):
+            with self.subTest(items=items):
+                self.engine(source).status(items=items)
+                self.assertEqual((source.posts, self.out.getvalue()),
+                                 ([], "unchanged\tsince\t2026-12-09T07:47:00+00:00\n"))
+                self.assertEqual(scheduler.State(self.root / "state.json").data["status"],
+                                 {"last_run": scheduler.iso(self.now)})
 
     def test_each_change_posts(self):
         at = "2026-12-09T08:00:00Z"
         cases = {
-            "card": dict(items=[item("app#1", "In review", updated=at)]),
-            "push": dict(pushes={"o/app": [(utc(2026, 12, 9, 8), "main", "abcdef12", "feat: x")]}),
+            "moved": [item("app#1", "In review", updated=at)],
+            "closed": [item("app#1", "Done", closed_at=at)],
+            "draft done": [scheduler.Item("note", None, "note", None, "Done", None, None, False, None,
+                                          scheduler.parse_gh_time(at), [], [])],
         }
-        for name, kwargs in cases.items():
+        for name, items in cases.items():
             with self.subTest(name=name):
-                self.assertIsNotNone(self.compose(**kwargs))
+                self.assertIsNotNone(self.compose(items))
+
+    def test_items(self):
+        at = "2026-12-09T08:00:00Z"
+        board = self.board([
+            item("app#1", "In Progress", agent="dev-1", title="feat(ui)!: add a search bar"),
+            item("app#2", "In review", agent="dev-2", updated=at, title="fix: keep the cart on reload"),
+            item("app#3", "Waiting", updated=at, title="docs: explain the setup"),
+            item("app#4", "Waiting", assignees=["bob"], updated=at, title="no label here"),
+            item("app#5", "Monitoring", agent="dev-3", title="ci: run the tests twice"),
+            item("app#6", "Done", closed_at=at, title="fix: x"),
+            item("app#7", "Todo", agent="dev-4"),
+            item("lib#8", "Blocked", updated=at, title="chore: y"),
+        ], people={"bob": "Bob B"})
+        found = scheduler.worked_items(board, self.since, self.until, "ada", {"ada": "Ada"})
+        self.assertEqual([(f["key"].rsplit("/", 1)[1], f["project"], f["category"], f["state"], f["title"])
+                          for f in found], [
+            ("1", "app", "Fonctionnalités", "en cours, dev-1", "add a search bar"),
+            ("2", "app", "Correctifs", "en relecture", "keep the cart on reload"),
+            ("3", "app", "Améliorations", "en attente de Ada", "explain the setup"),
+            ("4", "app", "Améliorations", "en attente de Bob B", "no label here"),
+            ("5", "app", "Améliorations", "en surveillance", "run the tests twice"),
+            ("6", "app", "Correctifs", "terminé", "x"),
+            ("8", "lib", "Améliorations", "blocked", "y"),
+        ])
+        self.assertEqual(found[0]["key"], found[0]["url"])
 
     def test_body(self):
+        at = "2026-12-09T08:00:00Z"
         items = [
-            item("app#1", "In Progress", agent="dev-1", updated="2026-12-09T08:00:00Z"),
-            item("app#2", "In review", agent="dev-2", review="rev"),
-            item("app#3", "In Progress", agent="dev-2"),
-            item("app#4", "Done", agent="dev-3", closed_at="2026-12-09T08:05:00Z"),
-            item("app#5", "Done", closed_at="2026-12-09T07:00:00Z"),
+            item("app#1", "In Progress", agent="dev-1", updated=at, title="feat: add a search bar"),
+            item("app#2", "In review", agent="dev-2", review="rev", title="fix: keep the cart on reload"),
+            item("app#3", "Done", agent="dev-3", closed_at=at, title="refactor: split the cart module"),
+            item("app#4", "Done", closed_at="2026-12-09T07:00:00Z"),
+            item("lib#5", "In Progress", agent="dev-2", title="chore: bump the parser"),
         ]
         members = [("operator", "operator", "done"), ("dev-1", "lead-dev", "working"),
                    ("dev-2", "lead-dev", "done"), ("dev-3", "lead-dev", "done"), ("dev-4", "lead-dev", "working"),
                    ("rev", "reviewer", "working"), ("scheduler", "scheduler", "working")]
-        pushes = {"o/app": [(utc(2026, 12, 9, 7, 50), "dev", "1111111aaa", "first"),
-                            (utc(2026, 12, 9, 8, 10), "dev", "2222222bbb", "fix: second")],
-                  "x/lib": [(utc(2026, 12, 9, 8, 1), "main", "3333333ccc", "")]}
-        status, body = self.compose(items, members, pushes)
+        url = lambda repo, n: f"https://github.com/o/{repo}/issues/{n}"
+        sentences = {url("app", 1): "Les clients peuvent chercher un produit par son nom."}
+        status, body = self.compose(items, members, sentences=sentences)
         self.assertEqual(status, "ON_TRACK")
-        link = lambda n: f"[app#{n}](https://github.com/o/app/issues/{n}) title app#{n}"
         self.assertEqual(body, "\n".join([
-            "### Depuis 08:47",
-            "- Poussé : app `dev` 2222222 « fix: second » (2 pushs)",
-            "- Poussé : x/lib `main` 3333333",
-            f"- Fermé : {link(4)}",
+            "Depuis 08:47.",
+            "",
+            "### app",
+            "- Fonctionnalités :",
+            f"  - [Les clients peuvent chercher un produit par son nom.]({url('app', 1)}) — en cours, dev-1",
+            "- Correctifs :",
+            f"  - [keep the cart on reload]({url('app', 2)}) — en relecture",
+            "- Améliorations :",
+            f"  - [split the cart module]({url('app', 3)}) — terminé",
+            "",
+            "### lib",
+            "- Améliorations :",
+            f"  - [bump the parser]({url('lib', 5)}) — en cours, dev-2",
             "",
             "### Équipe",
-            f"- dev-1, au travail : {link(1)} — In Progress",
-            "- dev-2, à l'arrêt :",
-            f"  - {link(2)} — In review",
-            f"  - {link(3)} — In Progress",
             "- dev-4, au travail : hors board",
-            f"- rev, au travail : relit {link(2)}",
             "- Libres : dev-3",
         ]) + "\n")
+        for jargon in ("#", "feat", "fix:", "In Progress", "Poussé", "Fermé"):
+            self.assertNotIn(jargon, body.replace("https://github.com", "").split("### Équipe")[0].replace(
+                "### ", ""), jargon)
+
+    def test_projects(self):
+        at = "2026-12-09T08:00:00Z"
+        draft = scheduler.Item("note", None, "note", None, "In Progress", "dev-1", None, False, None,
+                               scheduler.parse_gh_time(at), [], [])
+        items = [item("app#1", "In Progress", agent="dev-1", updated=at), item("web#2", "In Progress", agent="dev-1"),
+                 item("web#3", "In review", agent="dev-2"), draft]
+        _, body = self.compose(items, [("dev-1", "lead-dev", "working"), ("dev-2", "lead-dev", "done")])
+        sections = [line for line in body.splitlines() if line.startswith("### ")]
+        self.assertEqual(sections, ["### web", "### Hors dépôt", "### app"], "most items first, name breaks ties")
+        self.assertIn("### Hors dépôt\n- Améliorations :\n  - note — en cours, dev-1\n", body, "a draft has no link")
+        self.assertNotIn("### Équipe", body, "no Équipe section when every member has an item")
 
     def test_waiting_names(self):
-        moved = item("app#1", "Todo", updated="2026-12-09T08:00:00Z")
+        moved = item("app#1", "In Progress", updated="2026-12-09T08:00:00Z")
         items = [moved, item("app#2", "Waiting", assignees=["ada"]), item("app#3", "Waiting", assignees=["bob"]),
                  item("app#4", "Waiting"), item("app#5", "Todo", assignees=["ada"])]
         status, body = self.compose(items, people={"ada": "Ada Lovelace", "bob": "Bob B"})
@@ -931,7 +979,7 @@ class StatusTests(unittest.TestCase):
         self.assertIn("### Attend bob\n", body, "the login without a profile name")
 
     def test_at_risk(self):
-        moved = item("app#1", "Todo", updated="2026-12-09T08:00:00Z")
+        moved = item("app#1", "In Progress", updated="2026-12-09T08:00:00Z")
         cases = {
             "blocked": ([moved], [("dev", "lead-dev", "blocked")], "dev bloqué", None),
             "waiting": ([moved, item("app#2", "Waiting")], [], "1 attend ada", "### Attend ada"),
@@ -945,25 +993,49 @@ class StatusTests(unittest.TestCase):
             with self.subTest(name=name):
                 status, body = self.compose(items, members)
                 self.assertEqual(status, "AT_RISK")
-                self.assertTrue(body.startswith(f"À risque : {risk}.\n\n### Depuis 08:47\n"), body)
+                self.assertTrue(body.startswith(f"À risque : {risk}.\n\nDepuis 08:47.\n"), body)
                 if section:
                     self.assertIn(section, body)
 
     def test_window(self):
-        moved = item("app#1", "Todo", updated="2026-12-09T07:48:00Z")
-        source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 30))
+        moved = item("app#1", "In Progress", updated="2026-12-09T07:48:00Z")
+        for last, since, until, start in (
+                (utc(2026, 12, 9, 7, 30), None, None, "08:30"),     # from the last update
+                (None, None, None, "08:47"),                        # from the previous slot without one
+                (utc(2026, 12, 9, 7, 30), utc(2026, 12, 9, 7, 0), utc(2026, 12, 9, 7, 50), "08:00")):    # a replay
+            with self.subTest(start=start):
+                source = FakeStatus([moved], last_update=last)
+                self.engine(source).status(since=since, until=until)
+                self.assertEqual(len(source.posts), 1)
+                self.assertIn(f"Depuis {start}.", source.posts[0][1])
+        source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 50))
         self.engine(source).status()
-        self.assertEqual(source.windows, [("o/app", utc(2026, 12, 9, 7, 30), self.now)], "from the last update")
-        source = FakeStatus([moved])
-        self.engine(source).status()
-        self.assertEqual(source.windows[0][1], utc(2026, 12, 9, 7, 47), "from the previous slot without an update")
-        source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 30))
-        self.engine(source).status(since=utc(2026, 12, 9, 7, 0), until=utc(2026, 12, 9, 7, 50))
-        self.assertEqual(source.windows[0][1:], (utc(2026, 12, 9, 7, 0), utc(2026, 12, 9, 7, 50)), "a replay")
-        self.assertEqual(len(source.posts), 1)
+        self.assertEqual(source.posts, [], "a card moved before the last update")
+
+    def test_items_then_sentences(self):
+        at = "2026-12-09T07:55:00Z"
+        source = FakeStatus([item("app#1", "In Progress", agent="dev", updated=at, title="feat: add search")],
+                            last_update=self.since)
+        e = self.engine(source)
+        e.status(items=True)
+        found = json.loads(self.out.getvalue())
+        self.assertEqual([f["title"] for f in found], ["add search"])
+        self.assertEqual(source.posts, [])
+        self.assertFalse((self.root / "state.json").exists(), "the post that follows saves the run")
+        path = self.root / "sentences.json"
+        path.write_text(json.dumps({found[0]["key"]: "On peut chercher\n un produit.", "gone": "x"}))
+        e = self.engine(source)
+        e.status(sentences=scheduler.load_sentences(path))
+        self.assertIn("  - [On peut chercher un produit.](https://github.com/o/app/issues/1) — en cours, dev\n",
+                      source.posts[0][1], "one line, whatever the file's spacing")
+        self.assertEqual(self.out.getvalue(), "posted\tON_TRACK\n")
+        for text in ("[]", '{"k": 1}', "{"):
+            path.write_text(text)
+            with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, "sentences.json"):
+                scheduler.load_sentences(path)
 
     def test_post_and_dry_run(self):
-        moved = item("app#1", "Todo", updated="2026-12-09T07:55:00Z")
+        moved = item("app#1", "In Progress", updated="2026-12-09T07:55:00Z")
         source = FakeStatus([moved], last_update=self.since)
         e = self.engine(source)
         e.status()
@@ -996,7 +1068,7 @@ class GhStatusTests(unittest.TestCase):
         def run(argv, **kwargs):
             calls.append(argv[1:])
             return subprocess.CompletedProcess(argv, 0, outputs.pop(0), "")
-        config = scheduler.StatusConfig("o/8", scheduler.parse_cron("17 * * * *"), [])
+        config = scheduler.StatusConfig("o/8", scheduler.parse_cron("17 * * * *"))
         return calls, patch.object(scheduler.subprocess, "run", side_effect=run), scheduler.GhStatus(config, "/")
 
     def test_board_pages_and_items(self):
@@ -1022,17 +1094,6 @@ class GhStatusTests(unittest.TestCase):
                          (["watch"], ["ada", "bob"], "dev"))
         self.assertEqual(board.people, {"ada": "Ada"})
         self.assertEqual((board.items[2].url, board.items[2].status), (None, "In Progress"))
-
-    def test_pushes_in_the_window(self):
-        since, until = utc(2026, 12, 9, 7, 47), utc(2026, 12, 9, 8, 17)
-        events = [{"timestamp": t, "ref": "refs/heads/dev", "after": sha} for t, sha in (
-            ("2026-12-09T08:10:00Z", "bbb"), ("2026-12-09T07:50:00Z", "aaa"), ("2026-12-09T07:40:00Z", "old"))]
-        calls, run, source = self.source([json.dumps(events), json.dumps({"commit": {"message": "fix: b\n\nmore"}})])
-        with run:
-            pushes = source.pushes("o/app", since, until)
-        self.assertEqual(pushes, [(utc(2026, 12, 9, 7, 50), "dev", "aaa", ""), (utc(2026, 12, 9, 8, 10), "dev", "bbb",
-                                                                                 "fix: b")])
-        self.assertEqual(calls[1], ["api", "repos/o/app/commits/bbb"], "only the newest push's subject")
 
 
 class CommandLineTests(unittest.TestCase):
