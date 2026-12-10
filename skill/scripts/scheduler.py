@@ -675,7 +675,7 @@ STATUS_ID = "status"    # what `due` prints when a status update is due; no chec
 BOARD_QUERY = (
     "query($owner: String!, $number: Int!, $after: String) { repositoryOwner(login: $owner) { ... on ProjectV2Owner {"
     " projectV2(number: $number) { id url"
-    " statusUpdates(first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { createdAt } }"
+    " statusUpdates(first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { createdAt body } }"
     " items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { updatedAt"
     " content { ... on Issue { number url title closed closedAt repository { nameWithOwner }"
     " labels(first: 20) { nodes { name } } assignees(first: 5) { nodes { login name } } }"
@@ -700,6 +700,9 @@ MONTHS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "ao�
           "novembre", "décembre")
 CURRENCIES = {"USD": "$", "EUR": "€"}
 TITLE_WIDTH = 70
+# The dot that starts an item of the update, by its state; only a wait keeps its text, which names the person.
+STATE_DOTS = {"mergé": "🟢", "en revue": "🔵", "en cours d'implémentation": "🟠", "en attente": "🟣"}
+LEGEND = "🟢 mergé · 🔵 en revue · 🟠 en cours d'implémentation · 🟣 en attente"
 
 
 @dataclasses.dataclass
@@ -729,6 +732,7 @@ class Board:
     last_update: datetime.datetime | None
     items: list
     people: dict = dataclasses.field(default_factory=dict)    # login: GitHub profile name, of the items' assignees
+    last_body: str | None = None                              # the latest status update's text
 
 
 def repo_label(repo, owner):
@@ -774,7 +778,7 @@ class GhStatus:
         people = {a["login"]: a["name"] for node in items for a in
                   ((node.get("content") or {}).get("assignees") or {}).get("nodes") or [] if a.get("name")}
         return Board(project["id"], project["url"], parse_gh_time(last[0]["createdAt"]) if last else None,
-                     [self.item(node) for node in items], people)
+                     [self.item(node) for node in items], people, last[0].get("body") if last else None)
 
     def item(self, node):
         content = node.get("content") or {}
@@ -875,18 +879,16 @@ def worked_items(board, since, until, assignee=None, names=None):
     for i in board.items:
         status = i.status.lower()
         if within(i.closed_at) or (not i.closed and status == "done" and within(i.updated_at)):
-            state = "terminé"
+            state = "mergé"
         elif i.closed or status in ("idea", "todo", "done") or not (i.agent or within(i.updated_at)):
             continue
-        elif status == "in progress":
-            state = "en cours"
+        elif status in ("in progress", "monitoring"):    # pushed with checks running is not delivered yet
+            state = "en cours d'implémentation"
         elif status == "in review":
-            state = "en relecture"
+            state = "en revue"
         elif status == "waiting":
             who = i.assignees or ([assignee] if assignee else [])
             state = f"en attente de {', '.join(map(shown, who))}" if who else "en attente"
-        elif status == "monitoring":
-            state = "en surveillance"
         else:
             state = status
         changed = changed or within(i.updated_at) or within(i.closed_at)
@@ -898,8 +900,37 @@ def worked_items(board, since, until, assignee=None, names=None):
     return items if changed else []
 
 
+def item_line(text, url, state):
+    """An item of the update: its state's dot, its sentence linked to it, and for a wait, whom it waits on."""
+    link = f"[{text}]({url})" if url else text
+    if state.startswith("en attente"):
+        return f"{STATE_DOTS['en attente']} {link} {state}"
+    return f"{STATE_DOTS[state]} {link}" if state in STATE_DOTS else f"{link} — {state}"
+
+
+# The header of an update, « De 23:00 à 23:30. », after an optional À risque line.
+WINDOW_HEADER = re.compile(r"^De \d{2}:\d{2} à (\d{2}:\d{2})\.$", re.M)
+
+
+def previous_end(board, tz=None):
+    """The UTC end of the latest update's window: the last time at or before its post whose wall clock its header
+    names, or None for an update without that header. Its post time alone could fall in the next slot."""
+    if board.last_update is None:
+        return None
+    header = WINDOW_HEADER.search(board.last_body or "")
+    if not header:
+        return None
+    t = board.last_update.astimezone(UTC).replace(second=0, microsecond=0)
+    for _ in range(24 * 60 + 1):
+        if local(t, tz).strftime("%H:%M") == header.group(1):
+            return t
+        t -= datetime.timedelta(minutes=1)
+    return None
+
+
 def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None, usage=None):
-    """(status, body) for the window (since, until], or None when no item the team worked on changed in it.
+    """(status, body) for the window (since, until], on the schedule's slots, or None when no item the team worked
+    on changed in it.
     sentences: item key to the sentence that tells what it changes, else its title; names: login to the name the
     update shows, before the profile name; usage: a function that returns the line closing the body, called only
     when there is an update, since it calls the API."""
@@ -907,7 +938,8 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
     if not items:
         return None
     open_items = [i for i in board.items if not i.closed and i.status.lower() != "done"]
-    lines, risks = [f"Depuis {local(since, tz).strftime('%H:%M')}."], []
+    clock = lambda t: local(t, tz).strftime("%H:%M")
+    lines, risks = [f"De {clock(since)} à {clock(until)}."], []
     # One section per project, the busiest first, then one list per category.
     projects = {}
     for it in items:
@@ -919,8 +951,7 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
                 lines.append(f"- {category} :")
                 for it in by_category[category]:
                     text = (sentences or {}).get(it["key"]) or it["title"]
-                    lines.append(f"  - [{text}]({it['url']}) — {it['state']}" if it["url"]
-                                 else f"  - {text} — {it['state']}")
+                    lines.append(f"  - {item_line(text, it['url'], it['state'])}")
 
     # Members on an item show beside it; the others go under Équipe.
     team, idle = [], []
@@ -958,6 +989,7 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
     # Lines that close the body, after every section, go here.
     if usage:
         lines += ["", usage()]
+    lines += ["", LEGEND]
     if risks:
         lines = [f"À risque : {' ; '.join(risks)}.", ""] + lines
     return ("AT_RISK" if risks else "ON_TRACK"), "\n".join(lines) + "\n"
@@ -1008,17 +1040,22 @@ class Engine:
 
     def status(self, since=None, until=None, items=False, sentences=None):
         """Posts a status update on what moved since the last one, or prints `unchanged` when nothing did. since and
-        until replay a past window; without since, the window starts at the project's last update, or at the
-        schedule's previous slot when it has none. items prints the window's items as JSON instead of posting, for
-        the scheduler to write their sentences; sentences maps an item's key to its sentence."""
+        until replay a past window, as given; otherwise it runs from the end of the project's last update's window, or
+        the schedule's previous slot when it has none, to the latest slot. items prints the window's items as JSON
+        instead of posting, for the scheduler to write their sentences; sentences maps an item's key to its
+        sentence."""
         if not self.config.status:
             raise Error(f"{self.folder}/config.toml has no [status] table")
-        source, until = self.status_source, until or self.now
+        source, schedule = self.status_source, self.config.status.schedule
+        # The window runs from slot to slot: an update ends at the latest slot, and the next one starts where its
+        # header says it ended, so consecutive updates chain, a late catch-up post included.
+        until = until or latest_slot(schedule, self.now, self.tz) or self.now
         board = source.board()
+        if since is None and board.last_update:
+            since = (previous_end(board, self.tz) or latest_slot(schedule, board.last_update, self.tz)
+                     or board.last_update)
         if since is None:
-            since = board.last_update
-        if since is None:
-            slot = latest_slot(self.config.status.schedule, until - datetime.timedelta(minutes=1), self.tz)
+            slot = latest_slot(schedule, until - datetime.timedelta(minutes=1), self.tz)
             since = slot or until - datetime.timedelta(minutes=30)
         if items:
             found = worked_items(board, since, until, self.config.assignee, self.config.status.names)
@@ -1199,8 +1236,9 @@ def build_parser():
     p.add_argument("--unsure", action="store_true", help="label the ticket to-triage")
     p.add_argument("--dry-run", action="store_true", help="print the writes instead of doing them")
     p = sub.add_parser("status", help="post a status update on the [status] project, unless nothing moved")
-    p.add_argument("--since", type=parse_instant, help="start of the window, ISO 8601 (default: the last update)")
-    p.add_argument("--until", type=parse_instant, help="end of the window, ISO 8601 (default: now)")
+    p.add_argument("--since", type=parse_instant,
+                   help="start of the window, ISO 8601 (default: where the last update ended)")
+    p.add_argument("--until", type=parse_instant, help="end of the window, ISO 8601 (default: the latest slot)")
     p.add_argument("--items", action="store_true", help="print the items the update would list, as JSON, and post nothing")
     p.add_argument("--sentences", type=pathlib.Path, metavar="FILE",
                    help="JSON object: item key to the sentence that replaces its title")

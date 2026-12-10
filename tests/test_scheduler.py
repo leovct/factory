@@ -287,7 +287,7 @@ class EngineTests(unittest.TestCase):
         (self.folder / "deploy.md").write_text(CHECK.replace("sh probe.sh", "cat out; exit $(cat code)"))
         self.tracker = FakeTracker()
         self.state = scheduler.State(self.root / "state.json")
-        self.now = paris(2026, 12, 9, 9, 0)
+        self.now = paris(2026, 12, 9, 9, 17, 30)    # just after the 08:17 UTC slot, as when `due` fires
 
     def engine(self, dry_run=False):
         self.out = io.StringIO()
@@ -777,12 +777,14 @@ def item(ref, status, agent=None, review=None, closed_at=None, updated="2026-12-
 class FakeStatus:
     """The status source in memory: a board, members, and the posts it gets."""
 
-    def __init__(self, items=(), last_update=None, members=(), usage=None):
+    def __init__(self, items=(), last_update=None, members=(), usage=None, last_body=None):
         self.items, self.last_update, self.member_rows, self.usage_data = list(items), last_update, list(members), usage
+        self.last_body = last_body
         self.posts = []
 
     def board(self):
-        return scheduler.Board("P1", "https://github.com/users/o/projects/8", self.last_update, self.items)
+        return scheduler.Board("P1", "https://github.com/users/o/projects/8", self.last_update, self.items,
+                               last_body=self.last_body)
 
     def members(self):
         return self.member_rows
@@ -805,7 +807,7 @@ class StatusTests(unittest.TestCase):
         (self.folder / "config.toml").write_text(STATUS_CONFIG)
         (self.folder / "deploy.md").write_text(CHECK)
         self.state = scheduler.State(self.root / "state.json")
-        self.now = paris(2026, 12, 9, 9, 0)
+        self.now = paris(2026, 12, 9, 9, 17, 30)    # just after the 08:17 UTC slot, as when `due` fires
         self.since, self.until = utc(2026, 12, 9, 7, 47), utc(2026, 12, 9, 8, 17)
 
     def engine(self, source, dry_run=False):
@@ -907,12 +909,12 @@ class StatusTests(unittest.TestCase):
         found = scheduler.worked_items(board, self.since, self.until, "ada", {"ada": "Ada"})
         self.assertEqual([(f["key"].rsplit("/", 1)[1], f["project"], f["category"], f["state"], f["title"])
                           for f in found], [
-            ("1", "app", "Fonctionnalités", "en cours", "add a search bar"),
-            ("2", "app", "Correctifs", "en relecture", "keep the cart on reload"),
+            ("1", "app", "Fonctionnalités", "en cours d'implémentation", "add a search bar"),
+            ("2", "app", "Correctifs", "en revue", "keep the cart on reload"),
             ("3", "app", "Améliorations", "en attente de Ada", "explain the setup"),
             ("4", "app", "Améliorations", "en attente de Bob B", "no label here"),
-            ("5", "app", "Améliorations", "en surveillance", "run the tests twice"),
-            ("6", "app", "Correctifs", "terminé", "x"),
+            ("5", "app", "Améliorations", "en cours d'implémentation", "run the tests twice"),
+            ("6", "app", "Correctifs", "mergé", "x"),
             ("8", "lib", "Améliorations", "blocked", "y"),
         ])
         self.assertEqual(found[0]["key"], found[0]["url"])
@@ -934,25 +936,27 @@ class StatusTests(unittest.TestCase):
         status, body = self.compose(items, members, sentences=sentences)
         self.assertEqual(status, "ON_TRACK")
         self.assertEqual(body, "\n".join([
-            "Depuis 08:47.",
+            "De 08:47 à 09:17.",
             "",
             "### app",
             "- Fonctionnalités :",
-            f"  - [Les clients peuvent chercher un produit par son nom.]({url('app', 1)}) — en cours",
+            f"  - 🟠 [Les clients peuvent chercher un produit par son nom.]({url('app', 1)})",
             "- Correctifs :",
-            f"  - [keep the cart on reload]({url('app', 2)}) — en relecture",
+            f"  - 🔵 [keep the cart on reload]({url('app', 2)})",
             "- Améliorations :",
-            f"  - [split the cart module]({url('app', 3)}) — terminé",
+            f"  - 🟢 [split the cart module]({url('app', 3)})",
             "",
             "### lib",
             "- Améliorations :",
-            f"  - [bump the parser]({url('lib', 5)}) — en cours",
+            f"  - 🟠 [bump the parser]({url('lib', 5)})",
             "",
             "### Équipe",
             "- dev-4, au travail : hors board",
             "- Libres : dev-3",
+            "",
+            "🟢 mergé · 🔵 en revue · 🟠 en cours d'implémentation · 🟣 en attente",
         ]) + "\n")
-        for jargon in ("#", "feat", "fix:", "In Progress", "Poussé", "Fermé"):
+        for jargon in ("#", "feat", "fix:", "In Progress", "Poussé", "Fermé", "dev-1", "dev-2", "rev"):
             self.assertNotIn(jargon, body.replace("https://github.com", "").split("### Équipe")[0].replace(
                 "### ", ""), jargon)
 
@@ -965,7 +969,7 @@ class StatusTests(unittest.TestCase):
         _, body = self.compose(items, [("dev-1", "lead-dev", "working"), ("dev-2", "lead-dev", "done")])
         sections = [line for line in body.splitlines() if line.startswith("### ")]
         self.assertEqual(sections, ["### web", "### Hors dépôt", "### app"], "most items first, name breaks ties")
-        self.assertIn("### Hors dépôt\n- Améliorations :\n  - note — en cours\n", body, "a draft has no link")
+        self.assertIn("### Hors dépôt\n- Améliorations :\n  - 🟠 note\n", body, "a draft has no link")
         self.assertNotIn("### Équipe", body, "no Équipe section when every member has an item")
 
     def test_waiting_names(self):
@@ -996,24 +1000,74 @@ class StatusTests(unittest.TestCase):
             with self.subTest(name=name):
                 status, body = self.compose(items, members)
                 self.assertEqual(status, "AT_RISK")
-                self.assertTrue(body.startswith(f"À risque : {risk}.\n\nDepuis 08:47.\n"), body)
+                self.assertTrue(body.startswith(f"À risque : {risk}.\n\nDe 08:47 à 09:17.\n"), body)
                 if section:
                     self.assertIn(section, body)
 
+    def test_item_lines(self):
+        url = "https://github.com/o/app/issues/1"
+        for state, line in (("mergé", f"🟢 [x]({url})"), ("en revue", f"🔵 [x]({url})"),
+                            ("en cours d'implémentation", f"🟠 [x]({url})"),
+                            ("en attente de Ada", f"🟣 [x]({url}) en attente de Ada"),
+                            ("en attente", f"🟣 [x]({url}) en attente"),
+                            ("blocked", f"[x]({url}) — blocked")):    # a Status the legend does not know
+            with self.subTest(state=state):
+                self.assertEqual(scheduler.item_line("x", url, state), line)
+        self.assertEqual(scheduler.item_line("note", None, "en revue"), "🔵 note", "a draft has no link")
+
     def test_window(self):
         moved = item("app#1", "In Progress", updated="2026-12-09T07:48:00Z")
-        for last, since, until, start in (
-                (utc(2026, 12, 9, 7, 30), None, None, "08:30"),     # from the last update
-                (None, None, None, "08:47"),                        # from the previous slot without one
-                (utc(2026, 12, 9, 7, 30), utc(2026, 12, 9, 7, 0), utc(2026, 12, 9, 7, 50), "08:00")):    # a replay
-            with self.subTest(start=start):
+        for last, since, until, header in (
+                (utc(2026, 12, 9, 7, 47, 40), None, None, "De 08:47 à 09:17."),    # the last post, on its slot
+                (None, None, None, "De 08:47 à 09:17."),                         # the previous slot without one
+                (utc(2026, 12, 9, 7, 30), utc(2026, 12, 9, 7, 0), utc(2026, 12, 9, 7, 50), "De 08:00 à 08:50.")):
+            with self.subTest(header=header, since=since):
                 source = FakeStatus([moved], last_update=last)
                 self.engine(source).status(since=since, until=until)
                 self.assertEqual(len(source.posts), 1)
-                self.assertIn(f"Depuis {start}.", source.posts[0][1])
-        source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 50))
+                self.assertTrue(source.posts[0][1].startswith(header + "\n"), source.posts[0][1])
+        source = FakeStatus([item("app#1", "In Progress", updated="2026-12-09T07:46:00Z")],
+                            last_update=utc(2026, 12, 9, 7, 47, 40))
         self.engine(source).status()
-        self.assertEqual(source.posts, [], "a card moved before the last update")
+        self.assertEqual(source.posts, [], "a card moved in the previous update's window")
+
+    def test_a_post_past_the_slot_skips_none(self):
+        """An update computed just before the 08:47 slot ends at 08:17 even when GitHub stamps it 08:47:01."""
+        moved = item("app#1", "In review", updated="2026-12-09T07:30:00Z")    # 08:30 Paris, after 08:17
+        for body in ("De 07:47 à 08:17.\n", "À risque : 1 attend Ada.\n\nDe 07:47 à 08:17.\n"):
+            with self.subTest(body=body):
+                source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 47, 1), last_body=body)
+                self.engine(source).status()
+                self.assertTrue(source.posts[0][1].startswith("De 08:17 à 09:17.\n"), source.posts[0][1])
+        source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 47, 1), last_body="posted by hand")
+        self.engine(source).status()
+        self.assertEqual(source.posts, [], "without the header, the slot of its post: 08:47")
+        board = scheduler.Board("P1", "", utc(2026, 12, 9, 0, 5), [], last_body="De 00:30 à 01:00.\n")
+        self.assertEqual(scheduler.previous_end(board, PARIS), utc(2026, 12, 9, 0, 0), "a window ending at midnight")
+        board.last_body = "De 23:30 à 23:59.\n"
+        self.assertEqual(scheduler.previous_end(board, PARIS), utc(2026, 12, 8, 22, 59), "the day before")
+
+    def test_consecutive_updates_chain(self):
+        """Each update starts at the slot the previous one ended on, a late catch-up post after a resync included."""
+        a = item("app#1", "In review", updated="2026-12-09T08:00:00Z", title="a")
+        b = item("app#2", "In review", updated="2026-12-09T08:17:45Z", title="b")    # after the slot, before its post
+        c = item("app#3", "In review", updated="2026-12-09T09:00:00Z", title="c")    # before the catch-up's post
+        source = FakeStatus([a, b, c], last_update=utc(2026, 12, 9, 7, 47, 40))
+        for now, header, listed in (
+                (utc(2026, 12, 9, 8, 17, 30), "De 08:47 à 09:17.", "a"),
+                (utc(2026, 12, 9, 9, 5), "De 09:17 à 09:47.", "b"),     # catch-up: the 09:47 slot, posted at 10:05
+                (utc(2026, 12, 9, 9, 6), None, None),                   # the same slot again, after a second resync
+                (utc(2026, 12, 9, 9, 17, 20), "De 09:47 à 10:17.", "c")):
+            with self.subTest(now=now):
+                self.now, posts = now, len(source.posts)
+                self.engine(source).status()
+                if header is None:
+                    self.assertEqual(len(source.posts), posts, "an empty window posts nothing")
+                    continue
+                body = source.posts[-1][1]
+                self.assertTrue(body.startswith(header + "\n"), body)
+                self.assertEqual([t for t in "abc" if f"[{t}](" in body], [listed], "each item in one window only")
+                source.last_update, source.last_body = now + datetime.timedelta(seconds=3), body
 
     def test_items_then_sentences(self):
         at = "2026-12-09T07:55:00Z"
@@ -1029,11 +1083,11 @@ class StatusTests(unittest.TestCase):
         path.write_text(json.dumps({found[0]["key"]: "On peut chercher\n un produit.", "gone": "x"}))
         e = self.engine(source)
         e.status(sentences=scheduler.load_sentences(path))
-        self.assertIn("  - [On peut chercher un produit.](https://github.com/o/app/issues/1) — en cours\n",
+        self.assertIn("  - 🟠 [On peut chercher un produit.](https://github.com/o/app/issues/1)\n",
                       source.posts[0][1], "one line, whatever the file's spacing")
         path.write_text(json.dumps({found[0]["key"]: " \n"}))
         self.engine(source).status(sentences=scheduler.load_sentences(path))
-        self.assertIn("  - [add search](https://github.com/o/app/issues/1) — en cours\n", source.posts[1][1],
+        self.assertIn("  - 🟠 [add search](https://github.com/o/app/issues/1)\n", source.posts[1][1],
                       "an empty sentence falls back to the title")
         self.assertEqual(self.out.getvalue(), "posted\tON_TRACK\n")
         for text in ("[]", '{"k": 1}', "{"):
@@ -1074,7 +1128,8 @@ class StatusTests(unittest.TestCase):
             with self.subTest(line=line):
                 source = FakeStatus([moved], last_update=self.since, usage=usage)
                 self.engine(source).status()
-                self.assertEqual(source.posts[0][1].splitlines()[-2:], ["", line])
+                self.assertEqual(source.posts[0][1].splitlines()[-4:], ["", line, "", scheduler.LEGEND],
+                                 "the legend comes last")
         source = FakeStatus([], last_update=self.since, usage=USAGE)
         source.usage = lambda: self.fail("a silent slot reads no token")
         self.engine(source).status()
@@ -1186,14 +1241,14 @@ class GhStatusTests(unittest.TestCase):
             "id": "P1", "url": "https://github.com/users/o/projects/8", "statusUpdates": {"nodes": updates},
             "items": {"pageInfo": {"hasNextPage": more, "endCursor": "c1"}, "nodes": nodes}}}}})
         calls, run, source = self.source([
-            page([node(1, **issue)], True, [{"createdAt": "2026-12-09T07:47:00Z"}]),
+            page([node(1, **issue)], True, [{"createdAt": "2026-12-09T07:47:00Z", "body": "De 08:17 à 08:47.\n"}]),
             page([node(2, **dict(issue, repository={"nameWithOwner": "x/lib"}, number=4)), node(3, title="draft"),
                   node(4, title="fix: deploy: red", body="<!-- watch-key: deploy/ci -->\nfailed")], False, [])])
         with run:
             board = source.board()
         self.assertEqual(len(calls), 2)
         self.assertIn("after=c1", calls[1])
-        self.assertEqual(board.last_update, utc(2026, 12, 9, 7, 47))
+        self.assertEqual((board.last_update, board.last_body), (utc(2026, 12, 9, 7, 47), "De 08:17 à 08:47.\n"))
         self.assertEqual([i.ref for i in board.items], ["app#3", "x/lib#4", "draft", "fix: deploy: red"])
         self.assertEqual((board.items[0].labels, board.items[0].assignees, board.items[0].agent),
                          (["watch"], ["ada", "bob"], "dev"))
