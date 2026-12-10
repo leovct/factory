@@ -174,6 +174,7 @@ With a `[status]` table, the scheduler also posts the team's state on a GitHub p
   - `Équipe`: members of `factory.py status`, but the operator and the scheduler, with no open item (`Agent`, or `Review by` with Status `In review`): one working is `hors board`; idle ones share a `Libres` line. Left out when empty.
   - `Attend <name>`, one per person: open items in `Waiting`, or assigned to `assignee` outside `Idea`, under each of their assignees (a `Waiting` item without one under `assignee`). The name is the login's entry in `names`, else its GitHub profile name, else the login.
   - `Checks rouges`: open items labelled `watch`.
+  - Last, the `Usage Claude` line: the spend cap `/usage` shows, e.g. `Usage Claude : 62 % du mois (1 551 $ / 2 500 $), remise à zéro le 1er janvier`. It is read from `GET https://api.anthropic.com/api/oauth/usage`, the endpoint `/usage` uses, which is undocumented, with the access token of the Claude Code login (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `.credentials.json`). The token is read at each run and never kept or logged; only `extra_usage` and `limits` are kept. A missing file, an expired token, a timeout (10 s) or an odd answer shows `inconnu`, and never stops the update.
 - Status: `AT_RISK` when a member is blocked, an item waits on someone or a check is red, with a first line naming why; `ON_TRACK` otherwise.
 
 Cost: one project query per 100 items (about 3 GraphQL points) per run, so two for an update with sentences. Only the configured project is read: what no item of it links stays out of the update.
