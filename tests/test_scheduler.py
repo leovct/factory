@@ -633,6 +633,19 @@ class CommandLineTests(unittest.TestCase):
         code, _, err = self.main("file", "deploy", "deploy", "real failure")
         self.assertEqual((code, err), (1, "scheduler: deploy/deploy is not a new finding of the last `check deploy`\n"))
 
+    def test_a_real_run_after_a_dry_run_makes_its_scratch_stale(self):
+        probe = self.root / "probe.sh"
+        probe.write_text("printf 'deploy\\tdeploy failed\\thttps://ci/1\\n'; exit 1\n")
+        gh_reads = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "[]", "")
+        with patch.object(scheduler.subprocess, "run", side_effect=gh_reads):
+            self.assertEqual(self.main("check", "deploy", "--dry-run")[0], 0)
+            probe.write_text("exit 0\n")
+            self.assertEqual(self.main("check", "deploy")[0::2], (0, ""))
+            scratch = scheduler.state_path("o/r").with_name("r.dry-run.json")
+            os.utime(scratch, ns=(1, 1))    # older than the real state, whatever the clock's resolution
+            code, _, err = self.main("file", "deploy", "deploy", "real failure", "--dry-run")
+        self.assertEqual((code, err), (1, "scheduler: deploy/deploy is not a new finding of the last `check deploy`\n"))
+
     def test_script_runs(self):
         p = subprocess.run([sys.executable, str(SCRIPT), "--dir", "checks", "crons"], capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "47 8 * * 1-5\n", ""))

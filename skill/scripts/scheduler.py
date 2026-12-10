@@ -284,9 +284,11 @@ class State:
 
 def dry_state(path, command):
     """The state a dry run works on: `check` starts from the real state, `file` and `noise` from the last dry run's,
-    so a dry `file` finds the `new` findings of a dry `check`. It is saved to a scratch file, never to the real one."""
+    so a dry `file` finds the `new` findings of a dry `check`. It is saved to a scratch file, never to the real one.
+    A scratch older than the real state is stale: a real run came after the dry one."""
     scratch = path.with_name(path.stem + ".dry-run.json")
-    state = State(scratch if command != "check" and scratch.exists() else path)
+    fresh = scratch.exists() and (not path.exists() or scratch.stat().st_mtime_ns > path.stat().st_mtime_ns)
+    state = State(scratch if command != "check" and fresh else path)
     state.path, state.scratch = path, scratch
     return state
 
