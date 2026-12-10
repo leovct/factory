@@ -553,8 +553,10 @@ class GhTrackerTests(unittest.TestCase):
 
     def test_create_with_labels_and_project(self):
         outputs = [json.dumps([{"name": "watch"}]), "", "", "https://github.com/o/r/issues/7\n",
-                   json.dumps({"id": "ITEM"}), json.dumps({"id": "PROJ"}),
-                   json.dumps({"fields": [{"id": "F", "name": "Status", "options": [{"id": "T", "name": "Todo"}]}]}),
+                   json.dumps({"id": "ITEM"}),
+                   json.dumps({"data": {"repositoryOwner": {"projectV2": {
+                       "id": "PROJ", "field": {"id": "F", "options": [{"id": "I", "name": "Idea"},
+                                                                     {"id": "T", "name": "Todo"}]}}}}}),
                    ""]
         calls, run = self.gh(outputs)
         t = scheduler.GhTracker(scheduler.Config("o/r", "o/8", "ada"))
@@ -567,8 +569,20 @@ class GhTrackerTests(unittest.TestCase):
             ["label", "create", "watch:deploy", "-R", "o/r"], ["label", "create", "to-triage", "-R", "o/r"],
             ["issue", "create", "-R", "o/r", "--title", "fix: x", "--body", "body", "--label", "watch", "--label",
              "watch:deploy", "--assignee", "ada"]])
-        self.assertEqual(calls[-1], ["project", "item-edit", "--id", "ITEM", "--project-id", "PROJ", "--field-id",
-                                     "F", "--single-select-option-id", "T"])
+        self.assertEqual(calls[-3:], [
+            ["project", "item-add", "8", "--owner", "o", "--url", url, "--format", "json"],
+            ["api", "graphql", "-f", f"query={scheduler.PROJECT_STATUS_QUERY}", "-f", "owner=o", "-F", "number=8"],
+            ["project", "item-edit", "--id", "ITEM", "--project-id", "PROJ", "--field-id", "F",
+             "--single-select-option-id", "T"]])
+        self.assertFalse([c for c in calls if c[:2] in (["project", "view"], ["project", "field-list"])])
+
+    def test_project_without_todo_is_an_error(self):
+        for project in ({"id": "PROJ", "field": None}, {"id": "PROJ", "field": {"id": "F", "options": []}}, None):
+            outputs = [json.dumps({"id": "ITEM"}), json.dumps({"data": {"repositoryOwner": {"projectV2": project}}})]
+            calls, run = self.gh(outputs)
+            with run, self.assertRaisesRegex(scheduler.Error, "no Status field with a Todo option; u7 was added"):
+                scheduler.GhTracker(scheduler.Config("o/r", "o/8", "ada")).add_to_project("u7")
+            self.assertEqual(len(calls), 2)
 
     def test_gh_failure_is_an_error(self):
         with patch.object(scheduler.subprocess, "run",

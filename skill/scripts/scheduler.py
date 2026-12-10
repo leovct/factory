@@ -356,6 +356,11 @@ class Ticket:
     held: bool    # an assignee, or a project Status of In Progress
 
 
+PROJECT_STATUS_QUERY = ("query($owner: String!, $number: Int!) { repositoryOwner(login: $owner) { ... on ProjectV2Owner {"
+                        " projectV2(number: $number) { id field(name: \"Status\") {"
+                        " ... on ProjectV2SingleSelectField { id options { id name } } } } } } }")
+
+
 class GhTracker:
     """GitHub issues through `gh`. Reads always run; with dry_run, writes are printed instead."""
 
@@ -427,10 +432,13 @@ class GhTracker:
             print(f"would add {url} to project {self.config.project} with Status Todo", file=self.out)
             return
         item = json.loads(self.gh("project", "item-add", number, "--owner", owner, "--url", url, "--format", "json"))
-        project = json.loads(self.gh("project", "view", number, "--owner", owner, "--format", "json"))
-        fields = json.loads(self.gh("project", "field-list", number, "--owner", owner, "--format", "json"))
-        status = next((f for f in fields.get("fields", []) if f.get("name") == "Status"), None)
-        todo = next((o for o in (status or {}).get("options", []) if o.get("name") == "Todo"), None)
+        # `gh project view` and `field-list` cost about 100 GraphQL points each (field-list also fetches every
+        # item's field values); this query costs 1.
+        data = json.loads(self.gh("api", "graphql", "-f", f"query={PROJECT_STATUS_QUERY}", "-f", f"owner={owner}",
+                                  "-F", f"number={number}"))
+        project = ((data.get("data") or {}).get("repositoryOwner") or {}).get("projectV2") or {}
+        status = project.get("field") or {}
+        todo = next((o for o in status.get("options", []) if o.get("name") == "Todo"), None)
         if todo is None:
             raise Error(f"project {self.config.project} has no Status field with a Todo option; {url} was added")
         self.gh("project", "item-edit", "--id", item["id"], "--project-id", project["id"], "--field-id",
