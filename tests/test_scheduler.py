@@ -907,7 +907,7 @@ class StatusTests(unittest.TestCase):
         found = scheduler.worked_items(board, self.since, self.until, "ada", {"ada": "Ada"})
         self.assertEqual([(f["key"].rsplit("/", 1)[1], f["project"], f["category"], f["state"], f["title"])
                           for f in found], [
-            ("1", "app", "Fonctionnalités", "en cours, dev-1", "add a search bar"),
+            ("1", "app", "Fonctionnalités", "en cours", "add a search bar"),
             ("2", "app", "Correctifs", "en relecture", "keep the cart on reload"),
             ("3", "app", "Améliorations", "en attente de Ada", "explain the setup"),
             ("4", "app", "Améliorations", "en attente de Bob B", "no label here"),
@@ -938,7 +938,7 @@ class StatusTests(unittest.TestCase):
             "",
             "### app",
             "- Fonctionnalités :",
-            f"  - [Les clients peuvent chercher un produit par son nom.]({url('app', 1)}) — en cours, dev-1",
+            f"  - [Les clients peuvent chercher un produit par son nom.]({url('app', 1)}) — en cours",
             "- Correctifs :",
             f"  - [keep the cart on reload]({url('app', 2)}) — en relecture",
             "- Améliorations :",
@@ -946,7 +946,7 @@ class StatusTests(unittest.TestCase):
             "",
             "### lib",
             "- Améliorations :",
-            f"  - [bump the parser]({url('lib', 5)}) — en cours, dev-2",
+            f"  - [bump the parser]({url('lib', 5)}) — en cours",
             "",
             "### Équipe",
             "- dev-4, au travail : hors board",
@@ -965,7 +965,7 @@ class StatusTests(unittest.TestCase):
         _, body = self.compose(items, [("dev-1", "lead-dev", "working"), ("dev-2", "lead-dev", "done")])
         sections = [line for line in body.splitlines() if line.startswith("### ")]
         self.assertEqual(sections, ["### web", "### Hors dépôt", "### app"], "most items first, name breaks ties")
-        self.assertIn("### Hors dépôt\n- Améliorations :\n  - note — en cours, dev-1\n", body, "a draft has no link")
+        self.assertIn("### Hors dépôt\n- Améliorations :\n  - note — en cours\n", body, "a draft has no link")
         self.assertNotIn("### Équipe", body, "no Équipe section when every member has an item")
 
     def test_waiting_names(self):
@@ -1029,8 +1029,12 @@ class StatusTests(unittest.TestCase):
         path.write_text(json.dumps({found[0]["key"]: "On peut chercher\n un produit.", "gone": "x"}))
         e = self.engine(source)
         e.status(sentences=scheduler.load_sentences(path))
-        self.assertIn("  - [On peut chercher un produit.](https://github.com/o/app/issues/1) — en cours, dev\n",
+        self.assertIn("  - [On peut chercher un produit.](https://github.com/o/app/issues/1) — en cours\n",
                       source.posts[0][1], "one line, whatever the file's spacing")
+        path.write_text(json.dumps({found[0]["key"]: " \n"}))
+        self.engine(source).status(sentences=scheduler.load_sentences(path))
+        self.assertIn("  - [add search](https://github.com/o/app/issues/1) — en cours\n", source.posts[1][1],
+                      "an empty sentence falls back to the title")
         self.assertEqual(self.out.getvalue(), "posted\tON_TRACK\n")
         for text in ("[]", '{"k": 1}', "{"):
             path.write_text(text)
@@ -1232,6 +1236,10 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.main("due")[0::2], (1, "scheduler: bad.md: schedule is required\n"))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.main("noise", "--list", "deploy")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            scheduler.main(["--dir", "checks", "status", "--items", "--sentences", "s.json"])
+        self.assertIn("--items and --sentences do not go together", err.getvalue())
 
     def test_dry_run_file_follows_a_dry_run_check(self):
         # A dry `check` did not keep its `new` findings, so a dry `file` refused them (leovct/agents#11).
