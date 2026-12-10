@@ -949,10 +949,11 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
         lines += ["", f"### {label}"]
         for category in CATEGORIES:
             if category in by_category:
-                lines.append(f"- {category} :")
+                # The blank line keeps Markdown from folding the category into the previous list's last item.
+                lines += ["", f"{category} :"]
                 for it in by_category[category]:
                     text = (sentences or {}).get(it["key"]) or it["title"]
-                    lines.append(f"  - {item_line(text, it['url'], it['state'])}")
+                    lines.append(f"- {item_line(text, it['url'], it['state'])}")
 
     # Members on an item show beside it; the others go under Équipe.
     team, idle = [], []

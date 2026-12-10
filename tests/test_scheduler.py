@@ -943,16 +943,20 @@ class StatusTests(unittest.TestCase):
             "De 08:47 à 09:17.",
             "",
             "### app",
-            "- Fonctionnalités :",
-            f"  - 🟠 [Les clients peuvent chercher un produit par son nom.]({url('app', 1)})",
-            "- Correctifs :",
-            f"  - 🔵 [keep the cart on reload]({url('app', 2)})",
-            "- Améliorations :",
-            f"  - 🟢 [split the cart module]({url('app', 3)})",
+            "",
+            "Fonctionnalités :",
+            f"- 🟠 [Les clients peuvent chercher un produit par son nom.]({url('app', 1)})",
+            "",
+            "Correctifs :",
+            f"- 🔵 [keep the cart on reload]({url('app', 2)})",
+            "",
+            "Améliorations :",
+            f"- 🟢 [split the cart module]({url('app', 3)})",
             "",
             "### lib",
-            "- Améliorations :",
-            f"  - 🟠 [bump the parser]({url('lib', 5)})",
+            "",
+            "Améliorations :",
+            f"- 🟠 [bump the parser]({url('lib', 5)})",
             "",
             "### Équipe",
             "- dev-4, au travail : hors board",
@@ -973,7 +977,7 @@ class StatusTests(unittest.TestCase):
         _, body = self.compose(items, [("dev-1", "lead-dev", "working"), ("dev-2", "lead-dev", "done")])
         sections = [line for line in body.splitlines() if line.startswith("### ")]
         self.assertEqual(sections, ["### web", "### Hors dépôt", "### app"], "most items first, name breaks ties")
-        self.assertIn("### Hors dépôt\n- Améliorations :\n  - 🟠 note\n", body, "a draft has no link")
+        self.assertIn("### Hors dépôt\n\nAméliorations :\n- 🟠 note\n", body, "a draft has no link")
         self.assertNotIn("### Équipe", body, "no Équipe section when every member has an item")
 
     def test_waiting_names(self):
@@ -1087,7 +1091,7 @@ class StatusTests(unittest.TestCase):
         path.write_text(json.dumps({found[0]["key"]: "On peut chercher\n un produit.", "gone": "x"}))
         e = self.engine(source)
         e.status(sentences=scheduler.load_sentences(path))
-        self.assertIn("  - 🟠 [On peut chercher un produit.](https://github.com/o/app/issues/1)\n",
+        self.assertIn("\n- 🟠 [On peut chercher un produit.](https://github.com/o/app/issues/1)\n",
                       source.posts[0][1], "one line, whatever the file's spacing")
         self.assertEqual(self.out.getvalue(), "posted\tON_TRACK\n")
         (self.root / "state.json").unlink()
@@ -1100,7 +1104,7 @@ class StatusTests(unittest.TestCase):
             self.assertFalse((self.root / "state.json").exists(), "the next due lists the update again")
         self.state = scheduler.dry_state(self.root / "state.json", "status")
         self.engine(source, dry_run=True).status(sentences=scheduler.load_sentences(path))
-        self.assertIn("  - 🟠 [add search](https://github.com/o/app/issues/1)\n", source.posts[1][1],
+        self.assertIn("\n- 🟠 [add search](https://github.com/o/app/issues/1)\n", source.posts[1][1],
                       "a dry run previews the title in its place")
         for text in ("[]", '{"k": 1}', "{"):
             path.write_text(text)
