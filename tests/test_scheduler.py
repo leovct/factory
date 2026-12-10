@@ -1028,6 +1028,10 @@ class StatusTests(unittest.TestCase):
         e.status(sentences=scheduler.load_sentences(path))
         self.assertIn("  - [On peut chercher un produit.](https://github.com/o/app/issues/1) — en cours\n",
                       source.posts[0][1], "one line, whatever the file's spacing")
+        path.write_text(json.dumps({found[0]["key"]: " \n"}))
+        self.engine(source).status(sentences=scheduler.load_sentences(path))
+        self.assertIn("  - [add search](https://github.com/o/app/issues/1) — en cours\n", source.posts[1][1],
+                      "an empty sentence falls back to the title")
         self.assertEqual(self.out.getvalue(), "posted\tON_TRACK\n")
         for text in ("[]", '{"k": 1}', "{"):
             path.write_text(text)
@@ -1132,6 +1136,10 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(self.main("due")[0::2], (1, "scheduler: bad.md: schedule is required\n"))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.main("noise", "--list", "deploy")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            scheduler.main(["--dir", "checks", "status", "--items", "--sentences", "s.json"])
+        self.assertIn("--items and --sentences do not go together", err.getvalue())
 
     def test_dry_run_file_follows_a_dry_run_check(self):
         # A dry `check` did not keep its `new` findings, so a dry `file` refused them (leovct/agents#11).
