@@ -610,6 +610,20 @@ by = "unit"
 test = "ConfigTests.test_a_project_without_its_files_is_told_to_run_setup"
 
 [[check]]
+id = "QA-112"
+rule = "A fresh setup lists the installed harnesses and then probes the chosen ones, in that order, even when the owner named a harness beforehand; naming one skips only the question."
+source = "#361 trial on 3c71b48: told \"Use Codex for every member\", a Codex operator on gpt-6.2-sol high ran only harnesses codex"
+by = "unit"
+test = "SkillTextTests.test_fresh_setup_lists_the_installed_harnesses_even_when_one_was_named"
+
+[[check]]
+id = "QA-113"
+rule = "Setup ends at a passing check: the roster question stands alone, a commit has its own question, and up runs only when the owner asks; a bare /factory that ran setup does not go on to up."
+source = "#361 trial on 3c71b48: after one yes to roster and commit together, the same operator ran up and started every member"
+by = "unit"
+test = "SkillTextTests.test_setup_ends_at_a_passing_check_without_a_commit_or_a_launch"
+
+[[check]]
 id = "QA-101"
 rule = "The skill has the operator record an owner's order not to ask them as a tracker item, with its words, item IDs and end, that takes no place among the items in progress, and carry on from that item after compaction, a restart or a bare /factory."
 source = "#350"
@@ -846,7 +860,7 @@ why = "it needs a member's question, an owner-only item and a forced compaction 
 
 [[check]]
 id = "QA-110"
-rule = "A real Codex operator on gpt-6.2-sol at high, and a real Claude Code operator, each run a fresh setup that explains the four choices, asks the UI question, shows a roster and writes nothing before the owner's yes."
-source = "#361"
+rule = "A real Codex operator on gpt-6.2-sol at high, and a real Claude Code operator, each run a fresh setup that explains the four choices, asks the UI question, lists the installed harnesses even when one was named, shows a roster, writes nothing before the owner's yes, and ends without a commit or a launch the owner did not ask for."
+source = "#361; on 3c71b48 Claude Code passed all eight points and Codex missed two (QA-112, QA-113)"
 by = "unexercised"
 why = "a fresh setup needs an owner answering in the operator's pane, which no driver does; the operator runs both by hand on a private core"

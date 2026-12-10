@@ -16406,12 +16406,51 @@ class SkillTextTests(unittest.TestCase):
         self.assertIn("Note the test, lint and type-check commands and one end-to-end check. They go under `## Project`"
                       " in `FACTORY.md` when you write it", steps)
         self.assertIn("8. **Roster.** Show every member in one table: name, role, harness, model, thinking and what it"
-                      " owns in this project. Ask the owner whether to set the team up as shown. When they ask for a"
-                      " change, show the changed table and ask again: a change request is not a yes. Only a yes to the"
-                      " table as shown starts \"Write and validate\".", steps)
+                      " owns in this project. Ask \"Shall I set the team up as shown?\" and nothing else with it. When"
+                      " they ask for a change, show the changed table and ask again: a change request is not a yes. Only"
+                      " a yes to the table as shown starts \"Write and validate\", and it covers writing the files: not"
+                      " a commit, and not starting the team.", steps)
         write = rest.split("\n## Write and validate\n", 1)[1]
         self.assertTrue(write.lstrip().startswith("Run `factory.py init`: in a fresh setup, only after the owner agreed to"
                                                   " the roster in step 8. It writes what is missing"))
+
+    def test_fresh_setup_lists_the_installed_harnesses_even_when_one_was_named(self):
+        """#361, the Codex trial on 3c71b48: told "Use Codex for every member" with the first answer, the operator ran
+        only `harnesses codex`. Naming a harness answers the question, not the list: both commands run, in order."""
+        _, lead, steps, _ = self.fresh_setup()
+        step = next(line for line in steps.splitlines() if line.startswith("5. **Harnesses.**"))
+        said = ["Run both commands, in this order, every time.",
+                'Say "checking which harnesses are installed", then run `factory.py harnesses --list-only`.',
+                "Show the installed harnesses with any missing-harness fixes, and ask which of them the team may use.",
+                "An owner who already named harnesses has answered that question and nothing more: skip the question,"
+                " never the list, which shows them what else is installed and whether the ones they named are.",
+                "Then run `factory.py harnesses NAME ...` with only those names.",
+                "Never run a harness the owner has not chosen."]
+        self.assertEqual(sorted(said, key=step.index), said)
+        self.assertNotIn("reuse a choice the owner already gave", step)
+        self.assertIn("step 5 still runs both of its commands, in order", lead)
+
+    def test_setup_ends_at_a_passing_check_without_a_commit_or_a_launch(self):
+        """#361, the same trial: asked "Should I set up this roster and commit the shared setup files?", and after
+        the yes the operator also ran up and started every member. The guide's last line said "Then run /factory up".
+        The roster question stands alone, a commit has its own question, and up waits for the owner to ask."""
+        setup, _, steps, rest = self.fresh_setup()
+        self.assertIn('Ask "Shall I set the team up as shown?" and nothing else with it.', steps)
+        self.assertIn("and it covers writing the files: not a commit, and not starting the team.", steps)
+        write = rest.split("\n## Write and validate\n", 1)[1].split("\n## ", 1)[0]
+        said = ["Run `factory.py check`.",
+                "Preview with `factory.py brief` and show the result. Setup ends here, at a passing check.",
+                "Then ask whether to commit `FACTORY.md` and `factory.toml.sample`, and commit only on a yes; never"
+                " commit `factory.toml`.",
+                "Setup does not start the team: run `up` only when the owner asks for it.",
+                "Tell the owner that `/factory up` starts it",
+                "Before agy is launched in an untrusted workspace, have the owner [back up agy's trust settings]"]
+        self.assertEqual(sorted(said, key=write.index), said)
+        for text in ("Then run `/factory up`", "when authorized"):
+            self.assertNotIn(text, setup)
+        commands = (factory.SKILL / "SKILL.md").read_text().split("## Commands", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("Bare `/factory` starts setup if either project file is missing, and ends where setup ends, without"
+                      " `up`. Otherwise run `status`.", commands)
 
     def test_template_formation_has_no_active_autonomy_key(self):
         sample = (factory.SKILL / "templates/factory.toml").read_text()
