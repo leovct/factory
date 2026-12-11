@@ -3,7 +3,7 @@
 What this fork changes against its upstream, and why: our commits not in upstream (`git log --oneline --no-merges upstream/master..master`), grouped by change. Any change to the fork updates this file in the same session.
 
 - Upstream: https://github.com/pkieltyka/factory (`master`).
-- Fork: https://github.com/leovct/factory (`master`), cloned at `~/Documents/external/ai/factory`, linked as `skills/factory` in the agents hub.
+- Fork: https://github.com/leovct/factory (`master`).
 
 tldr: the fork adds a scheduler member that runs scheduled checks, files their problems as GitHub project drafts and posts a status update every 30 minutes. It also lets each factory run under its own Claude account and stop itself at a share of that account's usage limit, and shows background shells in `status` and the hc UI. Rules that are only project config stay in the agents hub (`docs/factory.md`, `docs/scheduler.md`), not in the fork.
 
