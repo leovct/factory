@@ -829,8 +829,10 @@ class StatusTests(unittest.TestCase):
 
     def test_config(self):
         status = scheduler.load_config(self.folder).status
-        self.assertEqual((status.project, status.schedule.text, status.names, status.emojis),
-                         ("o/8", "17,47 * * * *", {"ada": "Ada"}, {"app": "🛒"}))
+        self.assertEqual((status.project, status.schedule.text, status.names, status.emojis, status.language),
+                         ("o/8", "17,47 * * * *", {"ada": "Ada"}, {"app": "🛒"}, "fr"))
+        (self.folder / "config.toml").write_text(STATUS_CONFIG + 'language = "en"\n')
+        self.assertEqual(scheduler.load_config(self.folder).status.language, "en")
         self.assertIsNone(scheduler.Config("o/r", None, None).status)
         for text, message in (("[status]\nschedule = \"17 * * * *\"\n", "status.project must be"),
                               ("[status]\nproject = \"o/8\"\n", "status.schedule"),
@@ -842,6 +844,8 @@ class StatusTests(unittest.TestCase):
                                "status.names must be"),
                               ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nemojis = { app = \"\" }\n",
                                "status.emojis must be"),
+                              ("[status]\nproject = \"o/8\"\nschedule = \"17 * * * *\"\nlanguage = \"de\"\n",
+                               "status.language must be one of en, fr"),
                               ("status = \"o/8\"\n", "status must be a table")):
             (self.folder / "config.toml").write_text('tracker = "o/r"\n' + text)
             with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, message):
@@ -877,6 +881,7 @@ class StatusTests(unittest.TestCase):
         at = "2026-12-09T08:00:00Z"
         quiet = [item("app#1", "In Progress", agent="dev"),                  # held, but not touched in the window
                  item("app#2", "Todo", updated=at), item("app#3", "Idea", updated=at),    # triage is no work
+                 item("app#5", "Pile", updated=at), item("app#6", "Reference", updated=at),    # the Work project's
                  item("app#4", "Done", closed_at="2026-12-09T07:00:00Z", updated=at)]     # closed before it
         self.assertIsNone(self.compose(quiet, [("dev", "lead-dev", "working")]))
         self.assertEqual(scheduler.worked_items(self.board(quiet), self.since, self.until), [])
@@ -987,6 +992,99 @@ class StatusTests(unittest.TestCase):
                          "by name, case aside, whatever the item count: web has the most")
         self.assertIn("### Hors dépôt\n\nAméliorations :\n- 🟠 note\n", body, "a draft has no link")
 
+    def test_english_body_by_target_repo(self):
+        """A project with a Target repo field, as the Work project: its items are drafts and PRs of other owners."""
+        at = "2026-12-09T08:00:00Z"
+        draft = lambda title, status, target=None, **kw: scheduler.Item(
+            title, None, title, None, status, kw.get("agent"), None, kw.get("closed_at") is not None,
+            scheduler.parse_gh_time(kw.get("closed_at")), scheduler.parse_gh_time(kw.get("updated", at)),
+            list(kw.get("labels", ())), list(kw.get("assignees", ())), target)
+        pr = scheduler.Item("acme/shop#7", "https://github.com/acme/shop/pull/7", "fix: keep the cart on reload",
+                            "acme/shop", "In review", "dev-2", None, False, None, scheduler.parse_gh_time(at), [], [],
+                            "shop")
+        items = [draft("feat: add a search bar", "In Progress", "shop", agent="dev-1"), pr,
+                 draft("chore: bump the parser", "Done", "parser", closed_at=at),
+                 draft("docs: explain the setup", "Waiting", "parser"),
+                 draft("research: compare two queues", "In Progress", agent="dev-3"),
+                 draft("fix: deploy: red", "Todo", labels=["watch"])]
+        members = [("dev-1", "lead-dev", "blocked"), ("dev-2", "lead-dev", "working")]
+        board = self.board(items, {"ada": "Ada L"})
+        found = scheduler.worked_items(board, self.since, self.until, "ada", lang="en")
+        self.assertEqual([(f["project"], f["category"], f["state"]) for f in found], [
+            ("shop", "Features", "in progress"), ("shop", "Fixes", "in review"), ("parser", "Improvements", "merged"),
+            ("parser", "Improvements", "waiting on Ada L"), ("No repo", "Improvements", "in progress")])
+        sentences = {"feat: add a search bar": "Customers can search a product by name."}
+        status, body = scheduler.compose_status(board, members, self.since, self.until, "ada", None, PARIS,
+                                                sentences, lambda: "Claude usage: unknown", {"shop": "🛒"}, "en")
+        self.assertEqual(status, "AT_RISK")
+        self.assertEqual(body, "\n".join([
+            "At risk: 1 agent blocked; 1 waits on Ada L; 1 red check.",
+            "",
+            "> From 08:47 to 09:17.",
+            "",
+            "---",
+            "",
+            "### No repo",
+            "",
+            "Improvements:",
+            "- 🟠 compare two queues",
+            "",
+            "---",
+            "",
+            "### parser",
+            "",
+            "Improvements:",
+            "- 🟢 bump the parser",
+            "- 🟣 explain the setup waiting on Ada L",
+            "",
+            "---",
+            "",
+            "### 🛒 shop",
+            "",
+            "Features:",
+            "- 🟠 Customers can search a product by name.",
+            "",
+            "Fixes:",
+            "- 🔵 [keep the cart on reload](https://github.com/acme/shop/pull/7)",
+            "",
+            "---",
+            "",
+            "### ⏳ Waiting on Ada L",
+            "- docs: explain the setup — Waiting",
+            "",
+            "---",
+            "",
+            "### 🚨 Red checks",
+            "- fix: deploy: red",
+            "",
+            "---",
+            "",
+            "Claude usage: unknown",
+            "",
+            "🟢 merged · 🔵 in review · 🟠 in progress · 🟣 waiting",
+        ]) + "\n")
+        for french in ("De ", "Attend", "risque", "Correctifs", "Hors dépôt", "mergé", "rouge"):
+            self.assertNotIn(french, body, french)
+        self.assertEqual(scheduler.item_line("x", None, "blocked", "en"), "x — blocked", "a Status the legend lacks")
+        self.assertEqual(scheduler.TEXTS["en"]["waits"](2, "Ada"), "2 wait on Ada")
+        self.assertEqual(scheduler.TEXTS["en"]["blocked"](2), "2 agents blocked")
+        self.assertEqual(scheduler.TEXTS["en"]["red_checks"](2), "2 red checks")
+
+    def test_english_update_chains(self):
+        """The next window starts where an English header says the last one ended, and the engine writes English."""
+        (self.folder / "config.toml").write_text(STATUS_CONFIG + 'language = "en"\n')
+        moved = item("app#1", "In review", updated="2026-12-09T07:30:00Z")
+        source = FakeStatus([moved], last_update=utc(2026, 12, 9, 7, 47, 1), last_body="> From 07:47 to 08:17.\n")
+        self.engine(source).status(sentences=source.sentences())
+        self.assertTrue(source.posts[0][1].startswith("> From 08:17 to 09:17.\n"), source.posts[0][1])
+        self.assertTrue(source.posts[0][1].endswith("\nClaude usage: unknown\n\n" + scheduler.legend("en") + "\n"))
+        board = scheduler.Board("P1", "", utc(2026, 12, 9, 0, 5), [], last_body="At risk: x.\n\n> From 00:30 to 01:00.\n")
+        self.assertEqual(scheduler.previous_end(board, PARIS), utc(2026, 12, 9, 0, 0))
+        e = self.engine(FakeStatus([item("app#1", "In review", updated="2026-12-09T07:55:00Z")],
+                                   last_update=self.since))
+        e.status(items=True)
+        self.assertEqual(json.loads(self.out.getvalue())[0]["state"], "in review")
+
     def test_waiting_names(self):
         moved = item("app#1", "In Progress", updated="2026-12-09T08:00:00Z")
         items = [moved, item("app#2", "Waiting", assignees=["ada"]), item("app#3", "Waiting", assignees=["bob"]),
@@ -1006,7 +1104,8 @@ class StatusTests(unittest.TestCase):
             "blocked": ([moved], [("dev", "lead-dev", "blocked")], "1 agent bloqué", None),
             "waiting": ([moved, item("app#2", "Waiting")], [], "1 attend ada", "### ⏳ Attend ada"),
             "assigned": ([moved, item("app#2", "Todo", assignees=["ada"]),
-                          item("app#3", "Idea", assignees=["ada"])], [], "1 attend ada", "### ⏳ Attend ada"),
+                          item("app#3", "Idea", assignees=["ada"]), item("app#6", "Reference", assignees=["ada"])],
+                         [], "1 attend ada", "### ⏳ Attend ada"),
             "red check": ([moved, item("agents#4", "Todo", labels=["watch"]),
                            item("agents#5", "Done", labels=["watch"], closed_at="2026-12-09T06:00:00Z")], [],
                           "1 check rouge", "### 🚨 Checks rouges"),
@@ -1239,6 +1338,19 @@ class UsageTests(unittest.TestCase):
             with self.subTest(line):
                 self.assertEqual(scheduler.usage_line(data, self.now, PARIS), f"Usage Claude : {line}")
 
+    def test_english_line(self):
+        cap = lambda **extra: {"extra_usage": dict(USAGE["extra_usage"], **extra)}
+        for data, line in (
+                (USAGE, "62% of the month ($1,551 / $2,500), resets on 1 January"),
+                (dict(USAGE, limits=[dict(USAGE["limits"][0], resets_at="2027-02-14T23:00:00Z")]),
+                 "62% of the month ($1,551 / $2,500), resets on 15 February"),
+                (cap(currency="EUR"), "62% of the month (€1,551 / €2,500), resets on 1 January"),
+                (cap(currency="GBP"), "62% of the month (1,551 GBP / 2,500 GBP), resets on 1 January"),
+                (cap(monthly_limit=None), "$1,551 spent this month, no cap")):
+            with self.subTest(line):
+                self.assertEqual(scheduler.usage_line(data, self.now, PARIS, "en"), f"Claude usage: {line}")
+        self.assertEqual(scheduler.usage_line(None, self.now, PARIS, "en"), "Claude usage: unknown")
+
     def test_line_unknown(self):
         for data in (None, {}, [], {"extra_usage": None}, {"extra_usage": {"used_credits": "12"}},
                      {"extra_usage": {"used_credits": 1, "monthly_limit": 0}},
@@ -1259,7 +1371,8 @@ class GhStatusTests(unittest.TestCase):
 
     def test_board_pages_and_items(self):
         node = lambda n, **c: {"updatedAt": "2026-12-09T08:00:00Z", "content": c,
-                               "status": {"name": "In Progress"}, "agent": {"name": "dev"}, "review": None}
+                               "status": {"name": "In Progress"}, "agent": {"name": "dev"}, "review": None,
+                               "target": {"name": "shop"} if n == 3 else None}
         issue = dict(number=3, url="https://github.com/o/app/issues/3", title="t", closed=False, closedAt=None,
                      repository={"nameWithOwner": "o/app"}, labels={"nodes": [{"name": "watch"}]},
                      assignees={"nodes": [{"login": "ada", "name": "Ada"}, {"login": "bob", "name": None}]})
@@ -1282,6 +1395,7 @@ class GhStatusTests(unittest.TestCase):
         self.assertEqual((board.items[2].url, board.items[2].status), (None, "In Progress"))
         # A draft the scheduler filed counts as a red check through its marker, since drafts have no labels.
         self.assertEqual([i.labels for i in board.items[2:]], [[], ["watch"]])
+        self.assertEqual([i.target for i in board.items], [None, None, "shop", None], "the Target repo field")
 
 
 class CommandLineTests(unittest.TestCase):

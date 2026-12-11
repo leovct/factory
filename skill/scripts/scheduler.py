@@ -207,6 +207,7 @@ class StatusConfig:
     schedule: Cron
     names: dict = dataclasses.field(default_factory=dict)    # login: the name an update calls them by
     emojis: dict = dataclasses.field(default_factory=dict)   # project label: the emoji before its section's name
+    language: str = "fr"    # a key of TEXTS: the language of every line the engine writes
 
 
 @dataclasses.dataclass
@@ -258,7 +259,7 @@ def load_status_config(data, path):
         return None
     if not isinstance(data, dict):
         raise Error(f"{path}: status must be a table")
-    unknown = sorted(set(data) - {"project", "schedule", "names", "emojis"})
+    unknown = sorted(set(data) - {"project", "schedule", "names", "emojis", "language"})
     if unknown:
         raise Error(f"{path}: unknown key status.{', status.'.join(unknown)}")
     project = data.get("project")
@@ -270,11 +271,14 @@ def load_status_config(data, path):
     emojis = data.get("emojis", {})
     if not (isinstance(emojis, dict) and all(isinstance(e, str) and e for e in emojis.values())):
         raise Error(f"{path}: status.emojis must be a table of repo = \"emoji\"")
+    language = data.get("language", "fr")
+    if language not in TEXTS:
+        raise Error(f"{path}: status.language must be one of {', '.join(sorted(TEXTS))}")
     try:
         cron = parse_cron(data.get("schedule", ""))
     except Error as e:
         raise Error(f"{path}: status.{e}") from None
-    return StatusConfig(project, cron, names, emojis)
+    return StatusConfig(project, cron, names, emojis, language)
 
 
 def guidance(body):
@@ -689,6 +693,8 @@ BOARD_QUERY = (
     " status: fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " agent: fieldValueByName(name: \"Agent\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " review: fieldValueByName(name: \"Review by\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
+    # A project without that field reads null, so its items group by repo.
+    " target: fieldValueByName(name: \"Target repo\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " } } } } } }")
 POST_STATUS = ("mutation($project: ID!, $status: ProjectV2StatusUpdateStatus!, $body: String!) {"
                " createProjectV2StatusUpdate(input: {projectId: $project, status: $status, body: $body})"
@@ -699,13 +705,52 @@ STATUS_SKIPPED_ROLES = ("operator", "scheduler")
 # Where /usage reads the plan's limits, with the login's OAuth token; neither is a documented API.
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_TIMEOUT = 10
-MONTHS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
-          "novembre", "décembre")
 CURRENCIES = {"USD": "$", "EUR": "€"}
 TITLE_WIDTH = 70
-# The dot that starts an item of the update, by its state; only a wait keeps its text, which names the person.
-STATE_DOTS = {"mergé": "🟢", "en revue": "🔵", "en cours d'implémentation": "🟠", "en attente": "🟣"}
-LEGEND = "🟢 mergé · 🔵 en revue · 🟠 en cours d'implémentation · 🟣 en attente"
+# Every line the engine writes in a status update, by `[status] language`; the per-card sentences are the scheduler's.
+TEXTS = {
+    "fr": {
+        "merged": "mergé", "review": "en revue", "progress": "en cours d'implémentation", "waiting": "en attente",
+        "waiting_on": "en attente de {}", "categories": ("Fonctionnalités", "Correctifs", "Améliorations"),
+        "category": "{} :", "no_repo": "Hors dépôt", "window": "> De {} à {}.", "waits_on": "### ⏳ Attend {}",
+        "nobody": "personne", "red": "### 🚨 Checks rouges", "at_risk": "À risque : {}.", "risk_sep": " ; ",
+        "blocked": lambda n: f"{n} agent{'s' if n > 1 else ''} bloqué{'s' if n > 1 else ''}",
+        "waits": lambda n, who: f"{n} attend{'ent' if n > 1 else ''} {who}",
+        "red_checks": lambda n: f"{n} check{'s' if n > 1 else ''} rouge{'s' if n > 1 else ''}",
+        "months": ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
+                   "novembre", "décembre"),
+        "usage_unknown": "Usage Claude : inconnu",
+        "usage_uncapped": "Usage Claude : {used} dépensés ce mois, sans plafond",
+        "usage": "Usage Claude : {percent} % du mois ({used} / {cap}), remise à zéro le {day} {month}",
+    },
+    "en": {
+        "merged": "merged", "review": "in review", "progress": "in progress", "waiting": "waiting",
+        "waiting_on": "waiting on {}", "categories": ("Features", "Fixes", "Improvements"),
+        "category": "{}:", "no_repo": "No repo", "window": "> From {} to {}.", "waits_on": "### ⏳ Waiting on {}",
+        "nobody": "nobody", "red": "### 🚨 Red checks", "at_risk": "At risk: {}.", "risk_sep": "; ",
+        "blocked": lambda n: f"{n} agent{'s' if n > 1 else ''} blocked",
+        "waits": lambda n, who: f"{n} wait{'' if n > 1 else 's'} on {who}",
+        "red_checks": lambda n: f"{n} red check{'s' if n > 1 else ''}",
+        "months": ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+                   "November", "December"),
+        "usage_unknown": "Claude usage: unknown",
+        "usage_uncapped": "Claude usage: {used} spent this month, no cap",
+        "usage": "Claude usage: {percent}% of the month ({used} / {cap}), resets on {day} {month}",
+    },
+}
+
+
+def state_dots(lang="fr"):
+    """The dot that starts an item of the update, by its state; only a wait keeps its text, which names the person."""
+    t = TEXTS[lang]
+    return {t["merged"]: "🟢", t["review"]: "🔵", t["progress"]: "🟠", t["waiting"]: "🟣"}
+
+
+def legend(lang="fr"):
+    return " · ".join(f"{dot} {state}" for state, dot in state_dots(lang).items())
+
+
+LEGEND = legend()
 
 
 @dataclasses.dataclass
@@ -722,6 +767,7 @@ class Item:
     updated_at: datetime.datetime
     labels: list
     assignees: list
+    target: str | None = None    # the item's Target repo field, which groups it before its repo does
 
     def link(self):
         title = self.title if len(self.title) <= TITLE_WIDTH else self.title[:TITLE_WIDTH - 1] + "…"
@@ -794,7 +840,7 @@ class GhStatus:
                     [n["name"] for n in (content.get("labels") or {}).get("nodes") or []]
                     # A draft has no labels: one the scheduler filed carries its marker in the body instead.
                     or (["watch"] if not repo and WATCH_MARKER.search(content.get("body") or "") else []),
-                    [n["login"] for n in (content.get("assignees") or {}).get("nodes") or []])
+                    [n["login"] for n in (content.get("assignees") or {}).get("nodes") or []], value("target"))
 
     def members(self):
         script = pathlib.Path(__file__).with_name("factory.py")
@@ -837,18 +883,23 @@ def fetch_usage(now, config_dir=None, opener=urllib.request.urlopen):
         return None
 
 
-def usage_line(data, now, tz=None):
-    """The French line on the plan's spend cap, from fetch_usage's dict; inconnu when it is missing or odd."""
-    unknown = "Usage Claude : inconnu"
+def usage_line(data, now, tz=None, lang="fr"):
+    """The line on the plan's spend cap, from fetch_usage's dict; unknown when it is missing or odd."""
+    t = TEXTS[lang]
+    unknown = t["usage_unknown"]
     try:
         extra = data["extra_usage"]
         used, cap = extra["used_credits"], extra.get("monthly_limit")
-        currency = CURRENCIES.get(extra.get("currency") or "USD", extra.get("currency"))
-        money = lambda cents: f"{round(cents / 100):,}".replace(",", " ") + f" {currency}"
+        code = extra.get("currency") or "USD"
+        symbol = CURRENCIES.get(code)
+        if lang == "fr":
+            money = lambda cents: f"{round(cents / 100):,}".replace(",", " ") + f" {symbol or code}"
+        else:
+            money = lambda cents: f"{symbol}{round(cents / 100):,}" if symbol else f"{round(cents / 100):,} {code}"
         if not isinstance(used, (int, float)):
             return unknown
         if cap is None:
-            return f"Usage Claude : {money(used)} dépensés ce mois, sans plafond"
+            return t["usage_uncapped"].format(used=money(used))
         if not isinstance(cap, (int, float)) or cap <= 0:
             return unknown
         # The cap's reset comes with its row in limits; without one, a monthly cap resets on the 1st.
@@ -858,24 +909,27 @@ def usage_line(data, now, tz=None):
         else:
             today = local(now, tz).date()
             reset = datetime.date(today.year + today.month // 12, today.month % 12 + 1, 1)
-        day = "1er" if reset.day == 1 else str(reset.day)
-        return (f"Usage Claude : {round(used * 100 / cap)} % du mois ({money(used)} / {money(cap)}), "
-                f"remise à zéro le {day} {MONTHS[reset.month - 1]}")
+        day = "1er" if reset.day == 1 and lang == "fr" else str(reset.day)
+        return t["usage"].format(percent=round(used * 100 / cap), used=money(used), cap=money(cap), day=day,
+                                 month=t["months"][reset.month - 1])
     except (KeyError, TypeError, ValueError, AttributeError, IndexError):
         return unknown
 
 
 # The conventional label of a title (`feat(ui)!: …`) picks the item's category; it never shows in the update.
 TITLE_LABEL = re.compile(r"^([a-z]+)(\([^)]*\))?!?:\s*")
-CATEGORIES = ("Fonctionnalités", "Correctifs", "Améliorations")
-LABEL_CATEGORIES = {"feat": "Fonctionnalités", "fix": "Correctifs"}    # every other label is an improvement
+# Statuses no work happens in: triage and the ready pile, as Todo on board 8 and Pile on the Work project, and an
+# explored lead kept as Reference.
+IDLE_STATUSES = ("idea", "todo", "pile", "reference")
+LABEL_CATEGORIES = {"feat": 0, "fix": 1}    # an index into the language's categories; any other is an improvement
 
 
-def worked_items(board, since, until, assignee=None, names=None):
+def worked_items(board, since, until, assignee=None, names=None, lang="fr"):
     """What the team worked on in the window, one dict per item, or [] when none of them changed in it: the items
     closed in it, and the open ones held by an agent or updated in it, outside Idea and Todo. `key` names the item in
     a sentences file; `title` is the ticket's title without its label, which only a dry run shows in place of a
-    missing sentence."""
+    missing sentence. `project` is the item's Target repo, else its repo, else the language's fallback."""
+    t = TEXTS[lang]
     owner = board.url.split("/")[-3] if board.url else ""
     shown = lambda login: (names or {}).get(login) or board.people.get(login) or login
     within = lambda t: t is not None and since < t <= until
@@ -883,37 +937,39 @@ def worked_items(board, since, until, assignee=None, names=None):
     for i in board.items:
         status = i.status.lower()
         if within(i.closed_at) or (not i.closed and status == "done" and within(i.updated_at)):
-            state = "mergé"
-        elif i.closed or status in ("idea", "todo", "done") or not (i.agent or within(i.updated_at)):
+            state = t["merged"]
+        elif i.closed or status in IDLE_STATUSES + ("done",) or not (i.agent or within(i.updated_at)):
             continue
         elif status in ("in progress", "monitoring"):    # pushed with checks running is not delivered yet
-            state = "en cours d'implémentation"
+            state = t["progress"]
         elif status == "in review":
-            state = "en revue"
+            state = t["review"]
         elif status == "waiting":
             who = i.assignees or ([assignee] if assignee else [])
-            state = f"en attente de {', '.join(map(shown, who))}" if who else "en attente"
+            state = t["waiting_on"].format(", ".join(map(shown, who))) if who else t["waiting"]
         else:
             state = status
         changed = changed or within(i.updated_at) or within(i.closed_at)
         label = TITLE_LABEL.match(i.title)
         items.append({"key": i.url or i.ref, "url": i.url,
-                      "project": repo_label(i.repo, owner) if i.repo else "Hors dépôt",
-                      "category": LABEL_CATEGORIES.get(label.group(1) if label else "", "Améliorations"),
+                      "project": i.target or (repo_label(i.repo, owner) if i.repo else t["no_repo"]),
+                      "category": t["categories"][LABEL_CATEGORIES.get(label.group(1) if label else "", 2)],
                       "state": state, "title": i.title[label.end():] if label else i.title})
     return items if changed else []
 
 
-def item_line(text, url, state):
+def item_line(text, url, state, lang="fr"):
     """An item of the update: its state's dot, its sentence linked to it, and for a wait, whom it waits on."""
     link = f"[{text}]({url})" if url else text
-    if state.startswith("en attente"):
-        return f"{STATE_DOTS['en attente']} {link} {state}"
-    return f"{STATE_DOTS[state]} {link}" if state in STATE_DOTS else f"{link} — {state}"
+    dots, waiting = state_dots(lang), TEXTS[lang]["waiting"]
+    if state.startswith(waiting):
+        return f"{dots[waiting]} {link} {state}"
+    return f"{dots[state]} {link}" if state in dots else f"{link} — {state}"
 
 
-# The header of an update, « > De 23:00 à 23:30. », after an optional À risque line; older updates have it unquoted.
-WINDOW_HEADER = re.compile(r"^(?:> )?De \d{2}:\d{2} à (\d{2}:\d{2})\.$", re.M)
+# The header of an update, « > De 23:00 à 23:30. » or "> From 23:00 to 23:30.", after an optional risk line; older
+# updates have it unquoted.
+WINDOW_HEADER = re.compile(r"^(?:> )?(?:De|From) \d{2}:\d{2} (?:à|to) (\d{2}:\d{2})\.$", re.M)
 # Blank lines around the rule, or GitHub reads it as a setext heading under the line above.
 RULE = ["", "---", ""]
 
@@ -935,19 +991,20 @@ def previous_end(board, tz=None):
 
 
 def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None, usage=None,
-                   emojis=None):
+                   emojis=None, lang="fr"):
     """(status, body) for the window (since, until], on the schedule's slots, or None when no item the team worked
     on changed in it.
     sentences: item key to the sentence that tells what it changes, else its title (a dry run only); names: login to
     the name the update shows, before the profile name; usage: a function that returns the line closing the body,
     called only when there is an update, since it calls the API; emojis: project label to the emoji before its
-    section's name."""
-    items = worked_items(board, since, until, assignee, names)
+    section's name; lang: a key of TEXTS."""
+    t = TEXTS[lang]
+    items = worked_items(board, since, until, assignee, names, lang)
     if not items:
         return None
     open_items = [i for i in board.items if not i.closed and i.status.lower() != "done"]
     clock = lambda t: local(t, tz).strftime("%H:%M")
-    lines, risks = [f"> De {clock(since)} à {clock(until)}."], []
+    lines, risks = [t["window"].format(clock(since), clock(until))], []
     # One section per project, by name as its header reads, then one list per category.
     projects = {}
     for it in items:
@@ -955,41 +1012,41 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
     for label, by_category in sorted(projects.items(), key=lambda kv: kv[0].casefold()):
         emoji = (emojis or {}).get(label)
         lines += RULE + [f"### {emoji} {label}" if emoji else f"### {label}"]
-        for category in CATEGORIES:
+        for category in t["categories"]:
             if category in by_category:
                 # The blank line keeps Markdown from folding the category into the previous list's last item.
-                lines += ["", f"{category} :"]
+                lines += ["", t["category"].format(category)]
                 for it in by_category[category]:
                     text = (sentences or {}).get(it["key"]) or it["title"]
-                    lines.append(f"- {item_line(text, it['url'], it['state'])}")
+                    lines.append(f"- {item_line(text, it['url'], it['state'], lang)}")
 
     # Members stay out of the body: a blocked one only counts in the risk line, without its name.
     blocked = sum(1 for _, role, state in members if role not in STATUS_SKIPPED_ROLES and state == "blocked")
     if blocked:
-        risks.append(f"{blocked} agent{'s' if blocked > 1 else ''} bloqué{'s' if blocked > 1 else ''}")
+        risks.append(t["blocked"](blocked))
 
     # What waits on someone, under whoever the card is assigned to: a Waiting card without assignee is the owner's.
     shown = lambda login: (names or {}).get(login) or board.people.get(login) or login
     waits = {}
     for i in open_items:
         if i.status.lower() == "waiting" or (assignee and assignee in i.assignees
-                                              and i.status.lower() not in ("idea", "done")):
+                                              and i.status.lower() not in ("idea", "reference", "done")):
             for login in i.assignees or [assignee]:
-                waits.setdefault(shown(login) if login else "personne", []).append(i)
+                waits.setdefault(shown(login) if login else t["nobody"], []).append(i)
     for who, waiting in waits.items():
-        lines += RULE + [f"### ⏳ Attend {who}"] + [f"- {i.link()} — {i.status}" for i in waiting]
-        risks.append(f"{len(waiting)} attend{'ent' if len(waiting) > 1 else ''} {who}")
+        lines += RULE + [t["waits_on"].format(who)] + [f"- {i.link()} — {i.status}" for i in waiting]
+        risks.append(t["waits"](len(waiting), who))
     red = [i for i in open_items if "watch" in i.labels]
     if red:
-        lines += RULE + ["### 🚨 Checks rouges"] + [f"- {i.link()}" for i in red]
-        risks.append(f"{len(red)} check{'s' if len(red) > 1 else ''} rouge{'s' if len(red) > 1 else ''}")
+        lines += RULE + [t["red"]] + [f"- {i.link()}" for i in red]
+        risks.append(t["red_checks"](len(red)))
     # Lines that close the body, after every section, go here.
     lines += RULE
     if usage:
         lines += [usage(), ""]
-    lines += [LEGEND]
+    lines += [legend(lang)]
     if risks:
-        lines = [f"À risque : {' ; '.join(risks)}.", ""] + lines
+        lines = [t["at_risk"].format(t["risk_sep"].join(risks)), ""] + lines
     return ("AT_RISK" if risks else "ON_TRACK"), "\n".join(lines) + "\n"
 
 
@@ -1055,24 +1112,27 @@ class Engine:
         if since is None:
             slot = latest_slot(schedule, until - datetime.timedelta(minutes=1), self.tz)
             since = slot or until - datetime.timedelta(minutes=30)
+        lang = self.config.status.language
         if items:
-            found = worked_items(board, since, until, self.config.assignee, self.config.status.names)
+            found = worked_items(board, since, until, self.config.assignee, self.config.status.names, lang)
             if found:    # the post that follows saves the run
                 print(json.dumps(found, ensure_ascii=False, indent=2), file=self.out)
                 return
             update = None
         else:
-            # A title is the ticket's English wording, never meant for the update's readers: a real post needs a
+            # A title is the ticket's own wording, never meant for the update's readers: a real post needs a
             # sentence for every item. The run stays unsaved, so the next `due` lists the status update again.
             missing = [] if self.dry_run else [
-                i["key"] for i in worked_items(board, since, until, self.config.assignee, self.config.status.names)
+                i["key"] for i in worked_items(board, since, until, self.config.assignee, self.config.status.names,
+                                               lang)
                 if not (sentences or {}).get(i["key"])]
             if missing:
                 raise Error(f"no sentence for {', '.join(missing)}: nothing posted; run status --items again and "
                             "write one sentence per item it prints")
             update = compose_status(board, source.members(), since, until, self.config.assignee,
                                     self.config.status.names, self.tz, sentences,
-                                    lambda: usage_line(source.usage(), self.now, self.tz), self.config.status.emojis)
+                                    lambda: usage_line(source.usage(), self.now, self.tz, lang),
+                                    self.config.status.emojis, lang)
         self.state.data["status"] = {"last_run": iso(self.now)}
         if update is None:
             self.emit("unchanged", "since", iso(since))
