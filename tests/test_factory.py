@@ -16780,36 +16780,56 @@ class LiveFlags(unittest.TestCase):
                 self.assertIn(f, help_text, f"{harness} --help no longer mentions {f}")
 
 
+OPENCODE_BIN = "/home/u/.opencode/bin/opencode"
 SNAPSHOT_ARGV = ["/usr/bin/zsh", "-c", "source /home/u/.claude/shell-snapshots/snapshot-zsh-1-x.sh && eval 'make test'"]
 
 
 class BackgroundShellTests(TeamCase):
-    """#50: a Claude Code member whose turn ended with a Bash run still going is busy, in status and in the hc UI."""
+    """#50: a Claude Code or OpenCode member whose turn ended with a shell still going is busy, in status and in the
+    hc UI."""
 
     def fake_proc(self, *procs):
-        """A /proc of (pid, ppid, argv) entries, put in place of the real one."""
+        """A /proc of (pid, ppid, argv[, environ]) entries, put in place of the real one."""
         root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(prefix="fake-proc-")))
-        for pid, ppid, argv in procs:
+        for pid, ppid, argv, *env in procs:
             entry = root / str(pid)
             entry.mkdir()
             (entry / "stat").write_text(f"{pid} (odd) name) S {ppid} 1 1 0\n")
             (entry / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in argv) + b"\0")
+            (entry / "environ").write_bytes(b"".join(f"{var}\0".encode() for var in (env[0] if env else ["HOME=/h"])))
         (root / "self").mkdir()
         self.enterContext(patch.object(factory, "PROC", root))
         return root
 
     @staticmethod
-    def record(name, pid, state="done", app="claude-code", kind="member", foreground=None):
+    def record(name, pid, state="done", app="claude-code", kind="member", foreground=None, msg=None):
+        status = {"state": state, "app": app, **({"msg": msg} if msg else {})}
         return {"address": f"t-{name}", "state": "live", "created_ms": 0, "pid": pid,
-                "foreground": {"pid": foreground or pid}, "status": {"state": state, "app": app},
+                "foreground": {"pid": foreground or pid}, "status": status,
                 "labels": {"factory.kind": kind, "factory.member": name}}
 
-    def claude_member(self, name, pid, state="done", kind="member"):
+    def claude_member(self, name, pid, state="done", kind="member", app="claude-code"):
         labels = {"factory.team": self.team, "factory.kind": kind, "factory.member": name,
                   "factory.dir": str(self.state_dir), "name": f"@{name}"}
         term = self.fake.add(labels, state, pid=pid, foreground={"pid": pid})
-        self.fake.set_status(term, state, app="claude-code")
+        self.fake.set_status(term, state, app=app)
         return term
+
+    def opencode_tree(self, harness, first):
+        """Seen live with OpenCode v2.2.1: its private server is a direct child of the harness, and each shell tool
+        command, foreground or background, is a child of that server with OPENCODE=1 and AGENT=1 set."""
+        server, marked = first, ["HOME=/h", "AGENT=1", "OPENCODE=1", "OPENCODE_SESSION_ID=ses_x"]
+        return ((server, harness, [OPENCODE_BIN, "serve", "--stdio", "--port", "0"]),
+                (server + 1, server, ["sleep", "180"], marked),
+                (server + 2, server, ["/usr/bin/zsh", "-c", "cd x && make test"], marked),
+                (server + 3, server, ["node", "typescript-language-server", "--stdio"]),   # an LSP: unmarked
+                (server + 4, server + 2, ["make", "test"], marked))                       # a shell's own child
+
+    def test_snapshot_shells_counts_opencode_commands_under_its_server(self):
+        self.fake_proc(*self.opencode_tree(100, 110), (120, 100, ["sleep", "1"], ["OPENCODE=1"]),
+                       *self.opencode_tree(200, 210))
+        self.assertEqual(factory.snapshot_shells(set(), {100, 150}), {100: 2})
+        self.assertEqual(factory.snapshot_shells({100}), {})                      # not counted the Claude Code way
 
     def test_snapshot_shells_counts_direct_bash_children_only(self):
         self.fake_proc((200, 100, SNAPSHOT_ARGV),              # a background run
@@ -16832,6 +16852,43 @@ class BackgroundShellTests(TeamCase):
         self.assertEqual({n: view.shells(n) for n in ("done", "working", "codex", "idle", "operator", "quiet", "none")},
                          {"done": 1, "working": 0, "codex": 0, "idle": 1, "operator": 1, "quiet": 0, "none": 0})
 
+    def test_a_turn_ended_with_shells_still_running_counts_them(self):
+        """Claude Code reports a turn that ended with a background Bash run as working, with this message."""
+        self.fake_proc((1010, 10, SNAPSHOT_ARGV), (1011, 11, SNAPSHOT_ARGV), (1012, 11, SNAPSHOT_ARGV),
+                       (1013, 12, SNAPSHOT_ARGV))
+        view = factory.View([self.record("one", 10, state="working", msg="1 shell still running"),
+                             self.record("two", 11, state="working", msg="2 shells still running"),
+                             self.record("other", 12, state="working", msg="reading files")])
+        self.assertEqual({n: view.shells(n) for n in ("one", "two", "other")}, {"one": 1, "two": 2, "other": 0})
+
+    def test_view_counts_shells_of_opencode_between_turns_only(self):
+        """The hc OpenCode plugin reports idle once the turn ends, background commands or not."""
+        self.fake_proc(*self.opencode_tree(10, 100), *self.opencode_tree(11, 110), *self.opencode_tree(12, 120))
+        view = factory.View([self.record("idle", 10, state="idle", app="opencode"),
+                             self.record("working", 11, state="working", app="opencode"),
+                             self.record("claude", 12, app="claude-code")])
+        self.assertEqual({n: view.shells(n) for n in ("idle", "working", "claude")},
+                         {"idle": 2, "working": 0, "claude": 0})
+
+    @fake_only
+    def test_status_and_badge_count_an_opencode_member_s_shells(self):
+        lead = self.claude_member("lead-dev", 500, state="idle", app="opencode")
+        self.briefed("lead-dev", lead)
+        self.fake_proc(*self.opencode_tree(500, 900))
+        code, out, err = self.cmd(None, "status")
+        self.assertEqual(code, 0, out + err)
+        self.assertRegex(out, r"@lead-dev +.* idle, 2 shells +0 +t\d+")
+        self.hc.doc_set({"spaces": [{"id": "sp", "name": "", "tabs": [
+            {"id": "tm", "name": "team", "root": {"id": "r1", "type": "row", "children": [
+                {"id": "p1", "type": "block", "title": "@lead-dev", "content": {"terminal": lead}}]}}]}]},
+            self.hc.doc_get()[1])
+        factory.update_team(self.state_dir, layout={"space": "sp", "tab": "tm"})
+        self.keeper.tick()
+        value = self.hc.doc_get()[0]
+        self.assertEqual((value["spaces"][0]["tabs"][0]["name"],
+                          [block.get("title") for block in factory.blocks(value).values()]),
+                         ("team ⚙2", ["@lead-dev ⚙2"]))
+
     @fake_only
     def test_status_shows_the_count_next_to_the_state(self):
         self.fake_proc((900, 500, SNAPSHOT_ARGV), (901, 500, SNAPSHOT_ARGV), (902, 501, SNAPSHOT_ARGV))
@@ -16843,6 +16900,30 @@ class BackgroundShellTests(TeamCase):
         self.assertRegex(out, r"@lead-dev +.* done, 2 shells +0 +t\d+")
         self.assertRegex(out, r"@reviewer +.* idle, 1 shell +0 +t\d+")
         self.assertRegex(out, r"@pm +.* done +0 +t\d+")
+
+    @fake_only
+    def test_a_turn_ended_with_a_shell_shows_working_with_its_count_and_badge(self):
+        """Seen live: hc gives {app: claude-code, state: working, msg: "1 shell still running"} after the turn."""
+        operator = self.terminal("operator", kind="operator")[0]
+        lead = self.claude_member("lead-dev", 500)
+        self.briefed("lead-dev", lead)
+        self.fake.set_status(lead, "working", msg="1 shell still running", app="claude-code")
+        self.fake_proc((900, 500, SNAPSHOT_ARGV))
+        code, out, err = self.cmd(None, "status")
+        self.assertEqual(code, 0, out + err)
+        self.assertRegex(out, r"@lead-dev +.* working, 1 shell +0 +t\d+")
+        doc = {"spaces": [{"id": "sp", "name": "", "tabs": [
+            {"id": "op", "name": "operator", "root": {"id": "r0", "type": "row", "children": [
+                {"id": "p0", "type": "block", "content": {"terminal": operator}}]}},
+            {"id": "tm", "name": "team", "root": {"id": "r1", "type": "row", "children": [
+                {"id": "p1", "type": "block", "title": "@lead-dev", "content": {"terminal": lead}}]}}]}]}
+        self.hc.doc_set(doc, self.hc.doc_get()[1])
+        factory.update_team(self.state_dir, layout={"space": "sp", "tab": "tm"})
+        self.keeper.tick()
+        value = self.hc.doc_get()[0]
+        self.assertEqual(([tab["name"] for tab in value["spaces"][0]["tabs"]],
+                          [block.get("title") for block in factory.blocks(value).values()]),
+                         (["operator", "team ⚙1"], [None, "@lead-dev ⚙1"]))
 
     @fake_only
     def test_a_member_or_operator_with_a_running_shell_keeps_the_team_busy(self):

@@ -390,19 +390,30 @@ class View:
         return record["status"]["state"]
 
     def shells(self, name: str) -> int:
-        """Shells a Claude Code member left running after its turn ended (background Bash runs); 0 otherwise.
-        Read between turns only: a working turn's own foreground shell looks the same."""
+        """Shells a Claude Code or OpenCode member left running after its turn ended (background runs); 0 otherwise.
+        Read between turns only: a working turn's own foreground shell looks the same. Claude Code may report such a
+        member as working with a "N shells still running" message, which also marks its turn as ended."""
         record = self.terminal(name)
         status = (record or {}).get("status") or {}
-        if status.get("state") not in ("idle", "done") or harness_for_app(status.get("app")) != "claude":
+        between = status.get("state") in ("idle", "done") or (
+            status.get("state") == "working" and SHELLS_RUNNING.search(status.get("msg") or ""))
+        if not between or harness_for_app(status.get("app")) not in SHELL_HARNESSES:
             return 0
         if self._shells is None:
-            self._shells = snapshot_shells({pid for live in self._live.values() for pid in _harness_pids(live)})
+            pids = {harness: set() for harness in SHELL_HARNESSES}
+            for live in self._live.values():
+                harness = harness_for_app(((live.get("status") or {}).get("app")))
+                if harness in pids:
+                    pids[harness] |= _harness_pids(live)
+            self._shells = snapshot_shells(pids["claude"], pids["opencode"])
         return sum(self._shells.get(pid, 0) for pid in _harness_pids(record))
 
 
 PROC = pathlib.Path("/proc")
+SHELLS_RUNNING = re.compile(r"\b\d+ shells? still running\b")   # Claude Code's status once a turn ends with them
 SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"   # Claude Code runs each Bash call as `zsh -c source …/snapshot-…`
+OPENCODE_SHELL = b"OPENCODE=1"   # OpenCode's shell tool sets it on each command; its own processes lack it
+SHELL_HARNESSES = ("claude", "opencode")
 
 
 def _harness_pids(record):
@@ -410,26 +421,41 @@ def _harness_pids(record):
     return {pid for pid in (record.get("pid"), (record.get("foreground") or {}).get("pid")) if isinstance(pid, int)}
 
 
-def snapshot_shells(pids):
-    """{pid: its direct children that are Claude Code Bash shells}, from /proc. Unreadable processes count as none."""
+def snapshot_shells(claude, opencode=frozenset()):
+    """{pid: its background shells}, from /proc. A Claude Code pid's are its direct children that are Bash shells.
+    An OpenCode pid runs commands under its private server (`opencode serve --stdio`, a direct child), each with
+    OPENCODE=1 in its environment. Unreadable processes count as none."""
     counts = {}
-    if not pids:
+    if not claude and not opencode:
         return counts
     try:
         entries = [entry for entry in PROC.iterdir() if entry.name.isdigit()]
     except OSError:
         return counts
+    children = {}
     for entry in entries:
         try:
             stat_text = (entry / "stat").read_text()
             ppid = int(stat_text[stat_text.rindex(")") + 2:].split()[1])   # comm may hold spaces and parentheses
-            if ppid not in pids:
-                continue
-            argv = (entry / "cmdline").read_bytes().split(b"\0")
         except (OSError, ValueError, IndexError):
             continue                     # gone since the listing, or not ours to read
-        if b"-c" in argv[1:2] and any(SNAPSHOT_SHELL.encode() in arg for arg in argv[2:]):
-            counts[ppid] = counts.get(ppid, 0) + 1
+        children.setdefault(ppid, []).append(entry)
+
+    def read(entry, name):
+        try:
+            return (entry / name).read_bytes().split(b"\0")
+        except OSError:
+            return []
+    for pid in claude:
+        for entry in children.get(pid, ()):
+            argv = read(entry, "cmdline")
+            if b"-c" in argv[1:2] and any(SNAPSHOT_SHELL.encode() in arg for arg in argv[2:]):
+                counts[pid] = counts.get(pid, 0) + 1
+    for pid in opencode:
+        for server in children.get(pid, ()):
+            for entry in children.get(int(server.name), ()):
+                if OPENCODE_SHELL in read(entry, "environ"):
+                    counts[pid] = counts.get(pid, 0) + 1
     return counts
 
 
