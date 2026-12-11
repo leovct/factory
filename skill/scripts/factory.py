@@ -2668,7 +2668,7 @@ class Keeper:
         self.draining = None                 # the newer build on disk this keeper drains for, then execs
         self._version_at = 0                 # monotonic time of the next look at the installed build
         self._title = None
-        self._badges = None                  # the (pane, tab) shell counts last written to the layout
+        self._badged = None                  # the (panes, tabs) the last tick badged, for the exit cleanup
         self._told = False                   # the operator has a quiet note for this interval
         self._quiet_epoch = 0                # bumped by every tick that does not see the team quiet and eligible
         self._eligible = False
@@ -2710,6 +2710,7 @@ class Keeper:
                     self.emit("keeper already running")
                     return 0
                 resources.callback(self.hc.kill_children)
+                resources.callback(self._clear_badges)   # runs first: the client is still open
                 if threading.current_thread() is threading.main_thread():
                     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                         previous = signal.signal(sig, self._stop_on_signal)
@@ -2907,7 +2908,8 @@ class Keeper:
 
     def _show_badges(self, view):
         """Each member pane's background-shell count in the hc UI, their sum on the team tab and the operator's own
-        on its tab; the layout is written only when a count changes."""
+        on its tab. The doc is read every tick, so a badge another writer dropped comes back; it is written only
+        when a name differs."""
         layout = self.team.get("layout") or {}
         operator = self.cfg.operator["name"]
         panes = {t["address"]: view.shells(name) for name in self.cfg.members if (t := view.terminal(name))}
@@ -2917,14 +2919,19 @@ class Keeper:
         own = layout.get("operator_tab")
         if isinstance(own, dict) and isinstance(own.get("id"), str) and own["id"] not in tabs:
             tabs[own["id"]] = view.shells(operator)
-        wanted = panes, tabs
-        if wanted == self._badges:
-            return
+        self._badged = set(panes), set(tabs)
         reason = edit_layout(self.hc, lambda doc: badge_layout(doc, panes, tabs))
-        if reason is None:
-            self._badges = wanted
-        else:
+        if reason is not None:
             self._report("badges", f"shell badges not shown: {reason}")
+
+    def _clear_badges(self):
+        """Strip the badges this keeper wrote, so none outlives it on a stopped team's tabs."""
+        if self._badged is None:
+            return
+        panes, tabs = ({key: 0 for key in keys} for keys in self._badged)
+        reason = edit_layout(self.hc, lambda doc: badge_layout(doc, panes, tabs))
+        if reason is not None:
+            self.emit(f"shell badges not cleared: {reason}")
 
     def _store_note(self, text, meta):
         ident = self.log.add("factory", [self.cfg.operator["name"]], text, kind="note", meta=meta)[0]
