@@ -528,9 +528,9 @@ SET_BODY = ("mutation($draft: ID!, $body: String!) { updateProjectV2DraftIssue(i
             " { draftIssue { id } } }")
 # Statuses a draft is filed in, first match wins: board 8 has Todo, the Work project Pile.
 FILED_STATUSES = ("Todo", "Pile")
-# Someone holds the draft: working, watching a run, waiting, or the owner's triage (Idea) and archive (Reference),
-# which no agent moves an item out of.
-DRAFT_HELD_STATUSES = (*HELD_STATUSES, "monitoring", "idea", "reference")
+# Someone holds the draft: working, watching a run, waiting on the owner or on the team's review of its PR, or the
+# owner's triage (Idea) and archive (Reference), which no agent moves an item out of.
+DRAFT_HELD_STATUSES = (*HELD_STATUSES, "monitoring", "team review", "idea", "reference")
 ENTRY_AUTHOR = "scheduler"
 
 
@@ -710,7 +710,7 @@ TITLE_WIDTH = 70
 # Every line the engine writes in a status update, by `[status] language`; the per-card sentences are the scheduler's.
 TEXTS = {
     "fr": {
-        "merged": "mergé", "review": "en revue", "progress": "en cours d'implémentation", "waiting": "en attente",
+        "merged": "mergé", "review": "en revue", "team_review": "en revue par l'équipe", "progress": "en cours d'implémentation", "waiting": "en attente",
         "waiting_on": "en attente de {}", "categories": ("Fonctionnalités", "Correctifs", "Améliorations"),
         "category": "{} :", "no_repo": "Hors dépôt", "window": "> De {} à {}.", "waits_on": "### ⏳ Attend {}",
         "nobody": "personne", "red": "### 🚨 Checks rouges", "at_risk": "À risque : {}.", "risk_sep": " ; ",
@@ -724,7 +724,7 @@ TEXTS = {
         "usage": "Usage Claude : {percent} % du mois ({used} / {cap}), remise à zéro le {day} {month}",
     },
     "en": {
-        "merged": "merged", "review": "in review", "progress": "in progress", "waiting": "waiting",
+        "merged": "merged", "review": "in review", "team_review": "in team review", "progress": "in progress", "waiting": "waiting",
         "waiting_on": "waiting on {}", "categories": ("Features", "Fixes", "Improvements"),
         "category": "{}:", "no_repo": "No repo", "window": "> From {} to {}.", "waits_on": "### ⏳ Waiting on {}",
         "nobody": "nobody", "red": "### 🚨 Red checks", "at_risk": "At risk: {}.", "risk_sep": "; ",
@@ -944,6 +944,8 @@ def worked_items(board, since, until, assignee=None, names=None, lang="fr"):
             state = t["progress"]
         elif status == "in review":
             state = t["review"]
+        elif status == "team review":
+            state = t["team_review"]
         elif status == "waiting":
             who = i.assignees or ([assignee] if assignee else [])
             state = t["waiting_on"].format(", ".join(map(shown, who))) if who else t["waiting"]
