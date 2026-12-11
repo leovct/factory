@@ -17000,19 +17000,19 @@ class BackgroundShellTests(TeamCase):
                 [block.get("title") for block in factory.blocks(value).values()])
 
     @fake_only
-    def test_keeper_badges_panes_and_tabs_without_touching_labels(self):
+    def test_keeper_badges_pane_titles_and_no_tab_without_touching_labels(self):
         _, lead, _, proc = self.badged_team()
         names = self.badge_names
         labels = {t["address"]: dict(t["labels"]) for t in self.hc.list(self.team)}
         self.keeper.tick()
-        self.assertEqual(names(), (["operator ⚙1", "team ⚙3"], [None, "@lead-dev ⚙2", "@reviewer ⚙1"]))
+        self.assertEqual(names(), (["operator", "team"], [None, "@lead-dev ↻2", "@reviewer ↻1"]))
         version = self.hc.doc_get()[1]
         self.keeper.tick()
         self.assertEqual(self.hc.doc_get()[1], version)                   # unchanged counts: no write
         for pid in (900, 902, 903):
             shutil.rmtree(proc / str(pid))
         self.keeper.tick()
-        self.assertEqual(names(), (["operator", "team ⚙1"], [None, "@lead-dev ⚙1", "@reviewer"]))
+        self.assertEqual(names(), (["operator", "team"], [None, "@lead-dev ↻1", "@reviewer"]))
         self.fake.set_status(lead, "working", app="claude-code")         # its own turn: no badge
         self.keeper.tick()
         self.assertEqual(names(), (["operator", "team"], [None, "@lead-dev", "@reviewer"]))
@@ -17025,10 +17025,10 @@ class BackgroundShellTests(TeamCase):
     def test_a_badge_another_writer_drops_comes_back_on_the_next_tick(self):
         self.badged_team()
         self.keeper.tick()
-        badged = (["operator ⚙1", "team ⚙3"], [None, "@lead-dev ⚙2", "@reviewer ⚙1"])
+        badged = (["operator", "team"], [None, "@lead-dev ↻2", "@reviewer ↻1"])
         self.assertEqual(self.badge_names(), badged)
         doc, version = self.hc.doc_get()
-        doc["spaces"][0]["tabs"][0]["name"] = "operator"               # `up` or Léo renames it, counts unchanged
+        doc["spaces"][0]["tabs"][1]["root"]["children"][0]["title"] = "@lead-dev"   # `up` renames it, counts unchanged
         self.hc.doc_set(doc, version)
         self.keeper.tick()
         self.assertEqual(self.badge_names(), badged)
@@ -17041,7 +17041,7 @@ class BackgroundShellTests(TeamCase):
 
         def tick_then_stop():
             tick()
-            self.assertEqual(self.badge_names(), (["operator ⚙1", "team ⚙3"], [None, "@lead-dev ⚙2", "@reviewer ⚙1"]))
+            self.assertEqual(self.badge_names(), (["operator", "team"], [None, "@lead-dev ↻2", "@reviewer ↻1"]))
             self.keeper.stop = "team is down"
         with (patch.dict(os.environ, {"HC_TERMINAL_ID": keeper_term}),
               patch.object(self.keeper, "tick", side_effect=tick_then_stop)):
@@ -17057,7 +17057,27 @@ class BackgroundShellTests(TeamCase):
         named, changed = factory.name_operator_tab(doc, "t1", "operator", "tm", {"id": "op", "name": "operator"})
         self.assertEqual((named, changed), ({"id": "op", "name": "operator"}, False))
         self.assertEqual(factory.badged("team ⚙3", 0), "team")
-        self.assertEqual(factory.badged("team", 4), "team ⚙4")
+        self.assertEqual(factory.badged("team ↻3", 0), "team")
+        self.assertEqual(factory.badged("@lead-dev ⚙2", 1), "@lead-dev ↻1")
+        self.assertEqual(factory.badged("@lead-dev", 4), "@lead-dev ↻4")
+
+    @fake_only
+    def test_the_keeper_strips_an_older_keeper_s_tab_badges_and_moves_pane_ones_to_the_new_icon(self):
+        self.badged_team()
+        doc, version = self.hc.doc_get()
+        tabs = doc["spaces"][0]["tabs"]
+        tabs[0]["name"], tabs[1]["name"] = "operator ⚙1", "team ↻3"
+        tabs[1]["root"]["children"][0]["title"] = "@lead-dev ⚙2"
+        tabs.append({"id": "other", "name": "team ⚙1", "root": {"id": "r9", "type": "row", "children": [
+            {"id": "p9", "type": "block", "content": {"terminal": "t-other"}}]}})
+        doc["spaces"][0]["name"] = "pro"
+        self.hc.doc_set(doc, version)
+        self.keeper.tick()
+        value = self.hc.doc_get()[0]
+        self.assertEqual(value["spaces"][0]["name"], "pro")                     # no badge on the workspace
+        self.assertEqual([tab["name"] for tab in value["spaces"][0]["tabs"]],
+                         ["operator", "team", "team ⚙1"])                       # another team's tab is its keeper's
+        self.assertEqual(self.badge_names()[1], [None, "@lead-dev ↻2", "@reviewer ↻1", None])
 
 
 if __name__ == "__main__":

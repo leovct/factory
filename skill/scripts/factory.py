@@ -463,24 +463,23 @@ def shells_word(count):
     return f"{count} shell" + ("" if count == 1 else "s")
 
 
-BADGE = re.compile(r" ⚙\d+$")
+BADGE = re.compile(r" [⚙↻]\d+$")   # ⚙ is the badge older keepers wrote: still stripped
 
 
 def badged(text, count):
-    """A pane or tab name with its display-only shell badge: hc's own labels never carry it."""
+    """A pane name with its display-only shell badge: hc's own labels never carry it."""
     base = BADGE.sub("", text)
-    return f"{base} ⚙{count}" if count else base
+    return f"{base} ↻{count}" if count else base
 
 
 def badge_layout(doc, panes, tabs):
-    """Badge the titled panes in panes ({terminal: count}) and the named tabs in tabs ({tab id: count}).
-    -> whether the doc changed."""
+    """Badge the titled panes in panes ({terminal: count}) and strip any badge from the tabs in tabs (tab ids):
+    only panes carry one. -> whether the doc changed."""
     changed = False
     for _, tab in _layout_tabs(doc):
-        if tab["id"] in tabs and isinstance(tab.get("name"), str):
-            name = badged(tab["name"], tabs[tab["id"]])
-            changed |= name != tab["name"]
-            tab["name"] = name
+        if tab["id"] in tabs and isinstance(tab.get("name"), str) and BADGE.search(tab["name"]):
+            tab["name"] = BADGE.sub("", tab["name"])
+            changed = True
         for block in _pane_blocks(tab["root"]):
             terminal = block["content"].get("terminal")
             if terminal in panes and isinstance(block.get("title"), str):
@@ -2933,28 +2932,25 @@ class Keeper:
         self._show_title()
 
     def _show_badges(self, view):
-        """Each member pane's background-shell count in the hc UI, their sum on the team tab and the operator's own
-        on its tab. The doc is read every tick, so a badge another writer dropped comes back; it is written only
-        when a name differs."""
+        """Each member pane's background-shell count in the hc UI, on its pane's title only ("@lead-dev ↻1"); the
+        team and operator tabs lose any badge an older keeper left. The doc is read every tick, so a badge another
+        writer dropped comes back; it is written only when a name differs."""
         layout = self.team.get("layout") or {}
-        operator = self.cfg.operator["name"]
         panes = {t["address"]: view.shells(name) for name in self.cfg.members if (t := view.terminal(name))}
-        tabs = {}
-        if isinstance(layout.get("tab"), str):
-            tabs[layout["tab"]] = sum(panes.values())
+        tabs = {layout["tab"]} if isinstance(layout.get("tab"), str) else set()
         own = layout.get("operator_tab")
-        if isinstance(own, dict) and isinstance(own.get("id"), str) and own["id"] not in tabs:
-            tabs[own["id"]] = view.shells(operator)
-        self._badged = set(panes), set(tabs)
+        if isinstance(own, dict) and isinstance(own.get("id"), str):
+            tabs.add(own["id"])
+        self._badged = set(panes), tabs
         reason = edit_layout(self.hc, lambda doc: badge_layout(doc, panes, tabs))
         if reason is not None:
             self._report("badges", f"shell badges not shown: {reason}")
 
     def _clear_badges(self):
-        """Strip the badges this keeper wrote, so none outlives it on a stopped team's tabs."""
+        """Strip the badges this keeper wrote, so none outlives it on a stopped team's panes."""
         if self._badged is None:
             return
-        panes, tabs = ({key: 0 for key in keys} for keys in self._badged)
+        panes, tabs = {key: 0 for key in self._badged[0]}, self._badged[1]
         reason = edit_layout(self.hc, lambda doc: badge_layout(doc, panes, tabs))
         if reason is not None:
             self.emit(f"shell badges not cleared: {reason}")
