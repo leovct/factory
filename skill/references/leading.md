@@ -61,7 +61,7 @@ After you press Esc in a working Claude Code member’s pane, check `factory.py 
 | Status | Action |
 |---|---|
 | `working` | Let the member work. |
-| `idle` or `done` | Check who actually owes a report before asking. Followed by `N shells`, a Claude Code member still has a background run going that will start its next turn: treat it as `working`, and give it no new task. The hc UI shows the same count as a `⚙N` badge on its pane and the team tab. |
+| `idle` or `done` | Check who actually owes a report before asking. Followed by `N shells`, a Claude Code member still has a background run going that will start its next turn: treat it as `working`, and give it no new task. The hc UI shows the same count as a `↻N` badge in its pane's name (`@lead-dev ↻1`); tabs and the workspace carry none. |
 | `blocked` | Resolve the block if authorized. Ask the owner when only they can, unless a [standing order](#standing-orders) is in force. |
 | `error` | Reassign, or retry after the provider's delay. |
 | `starting` | Let `up` finish its readiness check. |
