@@ -348,6 +348,7 @@ class View:
         self.strays: list[dict] = []
         self._live: dict[str, dict] = {}
         self._finished: dict[str, dict] = {}
+        self._shells: dict[int, int] | None = None
         for record in sorted(records, key=lambda t: t["created_ms"], reverse=True):
             labels = record["labels"]
             kind, name = labels.get("factory.kind"), labels.get("factory.member")
@@ -387,6 +388,80 @@ class View:
         if record.get("status") is None:
             return "gone" if record.get("reported") else "starting"
         return record["status"]["state"]
+
+    def shells(self, name: str) -> int:
+        """Shells a Claude Code member left running after its turn ended (background Bash runs); 0 otherwise.
+        Read between turns only: a working turn's own foreground shell looks the same."""
+        record = self.terminal(name)
+        status = (record or {}).get("status") or {}
+        if status.get("state") not in ("idle", "done") or harness_for_app(status.get("app")) != "claude":
+            return 0
+        if self._shells is None:
+            self._shells = snapshot_shells({pid for live in self._live.values() for pid in _harness_pids(live)})
+        return sum(self._shells.get(pid, 0) for pid in _harness_pids(record))
+
+
+PROC = pathlib.Path("/proc")
+SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"   # Claude Code runs each Bash call as `zsh -c source …/snapshot-…`
+
+
+def _harness_pids(record):
+    """The terminal's own pid and its foreground pid: a member runs its harness directly, an operator under a shell."""
+    return {pid for pid in (record.get("pid"), (record.get("foreground") or {}).get("pid")) if isinstance(pid, int)}
+
+
+def snapshot_shells(pids):
+    """{pid: its direct children that are Claude Code Bash shells}, from /proc. Unreadable processes count as none."""
+    counts = {}
+    if not pids:
+        return counts
+    try:
+        entries = [entry for entry in PROC.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return counts
+    for entry in entries:
+        try:
+            stat_text = (entry / "stat").read_text()
+            ppid = int(stat_text[stat_text.rindex(")") + 2:].split()[1])   # comm may hold spaces and parentheses
+            if ppid not in pids:
+                continue
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except (OSError, ValueError, IndexError):
+            continue                     # gone since the listing, or not ours to read
+        if b"-c" in argv[1:2] and any(SNAPSHOT_SHELL.encode() in arg for arg in argv[2:]):
+            counts[ppid] = counts.get(ppid, 0) + 1
+    return counts
+
+
+def shells_word(count):
+    return f"{count} shell" + ("" if count == 1 else "s")
+
+
+BADGE = re.compile(r" ⚙\d+$")
+
+
+def badged(text, count):
+    """A pane or tab name with its display-only shell badge: hc's own labels never carry it."""
+    base = BADGE.sub("", text)
+    return f"{base} ⚙{count}" if count else base
+
+
+def badge_layout(doc, panes, tabs):
+    """Badge the titled panes in panes ({terminal: count}) and the named tabs in tabs ({tab id: count}).
+    -> whether the doc changed."""
+    changed = False
+    for _, tab in _layout_tabs(doc):
+        if tab["id"] in tabs and isinstance(tab.get("name"), str):
+            name = badged(tab["name"], tabs[tab["id"]])
+            changed |= name != tab["name"]
+            tab["name"] = name
+        for block in _pane_blocks(tab["root"]):
+            terminal = block["content"].get("terminal")
+            if terminal in panes and isinstance(block.get("title"), str):
+                title = badged(block["title"], panes[terminal])
+                changed |= title != block["title"]
+                block["title"] = title
+    return changed
 
 
 def team_view(hc: Hc, team: str) -> View:
@@ -2486,11 +2561,12 @@ def _member_terminals(view, cfg):
 
 def quiet_now(view, box, cfg, wall_now, monotonic_now, inflight, op_null_since, held=()):
     """keeper.md §6: whether the team is quiet now. Quiet and ready notes are left out of the heads they could hide."""
-    if not view.operator_reachable or view.operator["status"]["state"] == "working" or inflight:
+    if (not view.operator_reachable or view.operator["status"]["state"] == "working" or inflight
+            or view.shells(cfg.operator["name"])):
         return False
     for name in cfg.members:
         t = view.terminal(name)
-        if t is not None and (t.get("status") or {}).get("state") == "working":
+        if t is not None and ((t.get("status") or {}).get("state") == "working" or view.shells(name)):
             return False
         if view.state(name) == "starting" and wall_now - t["created_ms"] / 1000 < LAUNCH_TIMEOUT:
             return False
@@ -2592,6 +2668,7 @@ class Keeper:
         self.draining = None                 # the newer build on disk this keeper drains for, then execs
         self._version_at = 0                 # monotonic time of the next look at the installed build
         self._title = None
+        self._badges = None                  # the (pane, tab) shell counts last written to the layout
         self._told = False                   # the operator has a quiet note for this interval
         self._quiet_epoch = 0                # bumped by every tick that does not see the team quiet and eligible
         self._eligible = False
@@ -2819,6 +2896,7 @@ class Keeper:
                 self._quiet(view, now)
             if self.damaged is None and not self.draining:   # draining: no new claims, only settlements
                 self._deliver(view, now)
+            self._show_badges(view)
             operator = self.cfg.operator["name"]
             if (self.team.get("up") is not True and not self.inflight
                     and (not view.operator_reachable or not self.box.waking_pending(operator))):
@@ -2826,6 +2904,27 @@ class Keeper:
         except (LogDamage, NotStored, OSError) as error:
             self._log_failed(error)
         self._show_title()
+
+    def _show_badges(self, view):
+        """Each member pane's background-shell count in the hc UI, their sum on the team tab and the operator's own
+        on its tab; the layout is written only when a count changes."""
+        layout = self.team.get("layout") or {}
+        operator = self.cfg.operator["name"]
+        panes = {t["address"]: view.shells(name) for name in self.cfg.members if (t := view.terminal(name))}
+        tabs = {}
+        if isinstance(layout.get("tab"), str):
+            tabs[layout["tab"]] = sum(panes.values())
+        own = layout.get("operator_tab")
+        if isinstance(own, dict) and isinstance(own.get("id"), str) and own["id"] not in tabs:
+            tabs[own["id"]] = view.shells(operator)
+        wanted = panes, tabs
+        if wanted == self._badges:
+            return
+        reason = edit_layout(self.hc, lambda doc: badge_layout(doc, panes, tabs))
+        if reason is None:
+            self._badges = wanted
+        else:
+            self._report("badges", f"shell badges not shown: {reason}")
 
     def _store_note(self, text, meta):
         ident = self.log.add("factory", [self.cfg.operator["name"]], text, kind="note", meta=meta)[0]
@@ -3137,7 +3236,8 @@ class Keeper:
             record = view.terminal(name) if name in self.cfg.members else None
             waiting = held_waiting(self.box, name)
             meta = {"what": "held", "about": name, "since": since}
-            if (record is None or (record.get("status") or {}).get("state") not in ("idle", "done") or not waiting
+            if (record is None or (record.get("status") or {}).get("state") not in ("idle", "done") or view.shells(name)
+                    or not waiting
                     or any(m.get("kind") == "note" and m.get("meta") == meta for m in self.box.msgs.values())):
                 self.held_seen.pop((name, since), None)
                 continue
@@ -3648,7 +3748,7 @@ def name_operator_tab(doc, terminal, name, team_tab, previous):
     if isinstance(previous, dict):
         old = tabs.get(previous.get("id")) if isinstance(previous.get("id"), str) else None
         old_name = previous.get("name")
-        if old is not None and old_name and old.get("name") == old_name and old["id"] != team_tab:
+        if old is not None and old_name and BADGE.sub("", old.get("name") or "") == old_name and old["id"] != team_tab:
             if location is None or location[1] == old["id"]:
                 if target is None:
                     return previous, False
@@ -6552,7 +6652,9 @@ def cmd_status(args):
             + [(n, p["role"], p["harness"], p["model"] or "?", p["thinking"])
                for n, p in ((n, plan(cfg, n, state)) for n in cfg.members)]):
         live, finished = view.terminal(name), view.finished(name)
-        rows.append(("@" + name, role, harness, model, thinking, view.state(name),
+        shells = view.shells(name)
+        rows.append(("@" + name, role, harness, model, thinking,
+                     view.state(name) + (f", {shells_word(shells)}" if shells else ""),
                      str(live["turn"]) if live else "", (live or finished or {}).get("address", "")))
     print_table(rows)
     print(f"@{operator}'s row is from factory.toml; Factory cannot see what its pane runs.")   # #277

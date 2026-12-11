@@ -16763,5 +16763,168 @@ class LiveFlags(unittest.TestCase):
                 self.assertIn(f, help_text, f"{harness} --help no longer mentions {f}")
 
 
+SNAPSHOT_ARGV = ["/usr/bin/zsh", "-c", "source /home/u/.claude/shell-snapshots/snapshot-zsh-1-x.sh && eval 'make test'"]
+
+
+class BackgroundShellTests(TeamCase):
+    """#50: a Claude Code member whose turn ended with a Bash run still going is busy, in status and in the hc UI."""
+
+    def fake_proc(self, *procs):
+        """A /proc of (pid, ppid, argv) entries, put in place of the real one."""
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(prefix="fake-proc-")))
+        for pid, ppid, argv in procs:
+            entry = root / str(pid)
+            entry.mkdir()
+            (entry / "stat").write_text(f"{pid} (odd) name) S {ppid} 1 1 0\n")
+            (entry / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in argv) + b"\0")
+        (root / "self").mkdir()
+        self.enterContext(patch.object(factory, "PROC", root))
+        return root
+
+    @staticmethod
+    def record(name, pid, state="done", app="claude-code", kind="member", foreground=None):
+        return {"address": f"t-{name}", "state": "live", "created_ms": 0, "pid": pid,
+                "foreground": {"pid": foreground or pid}, "status": {"state": state, "app": app},
+                "labels": {"factory.kind": kind, "factory.member": name}}
+
+    def claude_member(self, name, pid, state="done", kind="member"):
+        labels = {"factory.team": self.team, "factory.kind": kind, "factory.member": name,
+                  "factory.dir": str(self.state_dir), "name": f"@{name}"}
+        term = self.fake.add(labels, state, pid=pid, foreground={"pid": pid})
+        self.fake.set_status(term, state, app="claude-code")
+        return term
+
+    def test_snapshot_shells_counts_direct_bash_children_only(self):
+        self.fake_proc((200, 100, SNAPSHOT_ARGV),              # a background run
+                       (201, 200, SNAPSHOT_ARGV),              # its subshell: not a child of the harness
+                       (202, 100, ["/usr/bin/zsh", "-c", "ls"]),
+                       (203, 100, ["node", "/x/shell-snapshots/snapshot-1.sh"]),   # no -c: not a Bash call
+                       (204, 100, SNAPSHOT_ARGV),
+                       (300, 999, SNAPSHOT_ARGV))
+        self.assertEqual(factory.snapshot_shells({100, 150}), {100: 2})
+        self.assertEqual(factory.snapshot_shells(set()), {})
+        with patch.object(factory, "PROC", pathlib.Path(self.state_dir) / "missing"):
+            self.assertEqual(factory.snapshot_shells({100}), {})
+
+    def test_view_counts_shells_of_claude_code_between_turns_only(self):
+        self.fake_proc(*((1000 + pid, pid, SNAPSHOT_ARGV) for pid in (10, 11, 12, 13, 15)))
+        view = factory.View([self.record("done", 10), self.record("working", 11, state="working"),
+                             self.record("codex", 12, app="codex"), self.record("idle", 13, state="idle"),
+                             self.record("operator", 14, kind="operator", foreground=15),
+                             self.record("quiet", 16)])
+        self.assertEqual({n: view.shells(n) for n in ("done", "working", "codex", "idle", "operator", "quiet", "none")},
+                         {"done": 1, "working": 0, "codex": 0, "idle": 1, "operator": 1, "quiet": 0, "none": 0})
+
+    @fake_only
+    def test_status_shows_the_count_next_to_the_state(self):
+        self.fake_proc((900, 500, SNAPSHOT_ARGV), (901, 500, SNAPSHOT_ARGV), (902, 501, SNAPSHOT_ARGV))
+        self.claude_member("lead-dev", 500)
+        self.claude_member("reviewer", 501, state="idle")
+        self.claude_member("pm", 502)
+        code, out, err = self.cmd(None, "status")
+        self.assertEqual(code, 0, out + err)
+        self.assertRegex(out, r"@lead-dev +.* done, 2 shells +0 +t\d+")
+        self.assertRegex(out, r"@reviewer +.* idle, 1 shell +0 +t\d+")
+        self.assertRegex(out, r"@pm +.* done +0 +t\d+")
+
+    @fake_only
+    def test_a_member_or_operator_with_a_running_shell_keeps_the_team_busy(self):
+        operator = self.terminal("operator", kind="operator")[0]
+        self.briefed("lead-dev", self.claude_member("lead-dev", 500))
+        proc = self.fake_proc((900, 500, SNAPSHOT_ARGV))
+
+        def quiet():
+            view = factory.team_view(self.hc, self.team)
+            return factory.quiet_now(view, self.log.read_box()[1], self.cfg, self.clock.time(),
+                                     self.clock.monotonic(), {}, None)
+        self.assertFalse(quiet())
+        shutil.rmtree(proc / "900")
+        self.assertTrue(quiet())
+        self.fake.set_status(operator, "done", app="claude-code")
+        self.fake_operator_pid(operator, 600)
+        (proc / "901").mkdir()
+        (proc / "901" / "stat").write_text("901 (zsh) S 600 1 1\n")
+        (proc / "901" / "cmdline").write_bytes("\0".join(SNAPSHOT_ARGV).encode())
+        self.assertFalse(quiet())                                         # the operator's own run
+
+    @fake_only
+    def test_a_held_member_with_a_running_shell_is_not_noted_idle(self):
+        self.terminal("operator", kind="operator")
+        self.briefed("lead-dev", self.claude_member("lead-dev", 500))
+        proc = self.fake_proc((900, 500, SNAPSHOT_ARGV))
+        factory.set_held(self.state_dir, ["lead-dev"], True)
+        self.log.add("pm", ["lead-dev"], "ordinary")
+
+        def held_notes():
+            records = [json.loads(line) for line in self.log.path.read_bytes().splitlines()]
+            return [r for r in records if r["t"] == "msg" and r["kind"] == "note" and r["meta"].get("what") == "held"]
+        for _ in range(2):
+            self.keeper.tick()
+            self.clock.sleep(self.cfg.quiet_grace + 5)
+        self.keeper.tick()
+        self.assertEqual(held_notes(), [])
+        shutil.rmtree(proc / "900")
+        for _ in range(2):
+            self.keeper.tick()
+            self.clock.sleep(self.cfg.quiet_grace + 5)
+        self.keeper.tick()
+        self.assertEqual(len(held_notes()), 1)
+
+    def fake_operator_pid(self, term, pid):
+        with self.fake.state() as state:
+            state["terminals"][term].update(pid=pid, foreground={"pid": pid})
+
+    @fake_only
+    def test_keeper_badges_panes_and_tabs_without_touching_labels(self):
+        operator = self.terminal("operator", kind="operator")[0]
+        self.fake_operator_pid(operator, 600)
+        self.fake.set_status(operator, "done", app="claude-code")
+        lead, reviewer = self.claude_member("lead-dev", 500), self.claude_member("reviewer", 501)
+        for name, term in (("lead-dev", lead), ("reviewer", reviewer)):
+            self.briefed(name, term)
+        doc = {"spaces": [{"id": "sp", "name": "", "tabs": [
+            {"id": "op", "name": "operator", "root": {"id": "r0", "type": "row", "children": [
+                {"id": "p0", "type": "block", "content": {"terminal": operator}}]}},
+            {"id": "tm", "name": "team", "root": {"id": "r1", "type": "row", "children": [
+                {"id": "p1", "type": "block", "title": "@lead-dev", "content": {"terminal": lead}},
+                {"id": "p2", "type": "block", "title": "@reviewer", "content": {"terminal": reviewer}}]}}]}]}
+        self.hc.doc_set(doc, self.hc.doc_get()[1])
+        factory.update_team(self.state_dir, layout={"space": "sp", "tab": "tm", "operator_tab": {"id": "op",
+                                                                                                   "name": "operator"}})
+        proc = self.fake_proc((900, 500, SNAPSHOT_ARGV), (901, 500, SNAPSHOT_ARGV), (902, 501, SNAPSHOT_ARGV),
+                              (903, 600, SNAPSHOT_ARGV))
+
+        def names():
+            value = self.hc.doc_get()[0]
+            return ([tab["name"] for tab in value["spaces"][0]["tabs"]],
+                    [block.get("title") for block in factory.blocks(value).values()])
+        labels = {t["address"]: dict(t["labels"]) for t in self.hc.list(self.team)}
+        self.keeper.tick()
+        self.assertEqual(names(), (["operator ⚙1", "team ⚙3"], [None, "@lead-dev ⚙2", "@reviewer ⚙1"]))
+        version = self.hc.doc_get()[1]
+        self.keeper.tick()
+        self.assertEqual(self.hc.doc_get()[1], version)                   # unchanged counts: no write
+        for pid in (900, 902, 903):
+            shutil.rmtree(proc / str(pid))
+        self.keeper.tick()
+        self.assertEqual(names(), (["operator", "team ⚙1"], [None, "@lead-dev ⚙1", "@reviewer"]))
+        self.fake.set_status(lead, "working", app="claude-code")         # its own turn: no badge
+        self.keeper.tick()
+        self.assertEqual(names(), (["operator", "team"], [None, "@lead-dev", "@reviewer"]))
+        for term, before in labels.items():
+            after = next(t for t in self.hc.list(self.team) if t["address"] == term)["labels"]
+            self.assertEqual({k: v for k, v in after.items() if k != "factory.last"},
+                             {k: v for k, v in before.items() if k != "factory.last"})
+
+    def test_a_badged_operator_tab_keeps_its_factory_name(self):
+        doc = {"spaces": [{"id": "sp", "tabs": [
+            {"id": "op", "name": "operator ⚙2", "root": {"id": "r0", "type": "row", "children": [
+                {"id": "p0", "type": "block", "content": {"terminal": "t1"}}]}}]}]}
+        named, changed = factory.name_operator_tab(doc, "t1", "operator", "tm", {"id": "op", "name": "operator"})
+        self.assertEqual((named, changed), ({"id": "op", "name": "operator"}, False))
+        self.assertEqual(factory.badged("team ⚙3", 0), "team")
+        self.assertEqual(factory.badged("team", 4), "team ⚙4")
+
+
 if __name__ == "__main__":
     unittest.main()
