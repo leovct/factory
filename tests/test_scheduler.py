@@ -407,6 +407,21 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(self.tracker.writes, [("comment", n)])
                 self.tracker.issues[n]["state"] = "closed"
 
+    def test_recovery_leaves_a_team_review_draft_open(self):
+        # A Work project draft whose PR waits for the team's review stays open until that PR merges.
+        project = FakeProject(statuses=("Idea", "Pile", "In Progress", "Monitoring", "Team review", "Waiting", "Done",
+                                        "Reference"))
+        project.add("<!-- watch-key: deploy/deploy -->\n\n- Link: https://ci/1", "Team review")
+        self.tracker = scheduler.DraftTracker(scheduler.Config(None, None, None, "o/10"), self.now, PARIS, False,
+                                              io.StringIO())
+        with patch.object(scheduler.subprocess, "run", side_effect=project.run):
+            self.assertEqual(self.run_check(("deploy", "deploy failed", "https://ci/1")), [])
+            out = self.run_check()
+        self.assertEqual(out, ["recovered\tdeploy\thttps://github.com/users/o/projects/8?pane=issue&itemId=101"
+                               "\theld, left open"])
+        self.assertEqual(project.items[0]["status"], "Team review")
+        self.assertIn("Left open: someone is working on it.", project.items[0]["content"]["body"])
+
     def test_held_ticket_failing_again_then_recovering_gets_a_new_note(self):
         self.file_one()
         self.tracker.issues[1]["assignee"] = "bob"
@@ -917,6 +932,7 @@ class StatusTests(unittest.TestCase):
             item("app#6", "Done", closed_at=at, title="fix: x"),
             item("app#7", "Todo", agent="dev-4"),
             item("lib#8", "Blocked", updated=at, title="chore: y"),
+            item("lib#9", "Team review", updated=at, title="fix: z"),
         ], people={"bob": "Bob B"})
         found = scheduler.worked_items(board, self.since, self.until, "ada", {"ada": "Ada"})
         self.assertEqual([(f["key"].rsplit("/", 1)[1], f["project"], f["category"], f["state"], f["title"])
@@ -928,8 +944,11 @@ class StatusTests(unittest.TestCase):
             ("5", "app", "Améliorations", "en cours d'implémentation", "run the tests twice"),
             ("6", "app", "Correctifs", "mergé", "x"),
             ("8", "lib", "Améliorations", "blocked", "y"),
+            ("9", "lib", "Correctifs", "en revue par l'équipe", "z"),
         ])
         self.assertEqual(found[0]["key"], found[0]["url"])
+        english = scheduler.worked_items(board, self.since, self.until, lang="en")
+        self.assertEqual(english[-1]["state"], "in team review")
 
     def test_body(self):
         at = "2026-12-09T08:00:00Z"
