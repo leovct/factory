@@ -3009,13 +3009,15 @@ class Keeper:
             return
         account, wall = self.cfg.account, self.clock.time()
         record = usage_stopped(self.team.get("usage_stop"), account, wall)
-        if record is None:
+        if record is None or record.get("forced"):     # up --force: another window, or a later reset, still stops
             terminals = [t for t in (view.operator, *(view.terminal(n) for n in self.cfg.members)) if t]
-            crossing = usage_crossing(*usage_reading(terminals, account), self.cfg.usage_stop,
-                                      self.team.get("up_at"), wall)
-            if crossing is None:
-                return
-            record = self._usage_fire(view, account, *crossing)
+            windows, backstop = usage_reading(terminals, account)
+            if record is not None:                       # the forced window, until its reset, is covered
+                windows = {w: v for w, v in windows.items()
+                           if w != record.get("window") or v[0] > (record.get("resets_at") or 0)}
+            crossing = usage_crossing(windows, backstop, self.cfg.usage_stop, self.team.get("up_at"), wall)
+            if crossing is not None:
+                record = self._usage_fire(view, account, *crossing)
             if record is None:
                 return
         if record.get("forced") or self._usage_done == record:

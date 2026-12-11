@@ -17296,6 +17296,15 @@ class UsageStopTests(LiveTeamCase):
         self.keeper.tick()                                                         # forced: no second stop
         self.assertEqual(len(self.notes("usage_stop")), 1)
         self.assertTrue(factory.read_team(self.state_dir)["up"])
+        term = self.member_terms()["lead-dev"]
+        self.usage(95, term=term)                                                  # same 5h window: still forced
+        self.keeper.tick()
+        self.assertEqual(len(self.notes("usage_stop")), 1)
+        self.hc.label(term, {"agent.usage": f"95,{self.resets},92,{self.resets + 86400}"})
+        self.keeper.tick()                                                         # the 7d window crosses too
+        self.assertEqual(len(self.notes("usage_stop")), 2)
+        record = self.record()
+        self.assertEqual((record["window"], record["pct"], record.get("forced")), ("7d", 92, None))
 
     def test_up_clears_a_lapsed_or_other_account_stop(self):
         for record in ({"account": self.account, "window": "5h", "pct": 90, "resets_at": int(time.time()) - 1},
