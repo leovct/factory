@@ -16891,8 +16891,9 @@ class BackgroundShellTests(TeamCase):
         with self.fake.state() as state:
             state["terminals"][term].update(pid=pid, foreground={"pid": pid})
 
-    @fake_only
-    def test_keeper_badges_panes_and_tabs_without_touching_labels(self):
+    def badged_team(self):
+        """An operator tab and a team tab of two members, with shells running: lead-dev 2, reviewer 1, operator 1.
+        -> (operator, lead, reviewer, proc)."""
         operator = self.terminal("operator", kind="operator")[0]
         self.fake_operator_pid(operator, 600)
         self.fake.set_status(operator, "done", app="claude-code")
@@ -16910,11 +16911,17 @@ class BackgroundShellTests(TeamCase):
                                                                                                    "name": "operator"}})
         proc = self.fake_proc((900, 500, SNAPSHOT_ARGV), (901, 500, SNAPSHOT_ARGV), (902, 501, SNAPSHOT_ARGV),
                               (903, 600, SNAPSHOT_ARGV))
+        return operator, lead, reviewer, proc
 
-        def names():
-            value = self.hc.doc_get()[0]
-            return ([tab["name"] for tab in value["spaces"][0]["tabs"]],
-                    [block.get("title") for block in factory.blocks(value).values()])
+    def badge_names(self):
+        value = self.hc.doc_get()[0]
+        return ([tab["name"] for tab in value["spaces"][0]["tabs"]],
+                [block.get("title") for block in factory.blocks(value).values()])
+
+    @fake_only
+    def test_keeper_badges_panes_and_tabs_without_touching_labels(self):
+        _, lead, _, proc = self.badged_team()
+        names = self.badge_names
         labels = {t["address"]: dict(t["labels"]) for t in self.hc.list(self.team)}
         self.keeper.tick()
         self.assertEqual(names(), (["operator ⚙1", "team ⚙3"], [None, "@lead-dev ⚙2", "@reviewer ⚙1"]))
@@ -16932,6 +16939,35 @@ class BackgroundShellTests(TeamCase):
             after = next(t for t in self.hc.list(self.team) if t["address"] == term)["labels"]
             self.assertEqual({k: v for k, v in after.items() if k != "factory.last"},
                              {k: v for k, v in before.items() if k != "factory.last"})
+
+    @fake_only
+    def test_a_badge_another_writer_drops_comes_back_on_the_next_tick(self):
+        self.badged_team()
+        self.keeper.tick()
+        badged = (["operator ⚙1", "team ⚙3"], [None, "@lead-dev ⚙2", "@reviewer ⚙1"])
+        self.assertEqual(self.badge_names(), badged)
+        doc, version = self.hc.doc_get()
+        doc["spaces"][0]["tabs"][0]["name"] = "operator"               # `up` or Léo renames it, counts unchanged
+        self.hc.doc_set(doc, version)
+        self.keeper.tick()
+        self.assertEqual(self.badge_names(), badged)
+
+    @fake_only
+    def test_the_keeper_strips_its_badges_when_it_stops(self):
+        self.badged_team()
+        keeper_term, _ = self.terminal("keeper", kind="keeper")
+        tick = self.keeper.tick
+
+        def tick_then_stop():
+            tick()
+            self.assertEqual(self.badge_names(), (["operator ⚙1", "team ⚙3"], [None, "@lead-dev ⚙2", "@reviewer ⚙1"]))
+            self.keeper.stop = "team is down"
+        with (patch.dict(os.environ, {"HC_TERMINAL_ID": keeper_term}),
+              patch.object(self.keeper, "tick", side_effect=tick_then_stop)):
+            self.assertEqual(self.keeper.run(), 0)
+        self.assertTrue(self.hc._closed)
+        self.hc = factory.Hc(bin=self.hc.bin, timeout=self.hc.timeout)   # the keeper closed its own client
+        self.assertEqual(self.badge_names(), (["operator", "team"], [None, "@lead-dev", "@reviewer"]))
 
     def test_a_badged_operator_tab_keeps_its_factory_name(self):
         doc = {"spaces": [{"id": "sp", "tabs": [
