@@ -1212,6 +1212,7 @@ CATALOG_MEMBERS = {
     "pm": {"harness": "pi", "model": "deepseek/deepseek-v4.1-flash-1017", "thinking": "low"},
     "scheduler": {"harness": "claude", "model": "claude-haiku-5-5", "thinking": "low"},
     "qa": {"harness": "claude", "model": "claude-sonnet-5-5", "thinking": "medium"},
+    "dev": {"harness": "claude", "model": "claude-sonnet-5-5", "thinking": "medium"},
 }
 CATALOG = formation(CATALOG_MEMBERS)
 UI = formation({n: CATALOG_MEMBERS[n] for n in ("lead-dev", "frontend-dev", "reviewer", "pm")})
@@ -1337,6 +1338,25 @@ class UpTests(unittest.TestCase):
             self.assertIn("z-ai/glm-5.3 is not a Claude model", out)
             self.assertIn("claude-opus-9 is not among", result.stderr)
             self.assertIn("no model set", out)
+
+    def test_dev_role_is_a_developer_named_apart_from_lead_devs(self):
+        # Cheaper-model developers run as @dev, @dev-2 beside the lead-devs, with the developers' worktree rules.
+        sonnet = {"harness": "claude", "model": "claude-sonnet-5-5", "thinking": "medium", "worktree": True}
+        brief = formation({"lead-dev": CATALOG_MEMBERS["lead-dev"], "dev": sonnet, "dev-2": {**sonnet, "role": "dev"}})
+        with Env(brief) as e:
+            with patch.dict(os.environ, e.env, clear=True):
+                cfg = factory.Config(e.repo)
+                for name in ("dev", "dev-2"):
+                    m = factory.plan(cfg, name)
+                    self.assertEqual(m["role"], "dev")
+                    self.assertTrue(m["reusable"], name)
+                    prompt = factory.member_prompt(m, "operator", cfg)
+                    self.assertIn("Stay in your worktree.", prompt)
+                    self.assertIn("send operator what you found", prompt)
+        with Env(formation({"lead-dev-3": {**sonnet, "role": "dev"}})) as e:
+            refused = e.run("check", "lead-dev-3", check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("more of that role are @dev-2", refused.stdout + refused.stderr)
 
     def test_on_start_step_leads_every_closing_of_its_role_only(self):
         # The scheduler answered the closing's ready or pickup line and skipped its timer setup (agents#16).
@@ -13159,13 +13179,14 @@ class ConfigTests(unittest.TestCase):
                 self.assertIn(f"| **operator** | {expected} |", e.run("brief").stdout)
 
     def test_the_role_set(self):
-        """#334: nine roles, each with the thinking default and read-only mark it launches with."""
+        """#334: nine roles and the fork's dev, each with the thinking default and read-only mark it launches with."""
         roles = {p.stem: factory.parse_role(p) for p in (factory.SKILL / "roles").glob("*.md")}
         self.assertEqual({name: (meta["thinking"], meta["readonly"]) for name, (meta, _) in roles.items()}, {
-            "architect": ("high", "false"), "designer": ("high", "true"), "frontend-dev": ("medium", "false"),
+            "architect": ("high", "false"), "designer": ("high", "true"), "dev": ("medium", "false"),
+            "frontend-dev": ("medium", "false"),
             "lead-dev": ("medium", "false"), "pm": ("high", "false"), "qa": ("medium", "false"),
             "researcher": ("high", "true"), "reviewer": ("high", "true"), "scheduler": ("low", "false")})
-        self.assertEqual(factory.DEVELOPER_ROLES, {"lead-dev", "frontend-dev"})
+        self.assertEqual(factory.DEVELOPER_ROLES, {"lead-dev", "frontend-dev", "dev"})
         for name in ("frontend-dev", "designer", "qa"):                  # not only a browser
             body = roles[name][1]
             self.assertIn("real interface", body, name)
@@ -13182,7 +13203,7 @@ class ConfigTests(unittest.TestCase):
                 with self.subTest(role=role, brief=brief), Env(brief) as e:
                     result = e.run("check", check=False)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(f"no role {role!r}; roles are ['architect', 'designer', 'frontend-dev', 'lead-dev',"
+                    self.assertIn(f"no role {role!r}; roles are ['architect', 'designer', 'dev', 'frontend-dev', 'lead-dev',"
                                   f" 'pm', 'qa', 'researcher', 'reviewer', 'scheduler']. The {role} role was removed: {hint}\n",
                                   result.stderr)
         with Env(team_brief('[members.wizard]\nharness = "claude"')) as e:
@@ -16420,13 +16441,13 @@ class SkillTextTests(unittest.TestCase):
         self.assertEqual(list(live), ["lead-dev", "reviewer"])
         members, favourites = self.template_formation()
         self.assertEqual(set(members), {"lead-dev", "reviewer", "architect", "architect-2", "lead-dev-2", "pm",
-                                        "frontend-dev", "designer", "qa", "researcher", "reviewer-2", "scheduler"})
+                                        "frontend-dev", "designer", "qa", "researcher", "reviewer-2", "scheduler", "dev"})
         with Env(formation(members)) as e:
             cfg = factory.Config(e.repo)
             self.assertEqual(set(cfg.members), set(members))
             for name in ("lead-dev", "frontend-dev"):                    # Small: the shared checkout
                 self.assertFalse(factory.plan(cfg, name)["reusable"], name)
-        for name in ("lead-dev", "frontend-dev"):                        # Standard and Elite, as its comments say
+        for name in ("lead-dev", "frontend-dev", "dev"):                 # Standard and Elite, as its comments say
             self.assertNotIn("worktree", members[name])
             members[name]["worktree"] = True
         template = (factory.SKILL / "templates/factory.toml").read_text()
@@ -16434,7 +16455,7 @@ class SkillTextTests(unittest.TestCase):
         self.assertIn("add worktree = true to frontend-dev\n# as to lead-dev.", template)
         with Env(formation(members)) as e:
             cfg = factory.Config(e.repo)
-            for name in ("architect", "architect-2", "lead-dev", "lead-dev-2", "frontend-dev"):
+            for name in ("architect", "architect-2", "lead-dev", "lead-dev-2", "frontend-dev", "dev"):
                 self.assertTrue(factory.plan(cfg, name)["reusable"], name)
         for name, m in members.items():      # each table is a first favourite; architect-2 is its role's second
             expected = (favourites["architect"][1] if name == "architect-2"
@@ -16445,7 +16466,7 @@ class SkillTextTests(unittest.TestCase):
         self.assertEqual([family(n) for n in ("architect", "lead-dev", "reviewer")], ["claude", "claude", "gpt"])
         self.assertNotEqual(family("architect"), family("architect-2"))  # the model-family rule
         for reviewer in ("reviewer", "reviewer-2"):                      # against every developer it checks
-            for developer in ("lead-dev", "lead-dev-2", "frontend-dev"):
+            for developer in ("lead-dev", "lead-dev-2", "frontend-dev", "dev"):
                 self.assertNotEqual(family(reviewer), family(developer), (reviewer, developer))
         self.assertIn("a reviewer from a different family than every developer whose work it checks",
                       (factory.SKILL / "references/cmd_setup.md").read_text())
@@ -16655,7 +16676,7 @@ class SkillTextTests(unittest.TestCase):
                       rows["Plan"])                                      # no plan, no plan commit to record
         self.assertIn("The operator, an architect or pm can commission the researcher", rows["Prepare"])
         pointers = {"researcher": "Prepare", "designer": "Prepare and Review", "architect": "Plan",
-                    "lead-dev": "Build", "frontend-dev": "Build", "reviewer": "Review", "qa": "Review",
+                    "lead-dev": "Build", "frontend-dev": "Build", "dev": "Build", "reviewer": "Review", "qa": "Review",
                     "pm": "Record and continue", "scheduler": "Direction"}
         self.assertEqual(sorted(pointers), sorted(p.stem for p in (factory.SKILL / "roles").glob("*.md")))
         for role, steps in pointers.items():
