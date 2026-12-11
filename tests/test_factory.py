@@ -16669,6 +16669,7 @@ class SkillTextTests(unittest.TestCase):
                             ("Record and continue", "records **merged** with the resulting commit")):
             self.assertIn(state, rows[step], step)
         self.assertIn("one ordinary review request to the reviewer and the tracker owner", rows["Build"])
+        self.assertIn("lead-dev or dev writes, or frontend-dev writes a frontend ticket", rows["Build"])
         self.assertIn("a `dispatch: auto` ticket counts as ready when filed, an owner-dispatched one waits for the owner",
                       rows["Direction"])
         self.assertIn("The planning architect checks fit when present.", rows["Review"])

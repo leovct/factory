@@ -10,7 +10,7 @@ readonly: false
 - For your handoff, see Build in the Workflow section of `{brief}`.
 
 **You output**
-- Working code in existing patterns, with tests for what the ticket changes.
+- Working code in existing patterns, with tests for what the ticket changes, and no secrets or personal data in logs or errors.
 
 **Done when**
 - You checked every criterion; tests, linter and type-checker pass after the last edit.
