@@ -666,7 +666,7 @@ by = "unit"
 test = "TeamCommandTests.test_up_reports_delivered_brief_while_member_is_still_reading"
 
 [[check]]
-id = "QA-108"
+id = "QA-901"
 rule = "A role's on_start step leads its brief's ready closing on a first up and its pickup or new-conversation closing on a later one."
 source = "leovct/agents#16"
 by = "unit"
