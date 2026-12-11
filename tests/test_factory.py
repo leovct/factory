@@ -152,16 +152,29 @@ class HcContract(HcAssertions, unittest.TestCase):
         self.assertEqual(self.check_result("doc.get", {"value": None, "version": 0}), [])
 
     def test_wire_exceptions_are_applied(self):
+        self.assertEqual(HC_FIXTURES["wire_exceptions"], list(live.WIRE_EXCEPTIONS))
         for rule in HC_FIXTURES["wire_exceptions"]:
             with self.subTest(type=rule["type"], field=rule["field"]):
-                self.assertEqual(rule["version"], HC_FIXTURES["hc_version"])
+                self.assertGreaterEqual(live.version_tuple(rule["until"]), factory.HC_MIN)
                 field = HC_FIXTURES["schema"]["types"][rule["type"]][rule["field"]]
                 self.assertEqual(field["required"], rule["applied"]["required"])
         result = HC_FIXTURES["replies"]["terminal.list.all"]["result"]
-        self.assertNotIn("machines", result)
         self.assertEqual(self.check_result("terminal.list", result), [])
-        self.assertEqual(self.check_result("terminal.list", {**result, "machines": []}), [])
+        without = {k: v for k, v in result.items() if k != "machines"}        # hc 0.1.20 with no remote machines
+        self.assertEqual(self.check_result("terminal.list", without), [])
         self.assertTrue(self.check_result("terminal.list", {**result, "machines": [False]}))
+
+    def test_oldest_supported_replies_conform(self):
+        """Replies as hc 0.1.20 sends them, without the fields 0.1.21 added, still conform to fixtures recorded later."""
+        added = {"keeps_running_after_logout", "logout_linger_user"}
+        for name, method in (("hello", "hello"), ("server.status", "server.status")):
+            with self.subTest(method=method):
+                result = HC_FIXTURES["replies"][name]["result"]
+                self.assertTrue(added <= result.keys())
+                self.assertEqual(self.check_result(method, {k: v for k, v in result.items() if k not in added}), [])
+                self.assertEqual(self.check_result(method, {**result, "keeps_running_after_logout": True,
+                                                            "logout_linger_user": "ada"}), [])
+                self.assertTrue(self.check_result(method, {**result, "keeps_running_after_logout": "yes"}))
 
     @fake_only
     def test_fake_replies_conform(self):
@@ -392,7 +405,7 @@ class HcClientTests(unittest.TestCase):
 
     def test_call_returns_result(self):
         self.assertEqual(self.hc.list("team"), [])
-        self.assertEqual(self.hc.version, (0, 1, 20))
+        self.assertEqual(self.hc.version, live.version_tuple(HC_FIXTURES["hc_version"]))
         self.assertEqual(self.hc.core, "fakecore00000000")
         self.assertFalse(self.hc.children)
 
@@ -908,7 +921,11 @@ class HcBackendTests(HcBackend, HcAssertions, unittest.TestCase):
     @real_only
     def test_wire_exceptions_still_hold(self):
         result = self.checked_call(self.hc, "terminal.list", {"all": True})
-        self.assertNotIn("machines", result, "hc now includes machines: recheck the wire exception")
+        rule, = (r for r in live.WIRE_EXCEPTIONS if (r["type"], r["field"]) == ("ListResult", "machines"))
+        if self.hc.version <= live.version_tuple(rule["until"]):
+            self.assertNotIn("machines", result, f"hc {self.hc.version} includes machines: recheck the wire exception")
+        else:
+            self.assertIn("machines", result, f"hc {self.hc.version} omits machines: move the exception's until")
 
     @real_only
     def test_real_replies_conform(self):
@@ -5000,7 +5017,7 @@ class TeamCommandTests(TeamCase):
         code, out, err = self.cmd(self.operator, "status")
         self.assertEqual(code, 0, out + err)
         lines = out.splitlines()
-        self.assertEqual(lines[0], f"factory {factory.VERSION} ({factory.SCRIPT}), hc 0.1.20, team {self.team}")
+        self.assertEqual(lines[0], f"factory {factory.VERSION} ({factory.SCRIPT}), hc {HC_FIXTURES['hc_version']}, team {self.team}")
         self.assertRegex(out, r"@lead-dev +lead-dev +codex +gpt-6-astra +high +idle +0 +t\d+")
         self.assertRegex(out, rf"@reviewer +reviewer +codex +gpt-6-luna +high +gone +{reviewer}")
         self.assertIn("@operator's row is from factory.toml; Factory cannot see what its pane runs.\n", out)   # #277

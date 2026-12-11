@@ -2056,6 +2056,8 @@ def scrubber(core):
     def identity_placeholder(value, key, parent):
         if (parent, key) == ("core", "name") and isinstance(value, str):
             return "<host>"
+        if key == "logout_linger_user" and isinstance(value, str):     # an account name, since hc 0.1.21
+            return "<user>"
         if parent == "login_session" and key in ("id", "user"):
             # In hc 0.1.20 these are the session number and UID, both uint32.
             if type(value) is int:
@@ -2111,14 +2113,20 @@ def scrubber(core):
 
 ERROR_KINDS = {"blocked", "conflict", "finished", "invalid_params", "live", "not_found", "spawn_failed",
                "status_mismatch"}
+# Where a supported hc version's wire departs from the schema it declares. "until" is the last version that does it;
+# a rule applies to fixtures recorded on any version while HC_MIN still reaches it, so they accept both wires.
 WIRE_EXCEPTIONS = (
-    {"version": "0.1.20", "type": "ListResult", "field": "machines",
-     "declared": {"required": True}, "observed": "omitted when there are no remote machines",
+    {"until": "0.1.20", "type": "ListResult", "field": "machines",
+     "declared": {"required": True}, "observed": "omitted when there are no remote machines; sent since 0.1.21",
      "applied": {"required": False}},
 )
 
 
-def schema_extract(replies, version, env):
+def version_tuple(version):
+    return tuple(int(x) for x in version.split(".")[:3])
+
+
+def schema_extract(replies, env):
     """Keep the required keys and JSON types reachable from the recorded success replies."""
     schema = json.loads(subprocess.check_output([HC, "schema"], env=env, timeout=15))
     source = schema["components"]["schemas"]
@@ -2157,8 +2165,10 @@ def schema_extract(replies, version, env):
         return spec
 
     results = {method: describe(methods[method])["ref"] for method in sorted({r["method"] for r in replies.values()})}
-    exceptions = [rule for rule in WIRE_EXCEPTIONS if rule["version"] == version]
+    exceptions = list(WIRE_EXCEPTIONS)
     for rule in exceptions:
+        if version_tuple(rule["until"]) < HC_MIN:
+            raise ValueError(f"remove wire exception for unsupported hc {rule['until']}: {rule['type']}.{rule['field']}")
         field = types[rule["type"]][rule["field"]]
         if any(field.get(key) != value for key, value in rule["declared"].items()):
             raise ValueError(f"remove obsolete wire exception: {rule['type']}.{rule['field']}")
@@ -2243,7 +2253,7 @@ def fixtures(out):
         rec("terminal.list.after_restart", "terminal.list", {"all": True, "labels": {"factory.team": "fix"}})
         scrub = scrubber(qa)
         version = replies["hello"]["result"]["version"]
-        schema, exceptions = schema_extract(replies, version, qa.env)
+        schema, exceptions = schema_extract(replies, qa.env)
     missing = ERROR_KINDS - set(errors)
     if problems or missing:
         raise RuntimeError(f"fixtures not written: {problems + [f'{k}: not recorded' for k in sorted(missing)]}")

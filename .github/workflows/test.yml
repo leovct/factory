@@ -34,17 +34,27 @@ jobs:
           python3 tests/test_scheduler.py
   test-real-hc:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest hc the skill supports, and the one tests/hc_fixtures.json was recorded from.
+        hc:
+          - version: 0.1.20
+            sha256: ac6b86890c451a37584620aaa438b71bc0d0bd430a2e7c1d7e095f052c414e74
+          - version: 0.1.23
+            sha256: c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d
+    name: test-real-hc (${{ matrix.hc.version }})
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - name: Install hc 0.1.20
+      - name: Install hc ${{ matrix.hc.version }}
         working-directory: ${{ runner.temp }}
         run: |
           mkdir -p hc-bin
-          curl -fsSLo herdr-core.tar.gz https://releases.herdr.dev/core/0.1.20/herdr-core-linux-x86_64.tar.gz
-          echo "ac6b86890c451a37584620aaa438b71bc0d0bd430a2e7c1d7e095f052c414e74  herdr-core.tar.gz" | sha256sum -c -
+          curl -fsSLo herdr-core.tar.gz https://releases.herdr.dev/core/${{ matrix.hc.version }}/herdr-core-linux-x86_64.tar.gz
+          echo "${{ matrix.hc.sha256 }}  herdr-core.tar.gz" | sha256sum -c -
           tar -xzf herdr-core.tar.gz -C hc-bin
           ln -s herdr-core hc-bin/hc
           echo "$PWD/hc-bin" >> "$GITHUB_PATH"
