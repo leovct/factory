@@ -17095,5 +17095,227 @@ class BackgroundShellTests(TeamCase):
         self.assertEqual(titles(), ["@lead-dev", None])         # a member keeps its name; the operator's goes
 
 
+class UsageFunctionTests(unittest.TestCase):
+    """The usage-stop ADR: what the status-line labels say, and when they stop the team."""
+
+    @staticmethod
+    def rec(usage=None, account="/a", stop=None):
+        labels = {"agent.usage_account": account}
+        if usage is not None:
+            labels["agent.usage"] = usage
+        if stop is not None:
+            labels["agent.usage_stop"] = stop
+        return {"labels": labels}
+
+    def test_reading_keeps_the_account_the_latest_window_then_the_highest_pct(self):
+        records = [self.rec("40,1000,10,9000"), self.rec("95,1000,12,9000", account="/other"),
+                   self.rec("3,2000,11,9000"), self.rec("88,1000,,"), self.rec("bad"), {"labels": {}},
+                   self.rec(stop="500"), self.rec(stop="700", account="/other"), self.rec(stop="x")]
+        windows, backstop = factory.usage_reading(records, "/a")
+        self.assertEqual(windows, {"5h": (2000, 3), "7d": (9000, 11)})
+        self.assertEqual(backstop, 500)
+        self.assertEqual(factory.usage_reading([], "/a"), ({}, None))
+
+    def test_crossing_counts_a_window_until_it_resets_and_the_backstop_after_up(self):
+        cross = factory.usage_crossing
+        self.assertIsNone(cross({"5h": (2000, 89)}, None, 90, 100, 1000))
+        self.assertEqual(cross({"5h": (2000, 90)}, None, 90, 100, 1000), ("5h", 90, 2000))
+        self.assertIsNone(cross({"5h": (1000, 100)}, None, 90, 100, 1000))            # reset already
+        self.assertEqual(cross({"5h": (2000, 10), "7d": (9000, 95)}, None, 90, 100, 1000), ("7d", 95, 9000))
+        self.assertIsNone(cross({}, 100, 90, 100, 1000))                             # a label from before up
+        self.assertIsNone(cross({}, 500, 90, None, 1000))                            # no up recorded
+        self.assertEqual(cross({}, 500, 90, 100, 1000), ("limit", None, None))
+        self.assertEqual(cross({"5h": (2000, 50), "7d": (9000, 60), "x": (500, 99)}, 500, 90, 100, 1000),
+                         ("7d", 60, 9000))
+
+    def test_a_stop_holds_for_its_account_until_its_reset(self):
+        record = {"account": "/a", "resets_at": 2000}
+        self.assertEqual(factory.usage_stopped(record, "/a", 1999), record)
+        self.assertIsNone(factory.usage_stopped(record, "/a", 2000))
+        self.assertIsNone(factory.usage_stopped(record, "/b", 1000))
+        self.assertIsNone(factory.usage_stopped(None, "/a", 1000))
+        unknown = {"account": "/a", "resets_at": None}
+        self.assertEqual(factory.usage_stopped(unknown, "/a", 10 ** 12), unknown)
+
+    def test_words_and_account(self):
+        now = int(time.time())
+        self.assertEqual(factory.usage_until(now), time.strftime("%H:%M", time.localtime(now)))
+        self.assertEqual(factory.usage_until(now + 3 * 86400),
+                         time.strftime("%Y-%m-%d %H:%M", time.localtime(now + 3 * 86400)))
+        self.assertEqual(factory.usage_until(None), "an unknown time")
+        self.assertIn("91% of the 5h window", factory.usage_words({"window": "5h", "pct": 91, "resets_at": now}))
+        self.assertIn("no figures", factory.usage_words({"window": "limit", "pct": None, "resets_at": None}))
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            self.assertEqual(factory.usage_account(), str(pathlib.Path(home).resolve() / ".claude"))
+            os.environ["CLAUDE_CONFIG_DIR"] = "~/.claude-perso"
+            self.assertEqual(factory.usage_account(), str(pathlib.Path(home).resolve() / ".claude-perso"))
+            self.assertEqual(factory.usage_account("/x/../y"), "/y")
+
+    def test_usage_stop_is_a_whole_percentage(self):
+        self.assertIsNone(ConfigTests.load_config("").usage_stop)
+        self.assertEqual(ConfigTests.load_config("usage_stop = 90\n").usage_stop, 90)
+        for value in ("0", "101", "90.5", '"90"', "true"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, r"factory\.toml: usage_stop"):
+                ConfigTests.load_config(f"usage_stop = {value}\n")
+
+
+class UsageStopTests(LiveTeamCase):
+    """The keeper stops the team at usage_stop percent of its account's limit (usage-stop ADR)."""
+
+    brief_toml = UI.replace("+++\n", "+++\nusage_stop = 90\n", 1)
+
+    def setUp(self):
+        super().setUp()
+        self.account = factory.Config(self.root).account
+        self.resets = int(self.clock.time()) + 3600
+        self.unplaced = []
+        real = factory._unplace_team
+        self.enterContext(patch.object(factory, "_unplace_team",
+                                       lambda *args: (self.unplaced.append(args), real(*args))[1]))
+
+    def usage(self, pct, *, term=None, account=None, resets=None):
+        self.hc.label(term or self.term, {"agent.usage": f"{pct},{resets or self.resets},10,{self.resets + 86400}",
+                                          "agent.usage_account": account or self.account})
+
+    def record(self):
+        return factory.read_team(self.state_dir).get("usage_stop")
+
+    def notes(self, what):
+        return [m for m in self.log.read()[0] if m["t"] == "msg" and (m.get("meta") or {}).get("what") == what]
+
+    def test_below_the_limit_or_on_another_account_nothing_happens(self):
+        self.usage(89)
+        self.keeper.tick()
+        self.usage(99, account="/somewhere/else")
+        self.keeper.tick()
+        self.usage(99, resets=int(self.clock.time()) - 1)
+        self.keeper.tick()
+        self.assertIsNone(self.record())
+        self.assertEqual(self.notes("usage_stop"), [])
+
+    def test_the_crossing_holds_presses_stop_tells_the_members_and_the_operator_once(self):
+        self.fake.set_status(self.term, "working", app="claude-code")
+        self.usage(91)
+        self.keeper.tick()
+        record = self.record()
+        self.assertEqual({k: record[k] for k in ("account", "window", "pct", "resets_at")},
+                         {"account": self.account, "window": "5h", "pct": 91, "resets_at": self.resets})
+        self.assertIn("lead-dev", factory.read_team(self.state_dir).get("held") or {})
+        self.assertEqual([c["params"]["terminal"] for c in self.fake.calls("terminal.interrupt")], [self.term])
+        notice = [m for m in self.log.read()[0] if m["t"] == "msg" and m.get("meta") == {"what": "cancel"}]
+        self.assertEqual([(m["from"], m["to"]) for m in notice], [("factory", ["lead-dev"])])
+        self.assertTrue(notice[0]["text"].startswith("Your current task is cancelled: the team's account reached 91%"))
+        [note] = self.notes("usage_stop")
+        self.assertIn(f"Usage stop: {self.account} reached 91% of the 5h window", note["text"])
+        self.assertIn(f"stop notice: message {notice[0]['id']} to @lead-dev", note["text"])
+        self.fake.set_status(self.term, "idle", app="claude-code")
+        self.deliver()
+        self.assertEqual(self.outcome(notice[0]["id"])["o"], "delivered")         # it passes the hold
+        self.usage(95)
+        self.deliver()
+        self.assertEqual(len(self.notes("usage_stop")), 1)
+        self.assertEqual(self.record()["pct"], 91)
+
+    def test_idle_members_are_stopped_in_process_and_the_keeper_pane_is_left(self):
+        self.usage(90)
+        self.keeper.tick()
+        self.assertTrue(factory.read_team(self.state_dir)["up"])
+        self.clock.sleep(self.cfg.quiet_grace)
+        self.keeper.tick()
+        team = factory.read_team(self.state_dir)
+        self.assertFalse(team["up"])
+        self.assertNotIn("lead-dev", self.member_terms())
+        self.assertFalse(any(args[3] for args in self.unplaced))                  # last=False: the keeper stays
+        [note] = self.notes("usage_down")
+        self.assertTrue(note["text"].startswith("Usage stop: the members are stopped."), note["text"])
+        self.assertIn("Close the keeper's pane.", note["text"])
+        self.assertIn(CMD("release", *self.cfg.members), note["text"])
+        self.keeper.tick()
+        self.assertEqual(len(self.notes("usage_down")), 1)
+
+    def test_a_busy_member_is_stopped_after_the_finish_delay(self):
+        self.fake.set_status(self.term, "working", app="claude-code")
+        with self.fake.state() as state:
+            state["rules"]["interrupt"] = {self.term: "still_working"}
+        self.usage(90)
+        self.keeper.tick()
+        self.clock.sleep(factory.USAGE_FINISH - 1)
+        self.keeper.tick()
+        self.assertTrue(factory.read_team(self.state_dir)["up"])
+        self.clock.sleep(1)
+        self.keeper.tick()
+        self.assertFalse(factory.read_team(self.state_dir)["up"])
+
+    def test_a_held_lifecycle_lock_defers_the_stop_to_a_later_tick(self):
+        self.usage(90)
+        self.keeper.tick()
+        self.clock.sleep(self.cfg.quiet_grace)
+        lock = factory.lifecycle_lock(self.state_dir)
+        try:
+            self.keeper.tick()
+            self.assertTrue(factory.read_team(self.state_dir)["up"])
+            self.assertIn("usage stop: waiting for another up, down or brief to finish", self.pane)
+        finally:
+            os.close(lock)
+        self.keeper.tick()
+        self.assertFalse(factory.read_team(self.state_dir)["up"])
+
+    def test_a_refused_down_becomes_a_note_not_an_exit(self):
+        self.usage(90)
+        self.keeper.tick()
+        self.clock.sleep(self.cfg.quiet_grace)
+        with patch.object(factory, "_down", lambda *a, **k: factory.stop_with("hc is not reachable: gone")):
+            self.keeper.tick()
+        [note] = self.notes("usage_down")
+        self.assertIn("down did not finish", note["text"])
+        self.assertIn("hc is not reachable: gone", note["text"])
+        with patch.object(factory, "_down", lambda *a, **k: sys.exit("plain text exit")):
+            self.keeper._usage_done = None
+            self.keeper.tick()
+        self.assertIn("plain text exit", self.notes("usage_down")[-1]["text"])
+
+    def test_up_refuses_before_the_reset_unless_forced_and_status_says_why(self):
+        self.usage(90)
+        self.keeper.tick()
+        self.clock.sleep(self.cfg.quiet_grace)
+        self.keeper.tick()
+        code, out, err = self.cmd(self.operator, "status")
+        self.assertIn(f"stopped for usage on {self.account} until", out)
+        code, out, err = self.cmd(self.operator, "up", "lead-dev")
+        self.assertEqual(code, 2)
+        self.assertIn("stopped for usage:", err)
+        self.assertIn("add --force", err)
+        self.assertFalse(factory.read_team(self.state_dir)["up"])
+        code, out, err = self.cmd(self.operator, "up", "lead-dev", "--force")
+        self.assertEqual(code, 0, out + err)
+        team = factory.read_team(self.state_dir)
+        self.assertTrue(team["up"] and team["usage_stop"]["forced"])
+        self.assertIsInstance(team["up_at"], int)
+        self.assertIn("(started anyway with up --force)", self.cmd(self.operator, "status")[1])
+        self.keeper.tick()                                                         # forced: no second stop
+        self.assertEqual(len(self.notes("usage_stop")), 1)
+        self.assertTrue(factory.read_team(self.state_dir)["up"])
+
+    def test_up_clears_a_lapsed_or_other_account_stop(self):
+        for record in ({"account": self.account, "window": "5h", "pct": 90, "resets_at": int(time.time()) - 1},
+                       {"account": "/another/account", "window": "5h", "pct": 90, "resets_at": self.resets}):
+            with self.subTest(record=record):
+                factory.update_team(self.state_dir, usage_stop=record)
+                code, out, err = self.cmd(self.operator, "up", "lead-dev")
+                self.assertEqual(code, 0, out + err)
+                self.assertIsNone(factory.read_team(self.state_dir)["usage_stop"])
+
+    def test_the_backstop_label_stops_the_team_without_figures(self):
+        self.hc.label(self.term, {"agent.usage_account": self.account, "agent.usage_stop": "1"})
+        self.keeper.tick()
+        self.assertIsNone(self.record())                                          # older than the last up
+        self.hc.label(self.term, {"agent.usage_stop": str(int(time.time()) + 5)})
+        self.keeper.tick()
+        record = self.record()
+        self.assertEqual((record["window"], record["pct"], record["resets_at"]), ("limit", None, None))
+        self.assertIn("its usage limit (no figures", self.notes("usage_stop")[0]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

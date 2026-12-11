@@ -19,6 +19,7 @@ import fcntl
 import functools
 import getpass
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -87,6 +88,8 @@ KEEPER_START = 5
 SAY_WAIT = 10
 LAUNCH_TIMEOUT = 60
 QUIET_GRACE = 120
+USAGE_WINDOWS = ("5h", "7d")   # the order of agent.usage's fields
+USAGE_FINISH = 600      # s after a usage stop before Factory stops members still not idle
 READY_EVERY, READY_TIMEOUT = 300, 30
 MAX_TEXT = 64 * 1024
 CAS_TRIES = 8
@@ -607,7 +610,8 @@ class Config:
         if not re.fullmatch(r"[A-Za-z0-9._-]+", self.user):
             raise SystemExit(f"{self.conf_file}: set `user` to your name for branches, e.g. user = \"peter\"")
         unknown = self.team.keys() - {"user", "permissions", "worktree_dir", "operator", "members",
-                                      "quiet_grace", "ready_check", "ready_check_every", "claude_config_dir"}
+                                      "quiet_grace", "ready_check", "ready_check_every", "claude_config_dir",
+                                      "usage_stop"}
         if unknown:
             raise SystemExit(f"{self.conf_file}: unknown top-level key(s): {sorted(unknown)};"
                              " operator fields belong under [operator].")
@@ -623,6 +627,9 @@ class Config:
         config_dir = self.team.get("claude_config_dir")
         if config_dir is not None and (not isinstance(config_dir, str) or not config_dir.strip()):
             raise SystemExit(f"{self.conf_file}: claude_config_dir must be a non-blank path")
+        self.usage_stop = self.team.get("usage_stop")
+        if self.usage_stop is not None and (type(self.usage_stop) is not int or not 1 <= self.usage_stop <= 100):
+            raise SystemExit(f"{self.conf_file}: usage_stop must be a whole percentage from 1 to 100")
         for name, m in self.members.items():
             role = m.get("role", name)
             if role not in self.roles:
@@ -651,6 +658,11 @@ class Config:
         hc terminal has. A relative path is from the team root, like worktree_dir."""
         config_dir = self.team.get("claude_config_dir")
         return str((self.root / pathlib.Path(config_dir).expanduser()).resolve()) if config_dir else None
+
+    @property
+    def account(self):
+        """The account the team's Claude members use, as the status-line hook labels it (agent.usage_account)."""
+        return usage_account(self.claude_config_dir)
 
     @property
     def worktree_dir(self):
@@ -2724,6 +2736,8 @@ class Keeper:
         self._retry_log_at = 0
         self._reported_errors = {}
         self._beat_fd = None
+        self._usage_idle_since = None        # monotonic start of the members' idle spell after a usage stop
+        self._usage_done = None              # the usage stop this keeper already tried to finish
         self.stop = None
 
     @staticmethod
@@ -2937,6 +2951,7 @@ class Keeper:
             return
         try:
             if self.damaged is None and self.team.get("up") is True and not self.draining:
+                self._usage(view)
                 self._member_notes(view)
                 self._held_notes(view)
                 self._unstarted_notes(view)
@@ -2986,6 +3001,118 @@ class Keeper:
 
     def _stamp(self, wall=None):
         return time.strftime("%H:%M:%S", time.localtime(self.clock.time() if wall is None else wall))
+
+    def _usage(self, view):
+        """Stop the team at usage_stop percent of its account's limit: hold and tell the members, then stop them once
+        idle for the quiet grace or after USAGE_FINISH. The record in team.json makes it fire once per window."""
+        if self.cfg.usage_stop is None or self._cfg_failed:
+            return
+        account, wall = self.cfg.account, self.clock.time()
+        record = usage_stopped(self.team.get("usage_stop"), account, wall)
+        if record is None:
+            terminals = [t for t in (view.operator, *(view.terminal(n) for n in self.cfg.members)) if t]
+            crossing = usage_crossing(*usage_reading(terminals, account), self.cfg.usage_stop,
+                                      self.team.get("up_at"), wall)
+            if crossing is None:
+                return
+            record = self._usage_fire(view, account, *crossing)
+            if record is None:
+                return
+        if record.get("forced") or self._usage_done == record:
+            return
+        busy = [n for n in self.cfg.members if view.state(n) in ("working", "starting", "blocked")]
+        now = self.clock.monotonic()
+        if busy:
+            self._usage_idle_since = None
+        elif self._usage_idle_since is None:
+            self._usage_idle_since = now
+        idle = self._usage_idle_since is not None and now - self._usage_idle_since >= self.cfg.quiet_grace
+        if idle or wall - record.get("since", wall) >= USAGE_FINISH:
+            self._usage_finish(record)
+
+    def _usage_fire(self, view, account, window, pct, resets):
+        record = {"account": account, "window": window, "pct": pct, "resets_at": resets, "since": int(self.clock.time())}
+        try:
+            self.team = update_team(self.state, usage_stop=record)
+        except (Problem, ValueError, OSError, LogDamage) as error:
+            self._report("usage", f"usage stop not recorded, so not started: {state_error(self.state, error)}")
+            return None
+        operator, lines = self.cfg.operator["name"], []
+        names = [n for n in self.cfg.members if view.terminal(n) is not None]
+        if names:
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    hold_for_cancel(self.state, names)
+            except Problem as error:
+                lines.append(f"the hold could not be confirmed ({error.what}): messages may still reach members")
+            lines.extend(out.getvalue().splitlines())
+            self._read_team()
+            for name in names:
+                if view.state(name) == "working":
+                    try:
+                        outcome = self.hc.interrupt(view.terminal(name)["address"], 3).get("outcome")
+                    except (HcError, HcDown) as error:
+                        outcome = str(error)
+                    lines.append(f"@{name}: stop pressed ({outcome})")
+            try:
+                ident = self.log.add("factory", names, usage_stop_text(operator, record), kind="say",
+                                     meta={"what": "cancel"})[0]
+                self.log.refresh(self.box)
+            except (ValueError, NotStored, LogDamage, OSError) as error:
+                lines.append(f"the stop notice was not sent ({state_error(self.state, error)}): tell the members")
+            else:
+                lines.append(f"stop notice: message {ident} to {', '.join('@' + n for n in names)}")
+        text = (f"Usage stop: {account} reached {usage_words(record)}. The members are held and told to commit, post"
+                f" progress and report to you. Factory stops them once idle for {self.cfg.quiet_grace} s, or after"
+                f" {USAGE_FINISH // 60} minutes. Tell the user, and post on the tracker if the brief asks.")
+        try:
+            ident = self._store_note("\n".join([text, *lines]), {"what": "usage_stop", "window": window})
+        except (ValueError, NotStored, LogDamage, OSError) as error:
+            self._log_failed(error)
+        else:
+            self.emit(f"{self._stamp()} #{ident} note: usage stop ({window})")
+        self._usage_idle_since = None
+        return record
+
+    def _usage_finish(self, record):
+        """down for every member, in this process: under the lifecycle lock (another holder: retry next tick), its
+        output and any refusal reported to the operator rather than printed or exited on."""
+        try:
+            lock = try_lifecycle_lock(self.state)
+        except (Problem, OSError, LogDamage) as error:
+            self._report("usage", f"usage stop: the lifecycle lock could not be taken ({state_error(self.state, error)})")
+            return
+        if lock is None:
+            self._report("usage", "usage stop: waiting for another up, down or brief to finish")
+            return
+        self._usage_done = record
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                try:
+                    code = _down(self.cfg, self.hc, self.team["team"], self.state, list(self.cfg.members),
+                                 by_keeper=True)
+                except SystemExit as exit:
+                    if isinstance(exit.code, str):
+                        print(exit.code)
+                    code = exit.code if isinstance(exit.code, int) else 1
+                except (Problem, HcDown, HcError, OSError, LogDamage, NotStored, ValueError) as error:
+                    print(f"down failed: {state_error(self.state, error)}")
+                    code = 1
+        finally:
+            os.close(lock)
+        head = ("Usage stop: the members are stopped." if code == 0 else
+                f"Usage stop: down did not finish; run {factory_command('down')} from your pane.")
+        tail = (f"Close the keeper's pane. After {usage_until(record.get('resets_at'))}, run {factory_command('up')},"
+                f" then {factory_command('release', *self.cfg.members)} (they stay held, their queues kept); before that, up"
+                " refuses without --force.")
+        try:
+            ident = self._store_note("\n".join([head, *out.getvalue().splitlines(), tail]), {"what": "usage_down"})
+        except (ValueError, NotStored, LogDamage, OSError) as error:
+            self._log_failed(error)
+            return
+        self.emit(f"{self._stamp()} #{ident} note: usage stop, members stopped (exit {code})")
 
     def _member_notes(self, view):
         """keeper.md §5: housekeeping on briefed member terminals, then one note per new episode for the operator.
@@ -5725,6 +5852,83 @@ def cancel_text(operator, reason, earlier):
     return "\n".join(lines) + "\n"
 
 
+def usage_account(config_dir=None):
+    """An account as the status-line hook names it: the resolved Claude config directory, CLAUDE_CONFIG_DIR or
+    ~/.claude when the team sets none (the members then inherit this process's environment)."""
+    raw = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    return str(pathlib.Path(raw).expanduser().resolve())
+
+
+def usage_reading(records, account):
+    """The usage labels of the terminals on this account -> ({window: (resets_at, pct)}, newest backstop epoch).
+    agent.usage is "<5h%>,<5h resets_at>,<7d%>,<7d resets_at>", rewritten only when a value changes, so labels carry
+    no time: per window the greatest resets_at wins, then the highest pct, since usage only rises within a window."""
+    windows, backstop = {}, None
+    for record in records:
+        labels = record["labels"]
+        if labels.get("agent.usage_account") != account:
+            continue
+        fields = str(labels.get("agent.usage") or "").split(",")
+        if len(fields) == 2 * len(USAGE_WINDOWS):
+            for i, window in enumerate(USAGE_WINDOWS):
+                pct, resets = fields[2 * i:2 * i + 2]
+                if pct.isdigit() and resets.isdigit():
+                    windows[window] = max(windows.get(window, (0, 0)), (int(resets), int(pct)))
+        stamp = str(labels.get("agent.usage_stop") or "")
+        if stamp.isdigit():
+            backstop = max(backstop or 0, int(stamp))
+    return windows, backstop
+
+
+def usage_crossing(windows, backstop, limit, up_at, now):
+    """What stops the team -> (window, pct, resets_at), or None. A window counts until it resets. The backstop (a
+    StopFailure rate_limit, which carries no figures) counts when it came after the last up, with the latest reset
+    known for the account, or none."""
+    for window in USAGE_WINDOWS:
+        resets, pct = windows.get(window, (0, 0))
+        if resets > now and pct >= limit:
+            return window, pct, resets
+    if backstop is not None and isinstance(up_at, int) and backstop > up_at:
+        known = [(resets, pct, window) for window, (resets, pct) in windows.items() if resets > now]
+        if known:
+            resets, pct, window = max(known)
+            return window, pct, resets
+        return "limit", None, None
+    return None
+
+
+def usage_stopped(record, account, now):
+    """team.json's usage stop while it holds for this account: until its reset, or until up when none is known."""
+    if not isinstance(record, dict) or record.get("account") != account:
+        return None
+    resets = record.get("resets_at")
+    return record if not isinstance(resets, int) or resets > now else None
+
+
+def usage_until(resets):
+    if not isinstance(resets, int):
+        return "an unknown time"
+    day = time.strftime("%Y-%m-%d", time.localtime(resets))
+    same = day == time.strftime("%Y-%m-%d")
+    return time.strftime("%H:%M" if same else "%Y-%m-%d %H:%M", time.localtime(resets))
+
+
+def usage_words(record):
+    """"the 5h window at 91% until 13:50", or the backstop's words."""
+    if record.get("pct") is None:
+        return f"its usage limit (no figures; reset at {usage_until(record.get('resets_at'))})"
+    return f"{record['pct']}% of the {record['window']} window (until {usage_until(record.get('resets_at'))})"
+
+
+def usage_stop_text(operator, record):
+    """The stop notice to every running member: a cancel notice (passes the hold) that asks for the work to be saved."""
+    return (f"Your current task is cancelled: the team's account reached {usage_words(record)}. Stop it now and do not"
+            " continue it. Do not undo anything and do not push.\n"
+            "Commit your work in progress on your ticket branch, post its progress on your ticket as your role does,"
+            f" then send {operator} a one-line report with the say command in your standing instructions: what is"
+            " committed and what is unfinished. Then wait: Factory stops the team once its members are idle.\n")
+
+
 def _operator_pane(hc, team, verb):
     """The team view, after checking this command runs in the operator's pane (as down does)."""
     try:
@@ -6030,6 +6234,25 @@ def lifecycle_lock(state):
     return fd
 
 
+def try_lifecycle_lock(state):
+    """lifecycle_lock for the keeper, which must never exit: the fd, or None while another up, down or brief holds
+    the lock. Other failures raise."""
+    directory = open_log(state).open_dir(create=True)
+    try:
+        fd = private_open("up.lock", os.O_RDWR | os.O_CREAT, dir_fd=directory)
+    finally:
+        os.close(directory)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
 def end_cause(record):
     """Why a gone member's terminal stopped (launch_layout.md §8), and its last observed state or None."""
     reason = record.get("reason")
@@ -6286,9 +6509,19 @@ def _up(cfg, args, hc, team, operator, state, names, me_id):
               + (" (--fresh starts only members that are not running)" if args.fresh else ""))
     report_disabled_running(cfg, view)
     plans = checked(cfg, [plan(cfg, n, state) for n in targets]) if targets else []
+    usage = usage_stopped((current or {}).get("usage_stop"), cfg.account, time.time())
+    if usage is not None and not usage.get("forced") and isinstance(usage.get("resets_at"), int):
+        if not getattr(args, "force", False):
+            stop_with(f"stopped for usage: {usage['account']} reached {usage_words(usage)}. Run"
+                      f" {factory_command('up')} after that, or add --force to start now.")
+        usage = {**usage, "forced": True}            # kept, so the keeper does not stop the team again
+    elif usage is not None and not usage.get("forced"):
+        print(f"warning: a usage stop on {usage['account']} has no known reset; starting anyway", file=sys.stderr)
+        usage = None
     # Preflight passed: from here on up changes things.
     mark_operator(cfg, hc, team, me, view, state)
-    facts = {"v": 1, "root": str(cfg.root), "team": team, "core": hc.core, "up": True}
+    facts = {"v": 1, "root": str(cfg.root), "team": team, "core": hc.core, "up": True, "up_at": int(time.time()),
+             "usage_stop": usage}
     if current is None:                              # once more: one failed read must not erase a hold (#244)
         with contextlib.suppress(Problem):
             current = read_team(state)
@@ -6555,14 +6788,15 @@ def _stop(hc, log, state, name, record):
     return True
 
 
-def _down(cfg, hc, team, state, names):
-    me_id = os.environ["HC_TERMINAL_ID"]
+def _down(cfg, hc, team, state, names, by_keeper=False):
+    """by_keeper: the keeper's usage stop, which holds the lifecycle lock without the operator's pane. It leaves the
+    keeper's own pane to the operator: the keeper exits once the team is marked down."""
     try:
         records = hc.list(team)
     except (HcDown, HcError) as error:
         stop_with(f"hc is not reachable: {error}")
     view = View(records)
-    if view.operator is None or view.operator["address"] != me_id:
+    if not by_keeper and (view.operator is None or view.operator["address"] != os.environ["HC_TERMINAL_ID"]):
         stop_with("run down from the operator's pane")
     problem = sessions_writable(state)
     if problem:
@@ -6635,9 +6869,9 @@ def _down(cfg, hc, team, state, names):
         return 1
     members = [r for r in after if r["labels"].get("factory.kind") == "member"]
     last = not any(r["labels"].get("factory.member") in cfg.members for r in members)
-    if recorded or last:
-        keeper = View(after).keeper if last else None
-        _unplace_team(state, hc, recorded, last, keeper["address"] if keeper else None)
+    if recorded or (last and not by_keeper):
+        keeper = View(after).keeper if last and not by_keeper else None
+        _unplace_team(state, hc, recorded, last and not by_keeper, keeper["address"] if keeper else None)
     if last:
         for record in members:
             if record["state"] == "live":
@@ -6727,6 +6961,9 @@ def cmd_status(args):
     else:
         for line in held_lines(team_meta, box):
             print(line)
+        if usage := usage_stopped(team_meta.get("usage_stop"), cfg.account, time.time()):
+            print(f"stopped for usage on {usage['account']} until {usage_until(usage.get('resets_at'))}"
+                  + (" (started anyway with up --force)" if usage.get("forced") else ""))
         if box is not None:
             waived = team_meta.get("reply_waived", {})
             for msg, name in reply_requests(box):
@@ -6974,6 +7211,7 @@ def main(argv=None):
                         epilog="Native harness flags go in the member's `args` in factory.toml.")
     selection(up)
     up.add_argument("--fresh", action="store_true", help="start new conversations instead of resuming")
+    up.add_argument("--force", action="store_true", help="start even while a usage stop holds until its reset")
     launching(up)
 
     down = sub.add_parser("down", help="stop members; up resumes their conversations")

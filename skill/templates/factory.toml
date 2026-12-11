@@ -21,6 +21,9 @@
 # worktree_dir = "../<repo>.worktrees"
 # claude_config_dir = "~/.claude-perso" # Claude members run with this CLAUDE_CONFIG_DIR, hence its account;
 #                         # default: the one Claude Code finds in the hc terminal. Log in there once first.
+# usage_stop = 90         # at this percent of the account's 5-hour or weekly limit, the keeper tells the members
+#                         # to commit and report, then stops them. Needs a status line that labels agent.usage;
+#                         # see Usage stop in the factory skill's SKILL.md. up then waits for the reset, or --force.
 
 # quiet_grace = 120       # seconds before a quiet note (30 or more)
 # ready_check = "items=$(awk '/^## / { ready = ($0 == \"## Ready\") } ready && /^- \\[ \\] \\([0-9]+\\)/ { print }' TODO.md) || exit 2; [ -n \"$items\" ] || exit 1; printf '%s\\n' \"$items\""
