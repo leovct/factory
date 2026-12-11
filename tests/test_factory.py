@@ -16887,7 +16887,7 @@ class BackgroundShellTests(TeamCase):
         value = self.hc.doc_get()[0]
         self.assertEqual((value["spaces"][0]["tabs"][0]["name"],
                           [block.get("title") for block in factory.blocks(value).values()]),
-                         ("team ⚙2", ["@lead-dev ⚙2"]))
+                         ("team", ["@lead-dev ↻2"]))
 
     @fake_only
     def test_status_shows_the_count_next_to_the_state(self):
@@ -16902,8 +16902,9 @@ class BackgroundShellTests(TeamCase):
         self.assertRegex(out, r"@pm +.* done +0 +t\d+")
 
     @fake_only
-    def test_a_turn_ended_with_a_shell_shows_working_with_its_count_and_badge(self):
-        """Seen live: hc gives {app: claude-code, state: working, msg: "1 shell still running"} after the turn."""
+    def test_a_turn_ended_with_a_shell_shows_done_with_its_count_and_badge(self):
+        """Seen live: hc gives {app: claude-code, state: working, msg: "1 shell still running"} after the turn. The
+        member is free: a background run such as a dev server is no task."""
         operator = self.terminal("operator", kind="operator")[0]
         lead = self.claude_member("lead-dev", 500)
         self.briefed("lead-dev", lead)
@@ -16911,7 +16912,7 @@ class BackgroundShellTests(TeamCase):
         self.fake_proc((900, 500, SNAPSHOT_ARGV))
         code, out, err = self.cmd(None, "status")
         self.assertEqual(code, 0, out + err)
-        self.assertRegex(out, r"@lead-dev +.* working, 1 shell +0 +t\d+")
+        self.assertRegex(out, r"@lead-dev +.* done, 1 shell +0 +t\d+")
         doc = {"spaces": [{"id": "sp", "name": "", "tabs": [
             {"id": "op", "name": "operator", "root": {"id": "r0", "type": "row", "children": [
                 {"id": "p0", "type": "block", "content": {"terminal": operator}}]}},
@@ -16923,45 +16924,44 @@ class BackgroundShellTests(TeamCase):
         value = self.hc.doc_get()[0]
         self.assertEqual(([tab["name"] for tab in value["spaces"][0]["tabs"]],
                           [block.get("title") for block in factory.blocks(value).values()]),
-                         (["operator", "team ⚙1"], [None, "@lead-dev ⚙1"]))
+                         (["operator", "team"], [None, "@lead-dev ↻1"]))
 
     @fake_only
-    def test_a_member_or_operator_with_a_running_shell_keeps_the_team_busy(self):
+    def test_a_member_or_operator_whose_turn_ended_with_shells_leaves_the_team_quiet(self):
+        """Background runs alone are no work, so they do not hold the quiet note back."""
         operator = self.terminal("operator", kind="operator")[0]
-        self.briefed("lead-dev", self.claude_member("lead-dev", 500))
-        proc = self.fake_proc((900, 500, SNAPSHOT_ARGV))
+        lead = self.claude_member("lead-dev", 500)
+        self.briefed("lead-dev", lead)
+        self.fake_proc((900, 500, SNAPSHOT_ARGV), (901, 600, SNAPSHOT_ARGV))
+        self.fake.set_status(operator, "working", msg="1 shell still running", app="claude-code")
+        self.fake_operator_pid(operator, 600)
 
         def quiet():
             view = factory.team_view(self.hc, self.team)
             return factory.quiet_now(view, self.log.read_box()[1], self.cfg, self.clock.time(),
                                      self.clock.monotonic(), {}, None)
-        self.assertFalse(quiet())
-        shutil.rmtree(proc / "900")
         self.assertTrue(quiet())
-        self.fake.set_status(operator, "done", app="claude-code")
-        self.fake_operator_pid(operator, 600)
-        (proc / "901").mkdir()
-        (proc / "901" / "stat").write_text("901 (zsh) S 600 1 1\n")
-        (proc / "901" / "cmdline").write_bytes("\0".join(SNAPSHOT_ARGV).encode())
-        self.assertFalse(quiet())                                         # the operator's own run
+        self.fake.set_status(lead, "working", msg="2 shells still running", app="claude-code")
+        self.assertTrue(quiet())
+        self.fake.set_status(lead, "working", msg="reading files", app="claude-code")
+        self.assertFalse(quiet())                                         # a turn in progress
+        self.fake.set_status(lead, "done", app="claude-code")
+        self.fake.set_status(operator, "working", app="claude-code")
+        self.assertFalse(quiet())
 
     @fake_only
-    def test_a_held_member_with_a_running_shell_is_not_noted_idle(self):
+    def test_a_held_member_whose_turn_ended_with_a_shell_is_noted_idle(self):
         self.terminal("operator", kind="operator")
-        self.briefed("lead-dev", self.claude_member("lead-dev", 500))
-        proc = self.fake_proc((900, 500, SNAPSHOT_ARGV))
+        lead = self.claude_member("lead-dev", 500)
+        self.briefed("lead-dev", lead)
+        self.fake_proc((900, 500, SNAPSHOT_ARGV))
+        self.fake.set_status(lead, "working", msg="1 shell still running", app="claude-code")
         factory.set_held(self.state_dir, ["lead-dev"], True)
         self.log.add("pm", ["lead-dev"], "ordinary")
 
         def held_notes():
             records = [json.loads(line) for line in self.log.path.read_bytes().splitlines()]
             return [r for r in records if r["t"] == "msg" and r["kind"] == "note" and r["meta"].get("what") == "held"]
-        for _ in range(2):
-            self.keeper.tick()
-            self.clock.sleep(self.cfg.quiet_grace + 5)
-        self.keeper.tick()
-        self.assertEqual(held_notes(), [])
-        shutil.rmtree(proc / "900")
         for _ in range(2):
             self.keeper.tick()
             self.clock.sleep(self.cfg.quiet_grace + 5)
@@ -17005,14 +17005,14 @@ class BackgroundShellTests(TeamCase):
         names = self.badge_names
         labels = {t["address"]: dict(t["labels"]) for t in self.hc.list(self.team)}
         self.keeper.tick()
-        self.assertEqual(names(), (["operator", "team"], [None, "@lead-dev ↻2", "@reviewer ↻1"]))
+        self.assertEqual(names(), (["operator", "team"], ["@operator ↻1", "@lead-dev ↻2", "@reviewer ↻1"]))
         version = self.hc.doc_get()[1]
         self.keeper.tick()
         self.assertEqual(self.hc.doc_get()[1], version)                   # unchanged counts: no write
         for pid in (900, 902, 903):
             shutil.rmtree(proc / str(pid))
         self.keeper.tick()
-        self.assertEqual(names(), (["operator", "team"], [None, "@lead-dev ↻1", "@reviewer"]))
+        self.assertEqual(names(), (["operator", "team"], [None, "@lead-dev ↻1", "@reviewer"]))   # untitled again
         self.fake.set_status(lead, "working", app="claude-code")         # its own turn: no badge
         self.keeper.tick()
         self.assertEqual(names(), (["operator", "team"], [None, "@lead-dev", "@reviewer"]))
@@ -17025,10 +17025,11 @@ class BackgroundShellTests(TeamCase):
     def test_a_badge_another_writer_drops_comes_back_on_the_next_tick(self):
         self.badged_team()
         self.keeper.tick()
-        badged = (["operator", "team"], [None, "@lead-dev ↻2", "@reviewer ↻1"])
+        badged = (["operator", "team"], ["@operator ↻1", "@lead-dev ↻2", "@reviewer ↻1"])
         self.assertEqual(self.badge_names(), badged)
         doc, version = self.hc.doc_get()
         doc["spaces"][0]["tabs"][1]["root"]["children"][0]["title"] = "@lead-dev"   # `up` renames it, counts unchanged
+        del doc["spaces"][0]["tabs"][0]["root"]["children"][0]["title"]
         self.hc.doc_set(doc, version)
         self.keeper.tick()
         self.assertEqual(self.badge_names(), badged)
@@ -17041,7 +17042,8 @@ class BackgroundShellTests(TeamCase):
 
         def tick_then_stop():
             tick()
-            self.assertEqual(self.badge_names(), (["operator", "team"], [None, "@lead-dev ↻2", "@reviewer ↻1"]))
+            self.assertEqual(self.badge_names(),
+                             (["operator", "team"], ["@operator ↻1", "@lead-dev ↻2", "@reviewer ↻1"]))
             self.keeper.stop = "team is down"
         with (patch.dict(os.environ, {"HC_TERMINAL_ID": keeper_term}),
               patch.object(self.keeper, "tick", side_effect=tick_then_stop)):
@@ -17077,7 +17079,20 @@ class BackgroundShellTests(TeamCase):
         self.assertEqual(value["spaces"][0]["name"], "pro")                     # no badge on the workspace
         self.assertEqual([tab["name"] for tab in value["spaces"][0]["tabs"]],
                          ["operator", "team", "team ⚙1"])                       # another team's tab is its keeper's
-        self.assertEqual(self.badge_names()[1], [None, "@lead-dev ↻2", "@reviewer ↻1", None])
+        self.assertEqual(self.badge_names()[1], ["@operator ↻1", "@lead-dev ↻2", "@reviewer ↻1", None])
+
+    def test_an_untitled_pane_gets_its_member_name_with_the_badge(self):
+        doc = {"spaces": [{"id": "sp", "tabs": [{"id": "tm", "name": "team", "root": {"id": "r", "type": "row",
+            "children": [{"id": "p1", "type": "block", "content": {"terminal": "t1"}},
+                         {"id": "p2", "type": "block", "title": "", "content": {"terminal": "t2"}}]}}]}]}
+        titles = lambda: [block.get("title") for block in factory.blocks(doc).values()]   # noqa: E731
+        counts = lambda lead, op: {"t1": ("@lead-dev", lead, False), "t2": ("@operator", op, True)}   # noqa: E731
+        self.assertFalse(factory.badge_layout(doc, counts(0, 0), set()))
+        self.assertEqual(titles(), [None, ""])
+        self.assertTrue(factory.badge_layout(doc, counts(1, 2), set()))
+        self.assertEqual(titles(), ["@lead-dev ↻1", "@operator ↻2"])
+        self.assertTrue(factory.badge_layout(doc, counts(0, 0), set()))
+        self.assertEqual(titles(), ["@lead-dev", None])         # a member keeps its name; the operator's goes
 
 
 if __name__ == "__main__":

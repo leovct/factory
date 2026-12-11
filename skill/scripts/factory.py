@@ -387,7 +387,7 @@ class View:
             return "gone" if self.finished(name) or (lost and lost["labels"].get("factory.member") == name) else "not started"
         if record.get("status") is None:
             return "gone" if record.get("reported") else "starting"
-        return record["status"]["state"]
+        return "done" if ended_with_shells(record["status"]) else record["status"]["state"]
 
     def shells(self, name: str) -> int:
         """Shells a Claude Code or OpenCode member left running after its turn ended (background runs); 0 otherwise.
@@ -395,8 +395,7 @@ class View:
         member as working with a "N shells still running" message, which also marks its turn as ended."""
         record = self.terminal(name)
         status = (record or {}).get("status") or {}
-        between = status.get("state") in ("idle", "done") or (
-            status.get("state") == "working" and SHELLS_RUNNING.search(status.get("msg") or ""))
+        between = status.get("state") in ("idle", "done") or ended_with_shells(status)
         if not between or harness_for_app(status.get("app")) not in SHELL_HARNESSES:
             return 0
         if self._shells is None:
@@ -411,6 +410,17 @@ class View:
 
 PROC = pathlib.Path("/proc")
 SHELLS_RUNNING = re.compile(r"\b\d+ shells? still running\b")   # Claude Code's status once a turn ends with them
+
+
+def ended_with_shells(status):
+    """Claude Code reports a turn that ended with background runs as working, with SHELLS_RUNNING: the member is
+    free between turns: background runs alone, such as a dev server, are no task."""
+    return status.get("state") == "working" and bool(SHELLS_RUNNING.search(status.get("msg") or ""))
+
+
+def turn_working(status):
+    """A turn in progress: working, and not a turn that ended with background runs."""
+    return status.get("state") == "working" and not ended_with_shells(status)
 SNAPSHOT_SHELL = "/shell-snapshots/snapshot-"   # Claude Code runs each Bash call as `zsh -c source …/snapshot-…`
 OPENCODE_SHELL = b"OPENCODE=1"   # OpenCode's shell tool sets it on each command; its own processes lack it
 SHELL_HARNESSES = ("claude", "opencode")
@@ -473,8 +483,9 @@ def badged(text, count):
 
 
 def badge_layout(doc, panes, tabs):
-    """Badge the titled panes in panes ({terminal: count}) and strip any badge from the tabs in tabs (tab ids):
-    only panes carry one. -> whether the doc changed."""
+    """Badge each pane in panes ({terminal: (name, count, owned)}) in its title, and strip any badge from the tabs
+    in tabs (tab ids): only panes carry one. An untitled pane gets name; an owned pane's title is the keeper's
+    alone and goes again at 0. -> whether the doc changed."""
     changed = False
     for _, tab in _layout_tabs(doc):
         if tab["id"] in tabs and isinstance(tab.get("name"), str) and BADGE.search(tab["name"]):
@@ -482,10 +493,21 @@ def badge_layout(doc, panes, tabs):
             changed = True
         for block in _pane_blocks(tab["root"]):
             terminal = block["content"].get("terminal")
-            if terminal in panes and isinstance(block.get("title"), str):
-                title = badged(block["title"], panes[terminal])
-                changed |= title != block["title"]
+            if terminal not in panes:
+                continue
+            name, count, owned = panes[terminal]
+            title = block.get("title")
+            if not isinstance(title, str) or not title:
+                if not count:
+                    continue
+                title = name
+            title = badged(title, count)
+            if owned and title == name:
+                changed |= "title" in block
+                block.pop("title", None)
+            elif title != block.get("title"):
                 block["title"] = title
+                changed = True
     return changed
 
 
@@ -2586,12 +2608,11 @@ def _member_terminals(view, cfg):
 
 def quiet_now(view, box, cfg, wall_now, monotonic_now, inflight, op_null_since, held=()):
     """keeper.md §6: whether the team is quiet now. Quiet and ready notes are left out of the heads they could hide."""
-    if (not view.operator_reachable or view.operator["status"]["state"] == "working" or inflight
-            or view.shells(cfg.operator["name"])):
+    if not view.operator_reachable or turn_working(view.operator["status"]) or inflight:
         return False
     for name in cfg.members:
         t = view.terminal(name)
-        if t is not None and ((t.get("status") or {}).get("state") == "working" or view.shells(name)):
+        if t is not None and turn_working(t.get("status") or {}):
             return False
         if view.state(name) == "starting" and wall_now - t["created_ms"] / 1000 < LAUNCH_TIMEOUT:
             return False
@@ -2615,7 +2636,7 @@ def rearmed(q, view, box, cfg):
     delivered message that is not a note."""
     turns = q["meta"].get("turns") or {}
     for address, t in _member_terminals(view, cfg).items():
-        if ((t.get("status") or {}).get("state") == "working" or address not in turns
+        if (turn_working(t.get("status") or {}) or address not in turns
                 or t.get("turn", 0) > turns[address]):
             return True
     return box.deliveries > q["meta"].get("deliveries", 0)
@@ -2932,16 +2953,18 @@ class Keeper:
         self._show_title()
 
     def _show_badges(self, view):
-        """Each member pane's background-shell count in the hc UI, on its pane's title only ("@lead-dev ↻1"); the
-        team and operator tabs lose any badge an older keeper left. The doc is read every tick, so a badge another
-        writer dropped comes back; it is written only when a name differs."""
+        """Each member's and the operator's background-shell count in the hc UI, on its own pane's title only
+        ("@lead-dev ↻1"); the team and operator tabs lose any badge an older keeper left. The doc is read every
+        tick, so a badge another writer dropped comes back; it is written only when a name differs."""
         layout = self.team.get("layout") or {}
-        panes = {t["address"]: view.shells(name) for name in self.cfg.members if (t := view.terminal(name))}
+        operator = self.cfg.operator["name"]
+        panes = {t["address"]: (f"@{name}", view.shells(name), name == operator)
+                 for name in (*self.cfg.members, operator) if (t := view.terminal(name))}
         tabs = {layout["tab"]} if isinstance(layout.get("tab"), str) else set()
         own = layout.get("operator_tab")
         if isinstance(own, dict) and isinstance(own.get("id"), str):
             tabs.add(own["id"])
-        self._badged = set(panes), tabs
+        self._badged = panes, tabs
         reason = edit_layout(self.hc, lambda doc: badge_layout(doc, panes, tabs))
         if reason is not None:
             self._report("badges", f"shell badges not shown: {reason}")
@@ -2950,7 +2973,8 @@ class Keeper:
         """Strip the badges this keeper wrote, so none outlives it on a stopped team's panes."""
         if self._badged is None:
             return
-        panes, tabs = {key: 0 for key in self._badged[0]}, self._badged[1]
+        badged, tabs = self._badged
+        panes = {term: (name, 0, owned) for term, (name, _, owned) in badged.items()}
         reason = edit_layout(self.hc, lambda doc: badge_layout(doc, panes, tabs))
         if reason is not None:
             self.emit(f"shell badges not cleared: {reason}")
@@ -3265,7 +3289,7 @@ class Keeper:
             record = view.terminal(name) if name in self.cfg.members else None
             waiting = held_waiting(self.box, name)
             meta = {"what": "held", "about": name, "since": since}
-            if (record is None or (record.get("status") or {}).get("state") not in ("idle", "done") or view.shells(name)
+            if (record is None or view.state(name) not in ("idle", "done")
                     or not waiting
                     or any(m.get("kind") == "note" and m.get("meta") == meta for m in self.box.msgs.values())):
                 self.held_seen.pop((name, since), None)
