@@ -10888,6 +10888,40 @@ class StartMemberTests(unittest.TestCase):
         self.assertTrue(factory.session_plan(default, self.state, old, fresh=False)["resume"])
         self.assertFalse(factory.session_plan(m, self.state, old, fresh=False)["resume"])
 
+    def test_a_member_gets_its_context_files_and_its_own_settings(self):
+        name = next(n for n, m in self.cfg.members.items() if m["harness"] == "claude")
+        (self.cfg.root / "rules.md").write_text("# Rules\n\nOne rule.\n")
+        self.cfg.members[name] = {**self.cfg.members[name], "context": ["rules.md"],
+                                  "settings": {"claudeMdExcludes": ["/hub/CLAUDE.md"],
+                                               "permissions": {"allow": ["Bash(ls *)"]}, "enabledPlugins": {"x@y": False}}}
+        self.start(name)
+        prompt = (self.state / f"{name}.md").read_text()
+        self.assertTrue(prompt.endswith("\n# Rules\n\nOne rule.\n"))
+        settings = json.loads((self.state / f"{name}.settings.json").read_text())
+        self.assertEqual(settings["claudeMdExcludes"], ["/hub/CLAUDE.md"])
+        self.assertEqual(settings["enabledPlugins"], {"x@y": False})
+        self.assertEqual(settings["permissions"]["allow"][-1], "Bash(ls *)")      # joined to the generated list
+        self.assertIn("Bash(python3", settings["permissions"]["allow"][0])
+        self.assertTrue(settings["skipDangerousModePermissionPrompt"])
+        self.cfg.members[name]["context"] = ["missing.md"]
+        with self.assertRaisesRegex(SystemExit, "cannot read its context file .*missing.md"):
+            self.start(name)
+
+    def test_member_context_and_settings_are_checked_in_the_brief(self):
+        name = next(n for n, m in self.cfg.members.items() if m["harness"] == "claude")
+        conf = self.cfg.conf_file
+        base = conf.read_text()
+        for extra, error in (('context = "rules.md"', "`context` must be a list"),
+                             ('settings = "x"', "`settings` must be a table")):
+            conf.write_text(base.replace(f"[members.{name}]\n", f"[members.{name}]\n{extra}\n"))
+            with self.assertRaisesRegex(SystemExit, error):
+                factory.Config(self.env.repo)
+        other = next((n for n, m in self.cfg.members.items() if m["harness"] != "claude"), None)
+        if other:
+            conf.write_text(base.replace(f"[members.{other}]\n", f"[members.{other}]\nsettings = {{a = 1}}\n"))
+            with self.assertRaisesRegex(SystemExit, "for Claude Code members only"):
+                factory.Config(self.env.repo)
+
     def test_a_claude_member_is_launched_without_its_question_tool(self):
         """#329: a member's question goes to the operator. The switch is in the member's own launch command."""
         name = next(n for n, m in self.cfg.members.items() if m["harness"] == "claude")

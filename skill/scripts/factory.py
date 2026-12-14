@@ -648,6 +648,13 @@ class Config:
                 raise SystemExit(f"{self.conf_file}: member {name!r} needs `harness`, one of: {', '.join(TABLE)}")
             if type(m.get("disabled", False)) is not bool:
                 raise SystemExit(f"{self.conf_file}: member {name!r}: `disabled` must be true or false")
+            context = m.get("context", [])
+            if not isinstance(context, list) or not all(isinstance(c, str) and c.strip() for c in context):
+                raise SystemExit(f"{self.conf_file}: member {name!r}: `context` must be a list of file paths")
+            if not isinstance(m.get("settings", {}), dict):
+                raise SystemExit(f"{self.conf_file}: member {name!r}: `settings` must be a table")
+            if m.get("settings") and m["harness"] != "claude":
+                raise SystemExit(f"{self.conf_file}: member {name!r}: `settings` is for Claude Code members only")
         # A disabled member keeps its table, its name and its saved conversation, and is not on the team (#265).
         self.disabled = {name: m for name, m in self.members.items() if m.get("disabled")}
         self.members = {name: m for name, m in self.members.items() if name not in self.disabled}
@@ -701,6 +708,8 @@ def plan(cfg, name, state=None):
             "readonly": meta["readonly"] == "true", "on_start": meta.get("on_start", ""),
             "notes": m.get("notes", ""), "permissions": permissions,
             "args": [str(a) for a in m.get("args", [])], "branch": branch, "reusable": reusable, "dir": str(where),
+            "context": [str(cfg.root / pathlib.Path(c).expanduser()) for c in m.get("context", [])],
+            "settings": m.get("settings", {}),
             "claude_config_dir": cfg.claude_config_dir if m["harness"] == "claude" else None,
             "state_dir": state, "message_dir": pathlib.Path(state) / "messages" / name if state else None,
             "instructions": pathlib.Path(state) / f"{name}.md" if state else None}
@@ -5244,9 +5253,24 @@ def write_private(dir_fd, name, text):
         f.write(text)
 
 
-def claude_settings(level, message_dir):
+def merge_settings(base, extra):
+    """base with the member's own `settings` from factory.toml on top: tables merge key by key, lists join, any other
+    value of extra replaces base's."""
+    out = dict(base)
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = merge_settings(out[key], value)
+        elif isinstance(value, list) and isinstance(out.get(key), list):
+            out[key] = out[key] + value
+        else:
+            out[key] = value
+    return out
+
+
+def claude_settings(level, message_dir, extra=None):
     """Claude Code's launch settings for a v2 member (§7): say, inbox and drop run outside a sandbox the owner turned
-    on, and at full the hc socket is reachable inside it. The last key skips the first bypassPermissions warning."""
+    on, and at full the hc socket is reachable inside it. The last key skips the first bypassPermissions warning.
+    extra: the member's own `settings`, merged on top."""
     script = ["python3", str(SCRIPT)]
     commands = [shlex.join([*script, command]) + " *" for command in ("say", "inbox", "drop", "waive-reply")]
     sandbox = {"excludedCommands": commands, "filesystem": {"allowWrite": [str(message_dir)]}}
@@ -5256,8 +5280,9 @@ def claude_settings(level, message_dir):
                               else {"allowAllUnixSockets": True})
     permissions = {"allow": [f"Bash({c})" for c in commands] + [f"Write(/{message_dir}/**)"],
                    "additionalDirectories": [str(message_dir)]}
-    return json.dumps({"promptSuggestionEnabled": False, "sandbox": sandbox, "skipDangerousModePermissionPrompt": True,
-                       "permissions": permissions}, separators=(",", ":"))
+    settings = {"promptSuggestionEnabled": False, "sandbox": sandbox, "skipDangerousModePermissionPrompt": True,
+                "permissions": permissions}
+    return json.dumps(merge_settings(settings, extra or {}), separators=(",", ":"))
 
 
 def start_member(cfg, state, hc, m, operator, sess):
@@ -5287,7 +5312,8 @@ def start_member(cfg, state, hc, m, operator, sess):
         try:
             write_private(root, prompt_file.name, member_prompt(m, operator, cfg))   # rewritten at every launch
             if harness == "claude":
-                write_private(root, f"{name}.settings.json", claude_settings(m["permissions"], message_dir))
+                settings = claude_settings(m["permissions"], message_dir, m.get("settings"))
+                write_private(root, f"{name}.settings.json", settings)
         except OSError as error:
             raise Problem(f"cannot write {prompt_file}: {error}", "Fix the state directory, then run up again.") from error
     finally:
@@ -5461,7 +5487,19 @@ def member_prompt(m, operator, cfg, *, include_push_precedence=True):
                        "instructions": str(m["instructions"] or f"<state>/{m['name']}.md"),
                        "notes": str(SKILL / "references/notes.md")}.items():
         text = text.replace("{" + key + "}", value)
-    return text.rstrip() + "\n"
+    return text.rstrip() + "\n" + member_context(m)
+
+
+def member_context(m):
+    """The files of the member's `context` in factory.toml, after its standing instructions: the owner's rules this
+    member needs, given in place of a CLAUDE.md it does not load."""
+    parts = []
+    for path in m.get("context", []):
+        try:
+            parts.append(pathlib.Path(path).read_text(encoding="utf-8").strip())
+        except OSError as error:
+            raise SystemExit(f"@{m['name']}: cannot read its context file {path}: {error.strerror}")
+    return "".join(f"\n{part}\n" for part in parts)
 
 
 def render_team_brief(cfg, members, operator, closing=None):
