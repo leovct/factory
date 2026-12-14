@@ -7,7 +7,7 @@
 # names), notes (what it owns here), permissions, args (native flags), disabled (true: the member stays in this file
 # and is off the team), worktree (true: a stable checkout starting on <user>/<name>; a string pins its named branch),
 # context (files appended to its prompt, relative to this folder), settings (Claude Code only: a table merged into
-# its generated settings, e.g. settings.allowedMcpServers = ["glean"]).
+# its generated settings, e.g. settings.allowedMcpServers = [{ serverName = "glean" }]).
 # The first member of a role has the role's name. Further members use -2, -3, ... A name never changes.
 # For a second developer use [members.lead-dev-2] with role = "lead-dev".
 # Developers and architects using worktree = true can change local branches in that checkout.
