@@ -217,6 +217,7 @@ class Config:
     assignee: str | None
     drafts: str | None = None    # owner/number: tickets are drafts on that project instead
     status: StatusConfig | None = None
+    cost: CostConfig | None = None
 
     @property
     def state_key(self):
@@ -235,22 +236,23 @@ def load_config(folder):
         raise Error(f"no {path}: it names the tracker") from None
     except tomllib.TOMLDecodeError as e:
         raise Error(f"{path}: {e}") from None
-    unknown = sorted(set(data) - {"tracker", "project", "assignee", "drafts", "status"})
+    unknown = sorted(set(data) - {"tracker", "project", "assignee", "drafts", "status", "cost"})
     if unknown:
         raise Error(f"{path}: unknown key {', '.join(unknown)}")
     status = load_status_config(data.get("status"), path)
+    cost = load_cost_config(data.get("cost"), path)
     tracker, project, drafts = data.get("tracker"), data.get("project"), data.get("drafts")
     if drafts is not None:
         if tracker is not None or project is not None:
             raise Error(f"{path}: drafts replaces tracker and project: name one tracker")
         if not (isinstance(drafts, str) and re.fullmatch(r"[\w.-]+/\d+", drafts)):
             raise Error(f"{path}: drafts must be owner/number")
-        return Config(None, None, data.get("assignee"), drafts, status)
+        return Config(None, None, data.get("assignee"), drafts, status, cost)
     if not isinstance(tracker, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", tracker):
         raise Error(f"{path}: tracker must be owner/repo, or drafts owner/number")
     if project is not None and not (isinstance(project, str) and re.fullmatch(r"[\w.-]+/\d+", project)):
         raise Error(f"{path}: project must be owner/number")
-    return Config(tracker, project, data.get("assignee"), status=status)
+    return Config(tracker, project, data.get("assignee"), status=status, cost=cost)
 
 
 def load_status_config(data, path):
@@ -279,6 +281,30 @@ def load_status_config(data, path):
     except Error as e:
         raise Error(f"{path}: status.{e}") from None
     return StatusConfig(project, cron, names, emojis, language)
+
+
+@dataclasses.dataclass
+class CostConfig:
+    warn: float           # dollars a day past which the cost probe reports a finding
+    config_dirs: list     # Claude Code config directories whose transcripts count, as given
+
+
+def load_cost_config(data, path):
+    """The optional `[cost]` table: the daily warning and the config directories to read."""
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise Error(f"{path}: cost must be a table")
+    unknown = sorted(set(data) - {"warn", "config_dirs"})
+    if unknown:
+        raise Error(f"{path}: unknown key cost.{', cost.'.join(unknown)}")
+    warn = data.get("warn")
+    if isinstance(warn, bool) or not isinstance(warn, (int, float)) or warn <= 0:
+        raise Error(f"{path}: cost.warn must be a positive number of dollars")
+    dirs = data.get("config_dirs", [])
+    if not (isinstance(dirs, list) and all(isinstance(d, str) and d.strip() for d in dirs)):
+        raise Error(f"{path}: cost.config_dirs must be a list of paths")
+    return CostConfig(float(warn), dirs)
 
 
 def guidance(body):
@@ -722,6 +748,7 @@ TEXTS = {
         "usage_unknown": "Usage Claude : inconnu",
         "usage_uncapped": "Usage Claude : {used} dépensés ce mois, sans plafond",
         "usage": "Usage Claude : {percent} % du mois ({used} / {cap}), remise à zéro le {day} {month}",
+        "cost": "Coût du jour : {total} sur l'alerte à {warn}",
     },
     "en": {
         "merged": "merged", "review": "in review", "team_review": "in team review", "progress": "in progress", "waiting": "waiting",
@@ -736,6 +763,7 @@ TEXTS = {
         "usage_unknown": "Claude usage: unknown",
         "usage_uncapped": "Claude usage: {used} spent this month, no cap",
         "usage": "Claude usage: {percent}% of the month ({used} / {cap}), resets on {day} {month}",
+        "cost": "Today's cost: {total} of the {warn} warning",
     },
 }
 
@@ -916,6 +944,124 @@ def usage_line(data, now, tz=None, lang="fr"):
         return unknown
 
 
+# --- daily cost -------------------------------------------------------------------------------------------------
+
+# API-equivalent dollars per million tokens: input, output, 5 min cache write, cache read. A 1 h cache write costs
+# 1.6× a 5 min one. Fitted on ccusage (within 1% over a week); they are not an invoice. A model none of these names
+# matches is priced as the dearest, so the warning errs early.
+PRICES = {"opus": (4, 20, 5, 0.20), "sonnet": (2, 10, 2.5, 0.10), "fable": (8, 40, 10, 0.20),
+          "haiku": (0.8, 4, 1, 0.08)}
+HOUR_WRITE = 1.6
+FACTORY_COMMAND = "<command-name>/factory</command-name>"
+
+
+def call_cost(model, usage):
+    """The dollars of one API call, from its model id and its `usage` record."""
+    family = next((f for f in PRICES if f in (model or "")), None)
+    p_in, p_out, p_write, p_read = PRICES[family] if family else max(PRICES.values())
+    n = lambda key, d=usage: d.get(key) or 0
+    split = usage.get("cache_creation") or {}
+    hour = n("ephemeral_1h_input_tokens", split)
+    five = n("ephemeral_5m_input_tokens", split) if split else n("cache_creation_input_tokens")
+    return (n("input_tokens") * p_in + n("output_tokens") * p_out + five * p_write + hour * p_write * HOUR_WRITE
+            + n("cache_read_input_tokens") * p_read) / 1e6
+
+
+def project_folder(root):
+    """The name Claude Code gives a working directory's folder under `<config dir>/projects`."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(root))
+
+
+def config_dirs(cost):
+    """The config directories to read: the `[cost]` table's, else the login's own."""
+    given = (cost.config_dirs if cost else None) or [os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"]
+    return [pathlib.Path(d).expanduser() for d in given]
+
+
+def scan_transcript(path, day, tz, seen):
+    """(member name or None, ran /factory, dollars of the calls made on day) for one transcript file. seen holds the
+    (message id, request id) pairs already counted: a resumed or compacted session repeats earlier calls."""
+    name, factory, spent = None, False, 0.0
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"agent-name"' in line or FACTORY_COMMAND in line:
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if entry.get("type") == "agent-name" and entry.get("agentName"):
+                        name = entry["agentName"]
+                    factory = factory or FACTORY_COMMAND in line
+                if '"type":"assistant"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    message, at = entry["message"], parse_gh_time(entry["timestamp"])
+                    usage = message["usage"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if not isinstance(usage, dict) or local(at, tz).date() != day:
+                    continue
+                key = (message.get("id"), entry.get("requestId"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                spent += call_cost(message.get("model"), usage)
+    except OSError:
+        pass
+    return name, factory, spent
+
+
+def modified(path):
+    """A file's mtime, or 0 for one deleted since it was listed."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0
+
+
+def daily_cost(root, dirs, day, tz=None):
+    """(dollars by member, the dirs read) for the sessions started in root, on day in local time, subagents
+    included. A session's member is its `agent-name`; an unnamed one that ran /factory is the operator, any other
+    unnamed one (a one-shot `claude -p`, an ad hoc session) is `other`. A subagent counts for its parent session."""
+    midnight = datetime.datetime.combine(day, datetime.time())
+    start = (midnight.replace(tzinfo=tz) if tz else midnight.astimezone()).timestamp()
+    seen, members, read, sessions = set(), {}, [], {}
+    for folder in dirs:
+        base = folder / "projects" / project_folder(root)
+        if not base.is_dir():
+            continue
+        read.append(folder)
+        for path in sorted(p for p in base.rglob("*.jsonl") if modified(p) >= start):
+            # <session>.jsonl, or <session>/subagents/agent-*.jsonl for its subagents.
+            top = path.parent == base
+            session = path.stem if top else path.relative_to(base).parts[0]
+            name, factory, spent = scan_transcript(path, day, tz, seen)
+            info = sessions.setdefault((base, session), {"name": None, "factory": False, "top": False, "dollars": 0.0})
+            if top:
+                info.update(name=name, factory=factory, top=True)
+            info["dollars"] += spent
+    for (base, session), info in sessions.items():
+        if not info["dollars"]:
+            continue
+        if not info["top"]:
+            # A subagent whose parent's file was not written today: its name is still in that file.
+            info["name"], info["factory"], _ = scan_transcript(base / f"{session}.jsonl", day, tz, set())
+        member = info["name"] or ("operator" if info["factory"] else "other")
+        members[member] = members.get(member, 0.0) + info["dollars"]
+    return members, read
+
+
+def dollars(amount, lang="en"):
+    whole = round(amount)
+    return f"{whole:,}".replace(",", " ") + " $" if lang == "fr" else f"${whole:,}"
+
+
+def cost_line(total, warn, lang="fr"):
+    return TEXTS[lang]["cost"].format(total=dollars(total, lang), warn=dollars(warn, lang))
+
+
 # The conventional label of a title (`feat(ui)!: …`) picks the item's category; it never shows in the update.
 TITLE_LABEL = re.compile(r"^([a-z]+)(\([^)]*\))?!?:\s*")
 # Statuses no work happens in: triage and the ready pile, as Todo on board 8 and Pile on the Work project, and an
@@ -993,13 +1139,14 @@ def previous_end(board, tz=None):
 
 
 def compose_status(board, members, since, until, assignee, names=None, tz=None, sentences=None, usage=None,
-                   emojis=None, lang="fr"):
+                   emojis=None, lang="fr", cost=None):
     """(status, body) for the window (since, until], on the schedule's slots, or None when no item the team worked
     on changed in it.
     sentences: item key to the sentence that tells what it changes, else its title (a dry run only); names: login to
     the name the update shows, before the profile name; usage: a function that returns the line closing the body,
     called only when there is an update, since it calls the API; emojis: project label to the emoji before its
-    section's name; lang: a key of TEXTS."""
+    section's name; lang: a key of TEXTS; cost: a function that returns the day's cost line, which comes before the
+    usage line, called only when there is an update, since it reads the transcripts."""
     t = TEXTS[lang]
     items = worked_items(board, since, until, assignee, names, lang)
     if not items:
@@ -1044,6 +1191,8 @@ def compose_status(board, members, since, until, assignee, names=None, tz=None, 
         risks.append(t["red_checks"](len(red)))
     # Lines that close the body, after every section, go here.
     lines += RULE
+    if cost:
+        lines += [cost(), ""]
     if usage:
         lines += [usage(), ""]
     lines += [legend(lang)]
@@ -1134,7 +1283,7 @@ class Engine:
             update = compose_status(board, source.members(), since, until, self.config.assignee,
                                     self.config.status.names, self.tz, sentences,
                                     lambda: usage_line(source.usage(), self.now, self.tz, lang),
-                                    self.config.status.emojis, lang)
+                                    self.config.status.emojis, lang, self.cost_line(lang) if self.config.cost else None)
         self.state.data["status"] = {"last_run": iso(self.now)}
         if update is None:
             self.emit("unchanged", "since", iso(since))
@@ -1143,6 +1292,38 @@ class Engine:
             if not self.dry_run:
                 self.emit("posted", update[0])
         self.save()
+
+    def day_cost(self, day=None):
+        """(day, dollars by member, total, dirs read) for this project's root, on day or today in local time."""
+        day = day or local(self.now, self.tz).date()
+        members, read = daily_cost(self.root, config_dirs(self.config.cost), day, self.tz)
+        return day, members, sum(members.values()), read
+
+    def cost_line(self, lang):
+        return lambda: cost_line(self.day_cost()[2], self.config.cost.warn, lang)
+
+    def cost(self, day=None, probe=False):
+        """Prints the day's API-equivalent cost by member, dearest first, and the config dirs read. With probe, it
+        speaks the probe contract instead: one finding, keyed by the day, when the total is over the `[cost]` warning,
+        and returns 1 then."""
+        if probe and not self.config.cost:
+            raise Error(f"{self.folder}/config.toml has no [cost] table: it sets the warning")
+        day, members, total, read = self.day_cost(day)
+        ranked = sorted(members.items(), key=lambda kv: -kv[1])
+        if probe:
+            warn = self.config.cost.warn
+            if total <= warn:
+                return 0
+            split = ", ".join(f"{name} {dollars(spent)}" for name, spent in ranked)
+            self.emit(f"cost/{day.isoformat()}", f"{dollars(total)} on {day.isoformat()}, over the {dollars(warn)}"
+                      f" warning: {split}", "")
+            return 1
+        warn = f", warning at {dollars(self.config.cost.warn)}" if self.config.cost else ""
+        self.emit(f"{self.root.name} {day.isoformat()}: ${total:,.2f}{warn}")
+        for name, spent in ranked:
+            self.emit(name, f"${spent:,.2f}")
+        self.emit("read", ", ".join(str(d) for d in read) or "no transcripts")
+        return 0
 
     def history(self, check_id, key, runs):
         entries = self.state.noise(check_id, key)
@@ -1311,6 +1492,10 @@ def build_parser():
     p.add_argument("--sentences", type=pathlib.Path, metavar="FILE",
                    help="JSON object: item key to the sentence that replaces its title")
     p.add_argument("--dry-run", action="store_true", help="print the update instead of posting it")
+    p = sub.add_parser("cost", help="print today's API-equivalent cost by member, from the transcripts")
+    p.add_argument("--date", type=datetime.date.fromisoformat, help="another day, YYYY-MM-DD, in local time")
+    p.add_argument("--probe", action="store_true",
+                   help="act as a check's probe: one finding and exit 1 when over the [cost] warning")
     p = sub.add_parser("noise", help="record a new finding as noise, or list the noise history with --list")
     p.add_argument("id", nargs="?")
     p.add_argument("key", nargs="?")
@@ -1354,6 +1539,8 @@ def main(argv=None, now=None, tz=None, out=sys.stdout):
             engine.file(args.id, args.key, args.reason, args.unsure)
         elif args.command == "status":
             engine.status(args.since, args.until, args.items, load_sentences(args.sentences))
+        elif args.command == "cost":
+            return engine.cost(args.date, args.probe)
         elif args.list:
             engine.noise_list(args.since)
         else:

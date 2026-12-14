@@ -53,6 +53,14 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
   language = "en"                  # optional: fr (the default) or en, the language of every line of the update
   ```
 
+- Optional, the daily cost of the team, from the same file (see [Daily cost](#daily-cost)):
+
+  ```toml
+  [cost]
+  warn = 200                                       # dollars a day past which `cost --probe` reports a finding
+  config_dirs = ["~/.claude", "~/.claude-perso"]   # optional: the Claude Code config dirs to read; default $CLAUDE_CONFIG_DIR or ~/.claude
+  ```
+
 - A `[members.scheduler]` table in `factory.toml`, harness with a scheduling tool (Claude Code: session crons).
 - A "Scheduler" section in the brief: the path of this file, the folder, the command, the tracker, the GitHub login the probes run with, and any project rule (labels, what never goes in a ticket).
 - The operator sends `resync` to `scheduler` after merging a change to the checks folder.
@@ -110,6 +118,7 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
 - `noise <id> <key> "<reason>"`: records a `new` finding of the last `check` as noise. If the key was also noise on the check's previous completed run, it refuses (exit 1) and says to file it. A broken run in between does not count as a run.
 - `noise --list [--since 7d]`: the noise history.
 - `status [--since T] [--until T] [--items | --sentences FILE]`: posts a status update on the `[status]` project and prints `posted <status>`, or prints `unchanged since <time>` and posts nothing. `--items` posts nothing and prints the items the update would list as a JSON array (`key`, `url`, `project`, `category`, `state`, `title`), or `unchanged` as above; it saves the run only then, since the post that follows saves it. `--sentences` reads a JSON object of item `key` to sentence and shows each sentence in place of its item's title; a real post refuses to go out unless every item has one. `--since` and `--until` (ISO 8601) replay a past window, taken as given, e.g. with `--dry-run` to preview the updates a schedule would have posted.
+- `cost [--date YYYY-MM-DD] [--probe]`: the day's API-equivalent cost of the team, total and by member, dearest first, then the config dirs read. `--probe` speaks the probe contract instead, for a check: under the `[cost]` warning it prints nothing and exits 0; over it, one finding keyed `cost/<date>` with the total and the split by member, and exit 1. See [Daily cost](#daily-cost).
 - `--dry-run` on `check`, `file`, `noise` and `status`: prints the writes (GitHub and the state file) instead of doing them. The probe and the GitHub reads still run. A dry run keeps its state in `<name>.dry-run.json` next to the real one: a dry `check` starts from the real state, and a dry `file` or `noise` continues from the last dry run, so it finds the dry `check`'s `new` findings, unless a real run saved the state since.
 
 Errors and refusals print `scheduler: <message>` on stderr and exit 1.
@@ -177,6 +186,7 @@ With a `[status]` table, the scheduler also posts the team's state on a GitHub p
   - `🚨 Checks rouges` (`🚨 Red checks`): open items labelled `watch`, and open drafts whose body holds a `watch-key` marker.
   - Members never show: a blocked one only counts in the `À risque` (`At risk`) line, as `1 agent bloqué` (`1 agent blocked`).
   - Then a rule, the `Usage Claude` line: the spend cap `/usage` shows, e.g. `Usage Claude : 62 % du mois (1 551 $ / 2 500 $), remise à zéro le 1er janvier` (`Claude usage: 62% of the month ($1,551 / $2,500), resets on 1 January`). It is read from `GET https://api.anthropic.com/api/oauth/usage`, the endpoint `/usage` uses, which is undocumented, with the access token of the Claude Code login (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `.credentials.json`). The token is read at each run and never kept or logged; only `extra_usage` and `limits` are kept. A missing file, an expired token, a timeout (10 s) or an odd answer shows `inconnu` (`unknown`), and never stops the update.
+  - With a `[cost]` table, the `Coût du jour` line before the usage one: the team's total for the day so far against the warning, e.g. `Coût du jour : 142 $ sur l'alerte à 200 $` (`Today's cost: $142 of the $200 warning`). No member shows.
   - Last, the legend: `🟢 mergé · 🔵 en revue · 🟠 en cours d'implémentation · 🟣 en attente` (`🟢 merged · 🔵 in review · 🟠 in progress · 🟣 waiting`).
 - Sentences: a real post needs one for every item it lists. With one missing or empty, `status` exits 1 with `no sentence for <keys>`, posts nothing and leaves the run unsaved, so the next `due` lists the update again; a dry run shows the item's title in its place. A title is the ticket's wording, labelled and technical, so it never reaches the update's readers.
 - Status: `AT_RISK` when a member is blocked, an item waits on someone or a check is red, with a first line naming why; `ON_TRACK` otherwise.
@@ -197,6 +207,18 @@ The update is read by a CEO as well as a CTO. Each sentence says what changed fo
 | Les tests de mutation s'étendent au reste du code de cocina. | « Tests de mutation » is jargon to a manager. | Les tests de cocina s'étendent à tout le code, pas seulement à sa partie centrale. |
 
 Kept as they were: « La mise à jour de statut affiche désormais le quota Claude restant. » and « Les tests de base de données qui échouaient sous charge sont stabilisés. »: each names one visible change in plain words.
+
+## Daily cost
+
+`cost` reads the Claude Code transcripts of the team's own sessions: `<config dir>/projects/<project root, every non-alphanumeric character as ->/`, the session files and their `subagents/` files, in each `config_dirs` folder. Listing both accounts' dirs covers a day on which the team moved to the other account; a folder without that project is skipped, and the output names the dirs read.
+
+- Day: local time, midnight to midnight; only files written since midnight are read.
+- Calls: every assistant message dated that day, counted once per message and request id, since a resumed or compacted session repeats earlier ones.
+- Prices: API-equivalent dollars per million tokens, `PRICES` in the engine (Opus input $4, output $20, 5 min cache write $5, cache read $0.20; Sonnet half; Haiku a fifth; a 1 h write is 1.6× a 5 min one). A model it does not know is priced as the dearest. These are not an invoice: on a seat plan the binding cost is the usage limit.
+- Member: the session's `agent-name`; an unnamed session that ran `/factory` is `operator`, any other unnamed one (a one-shot `claude -p`, an ad hoc session) is `other`. A subagent counts for its parent session.
+- Read-only: it never stops a member; the account's usage limit is `usage_stop`'s job.
+
+A check runs it as its probe, e.g. `probe: python3 ../../skills/factory/scripts/scheduler.py cost --probe`, hourly. Its draft carries figures only, never transcript content. The key changes each day, so a new day over the warning opens a new ticket, and the previous day's closes as recovered at the first run after midnight unless someone holds it.
 
 ## Timers
 

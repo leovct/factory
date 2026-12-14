@@ -1417,6 +1417,123 @@ class GhStatusTests(unittest.TestCase):
         self.assertEqual([i.target for i in board.items], [None, None, "shop", None], "the Target repo field")
 
 
+def call(at, msg, request, model="claude-opus-5-5", usage=None):
+    return json.dumps({"type": "assistant", "timestamp": at, "requestId": request,
+                       "message": {"id": msg, "model": model, "usage": usage or {"output_tokens": 1_000_000}}},
+                      separators=(",", ":"))    # compact, as Claude Code writes it
+
+
+class CostTests(unittest.TestCase):
+    """The daily cost: prices, who a session counts for, which calls count, the probe and the status line."""
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.project = self.root / "team"
+        self.folder = self.project / "watch"
+        self.folder.mkdir(parents=True)
+        self.dirs = [self.root / "claude", self.root / "claude-perso"]
+        dirs = ", ".join(f'"{d}"' for d in self.dirs)
+        (self.folder / "config.toml").write_text(STATUS_CONFIG + f"[cost]\nwarn = 200\nconfig_dirs = [{dirs}]\n")
+        self.now = paris(2026, 12, 9, 15, 0)
+
+    def transcript(self, name, *lines, config=0, project=None):
+        path = (self.dirs[config] / "projects" / scheduler.project_folder(project or self.project) / name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(line + "\n" for line in lines))
+        return path
+
+    def engine(self, source=None):
+        self.out = io.StringIO()
+        return scheduler.Engine(self.folder, self.project, scheduler.load_config(self.folder),
+                                scheduler.load_checks(self.folder), scheduler.State(self.root / "state.json"),
+                                FakeTracker(), self.now, self.out, PARIS, False, source)
+
+    def test_prices(self):
+        opus = {"input_tokens": 1_000_000, "output_tokens": 1_000_000, "cache_read_input_tokens": 1_000_000,
+                "cache_creation_input_tokens": 2_000_000,
+                "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000, "ephemeral_1h_input_tokens": 1_000_000}}
+        self.assertAlmostEqual(scheduler.call_cost("claude-opus-5-5", opus), 4 + 20 + 0.2 + 5 + 8)
+        self.assertAlmostEqual(scheduler.call_cost("claude-haiku-5-5", {"cache_creation_input_tokens": 1_000_000}),
+                               1, msg="without the split, a cache write is a 5 min one")
+        self.assertAlmostEqual(scheduler.call_cost("claude-sonnet-5-5", {"output_tokens": 1_000_000}), 10)
+        self.assertAlmostEqual(scheduler.call_cost("mystery-1", {"output_tokens": 1_000_000}), 40,
+                               msg="an unknown model is priced as the dearest")
+        self.assertEqual(scheduler.project_folder(pathlib.Path("/home/a/agents/factories/pro")),
+                         "-home-a-agents-factories-pro")
+
+    def test_members_and_days(self):
+        named = '{"type":"agent-name","agentName":"lead-dev","sessionId":"s1"}'
+        self.transcript("s1.jsonl", named, call("2026-12-09T08:00:00Z", "m1", "r1"),
+                        call("2026-12-09T08:01:00Z", "m1", "r1"),    # the same call, logged twice
+                        call("2026-12-08T22:59:00Z", "m0", "r0"),    # 23:59 the day before, in Paris
+                        call("2026-12-09T23:01:00Z", "m9", "r9"))    # 00:01 the next day
+        self.transcript("s1/subagents/agent-a.jsonl", call("2026-12-09T09:00:00Z", "m2", "r2", "claude-haiku-5-5"))
+        self.transcript("s2.jsonl", '{"type":"user","message":{"content":"<command-name>/factory</command-name>"}}',
+                        call("2026-12-09T10:00:00Z", "m3", "r3"))
+        self.transcript("s3.jsonl", call("2026-12-09T10:00:00Z", "m4", "r4", "claude-sonnet-5-5"))
+        # A resumed session that moved to the other account: it still counts, its old calls once.
+        self.transcript("s4.jsonl", '{"type":"agent-name","agentName":"pm"}', call("2026-12-09T11:00:00Z", "m1", "r1"),
+                        call("2026-12-09T11:00:00Z", "m5", "r5", "claude-sonnet-5-5"), config=1)
+        self.transcript("x.jsonl", call("2026-12-09T10:00:00Z", "m6", "r6"), project=self.root / "elsewhere")
+        members, read = scheduler.daily_cost(self.project, self.dirs, datetime.date(2026, 12, 9), PARIS)
+        self.assertEqual({k: round(v, 2) for k, v in members.items()},
+                         {"lead-dev": 24, "operator": 20, "other": 10, "pm": 10})
+        self.assertEqual(read, self.dirs)
+
+    def test_subagent_of_an_older_session(self):
+        parent = self.transcript("s1.jsonl", '{"type":"agent-name","agentName":"reviewer"}')
+        os.utime(parent, (0, 0))
+        self.transcript("s1/subagents/agent-a.jsonl", call("2026-12-09T09:00:00Z", "m1", "r1"))
+        members, _ = scheduler.daily_cost(self.project, self.dirs, datetime.date(2026, 12, 9), PARIS)
+        self.assertEqual(members, {"reviewer": 20})
+
+    def test_cost_command(self):
+        self.transcript("s1.jsonl", '{"type":"agent-name","agentName":"dev"}', call("2026-12-09T08:00:00Z", "m1", "r1"))
+        self.assertEqual(self.engine().cost(), 0)
+        self.assertEqual(self.out.getvalue(), f"team 2026-12-09: $20.00, warning at $200\ndev\t$20.00\n"
+                                              f"read\t{self.dirs[0]}\n")
+        self.assertEqual(self.engine().cost(probe=True), 0)
+        self.assertEqual(self.out.getvalue(), "", "under the warning, a probe prints nothing")
+
+    def test_probe_over_the_warning(self):
+        lines = [call(f"2026-12-09T08:00:{i:02}Z", f"m{i}", f"r{i}") for i in range(11)]
+        self.transcript("s1.jsonl", '{"type":"agent-name","agentName":"dev"}', *lines[:8])
+        self.transcript("s2.jsonl", '{"type":"agent-name","agentName":"pm"}', *lines[8:])
+        self.assertEqual(self.engine().cost(probe=True), 1)
+        finding = scheduler.parse_probe(1, self.out.getvalue())
+        self.assertEqual(finding, ([scheduler.Finding("cost/2026-12-09", "$220 on 2026-12-09, over the $200 warning:"
+                                                     " dev $160, pm $60", "")], None))
+
+    def test_config(self):
+        self.assertEqual(scheduler.load_config(self.folder).cost,
+                         scheduler.CostConfig(200.0, [str(d) for d in self.dirs]))
+        for text, message in (("[cost]\n", "cost.warn must be"), ("[cost]\nwarn = -1\n", "cost.warn must be"),
+                              ("[cost]\nwarn = true\n", "cost.warn must be"),
+                              ("[cost]\nwarn = 200\nconfig_dirs = \"~/.claude\"\n", "cost.config_dirs must be"),
+                              ("[cost]\nwarn = 200\ncap = 300\n", "unknown key cost.cap"),
+                              ("cost = 200\n", "cost must be a table")):
+            (self.folder / "config.toml").write_text('tracker = "o/r"\n' + text)
+            with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, message):
+                scheduler.load_config(self.folder)
+        (self.folder / "config.toml").write_text('tracker = "o/r"\n')
+        with self.assertRaisesRegex(scheduler.Error, r"no \[cost\] table"):
+            self.engine().cost(probe=True)
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/c"}):
+            self.assertEqual(scheduler.config_dirs(None), [pathlib.Path("/c")])
+
+    def test_status_line(self):
+        self.transcript("s1.jsonl", '{"type":"agent-name","agentName":"dev"}', call("2026-12-09T08:00:00Z", "m1", "r1"))
+        moved = item("app#1", "In Progress", updated="2026-12-09T13:20:00Z")
+        source = FakeStatus([moved], last_update=utc(2026, 12, 9, 12, 47), usage=USAGE)
+        self.engine(source).status(sentences=source.sentences())
+        tail = source.posts[0][1].splitlines()[-7:]
+        self.assertEqual(tail[:4], ["---", "", "Coût du jour : 20 $ sur l'alerte à 200 $", ""],
+                         "the day's total, no member, before the usage")
+        self.assertNotIn("dev", source.posts[0][1])
+        self.assertEqual(scheduler.cost_line(1234.4, 200, "en"), "Today's cost: $1,234 of the $200 warning")
+
+
 class CommandLineTests(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(tempfile.mkdtemp())
