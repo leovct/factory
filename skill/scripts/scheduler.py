@@ -386,7 +386,7 @@ class Finding:
 
 
 def run_probe(command, cwd, timeout=PROBE_TIMEOUT):
-    """(findings, None) for a probe that ran, ([], reason) for a broken one."""
+    """(findings, unreadable, None) for a probe that ran, ([], {}, reason) for a broken one."""
     p = subprocess.Popen(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          stdin=subprocess.DEVNULL, text=True, start_new_session=True)
     try:
@@ -394,29 +394,43 @@ def run_probe(command, cwd, timeout=PROBE_TIMEOUT):
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)    # the probe's children too, or they keep its pipes open
         p.communicate()
-        return [], f"timed out after {timeout} s"
+        return [], {}, f"timed out after {timeout} s"
     return parse_probe(p.returncode, out, err)
 
 
+UNREADABLE = "!unreadable"
+
+
 def parse_probe(code, out, err=""):
-    if code == 0:
-        return [], None
-    if code != 1:
+    """(findings, unreadable, broken): unreadable maps a source the probe could not read to its reason."""
+    if code not in (0, 1):
         tail = err.strip().splitlines()[-1:] if err.strip() else []
-        return [], f"exit {code}" + (f": {tail[0][:200]}" if tail else "")
-    findings = {}
+        return [], {}, f"exit {code}" + (f": {tail[0][:200]}" if tail else "")
+    findings, unreadable = {}, {}
     for line in out.splitlines():
         if not line.strip():
             continue
         parts = line.split("\t")
+        if parts[0] == UNREADABLE:    # `!unreadable\t<source>\t<reason>`, valid on exit 0 and 1
+            if len(parts) != 3 or not KEY_RE.fullmatch(parts[1]):
+                return [], {}, f"a line that is not {UNREADABLE}\\t<source>\\t<reason>: {line[:200]!r}"
+            unreadable[parts[1]] = parts[2].strip()
+            continue
+        if code == 0:
+            continue    # stdout of a healthy probe is ignored
         if len(parts) != 3 or not KEY_RE.fullmatch(parts[0]) or not parts[1].strip():
-            return [], f"exit 1 with a line that is not <key>\\t<summary>\\t<url>: {line[:200]!r}"
+            return [], {}, f"exit 1 with a line that is not <key>\\t<summary>\\t<url>: {line[:200]!r}"
         if parts[0] in findings:
-            return [], f"exit 1 with key {parts[0]} twice"
+            return [], {}, f"exit 1 with key {parts[0]} twice"
         findings[parts[0]] = Finding(parts[0], parts[1].strip(), parts[2].strip())
-    if not findings:
-        return [], "exit 1 without findings"
-    return list(findings.values()), None
+    if code == 1 and not findings and not unreadable:
+        return [], {}, "exit 1 without findings"
+    return list(findings.values()), unreadable, None
+
+
+def is_unreadable(key, unreadable):
+    """Whether a finding key belongs to a source the probe reported unreadable: the source itself or `source/...`."""
+    return any(key == source or key.startswith(source + "/") for source in unreadable)
 
 
 # --- tracker ----------------------------------------------------------------------------------------------------
@@ -1339,7 +1353,7 @@ class Engine:
 
     def check(self, check_id):
         check = self.get(check_id)
-        findings, broken = run_probe(check.probe, self.root)
+        findings, unreadable, broken = run_probe(check.probe, self.root)
         st = self.state.check(check_id)
         st["last_run"] = iso(self.now)
         if broken:
@@ -1352,6 +1366,11 @@ class Engine:
         st["findings"] = {f.key: {"summary": f.summary, "url": f.url,
                                   "first_seen": previous.get(f.key, {}).get("first_seen") or iso(self.now)}
                           for f in findings}
+        # An unreadable source is neither failing nor recovered: carry its findings over untouched.
+        st["findings"].update({k: v for k, v in previous.items()
+                               if is_unreadable(k, unreadable) and k not in st["findings"]})
+        for source, reason in sorted(unreadable.items()):
+            self.emit("unreadable", source, reason)
         st["pending"] = {}
         tickets = self.tracker.open_tickets(check_id)
         for f in findings:
@@ -1364,7 +1383,7 @@ class Engine:
                 self.emit("updated", f.key, ticket.url)
         seen = {f.key for f in findings}
         for key, ticket in tickets.items():
-            if key in seen:
+            if key in seen or is_unreadable(key, unreadable):
                 continue
             note = f"Recovered: the `{check_id}` check no longer reports `{key}` ({self.now.date().isoformat()})."
             if ticket.held:

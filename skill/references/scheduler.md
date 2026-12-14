@@ -99,8 +99,9 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
 
 ### Probe contract
 
-- Exit 0: healthy. Stdout ignored.
+- Exit 0: healthy. Stdout ignored, except `!unreadable` lines (below).
 - Exit 1: problems. One finding per stdout line: `<key>\t<summary>\t<url>`. The key is stable across runs (`deploy`, `web/ci`), has no spaces and is the dedup key. The summary is required, the URL may be empty.
+- `!unreadable\t<source>\t<reason>`, on exit 0 or 1: the probe could not read that source (no token, a 401). The source is the key itself or the prefix before `/` (`web` covers `web` and `web/ci`). `check` prints `unreadable <source> <reason>` and leaves the open tickets of that source and its state untouched for the run: no recovery comment, no close, no new draft. Without the line, a source that vanishes counts as recovered and its ticket reopens on the next readable run. A malformed `!unreadable` line breaks the probe.
 - Any other exit, a timeout (60 s, the probe's children killed too), or an exit 1 with no finding, a malformed line or a key twice: the probe is broken. `check` prints `broken probe <reason>` and records the run, but opens, comments on and closes nothing, and the member tells the operator without triage.
 
 ## The engine
@@ -113,6 +114,7 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
   - `new <key> <summary> <url> <noise history>`: a finding with no open ticket, to triage. The history counts the noise verdicts of the last seven days and ends with `noise on the previous run too: file it` when the repeat rule applies.
   - `updated <key> <ticket>`: a new link was commented on the open ticket.
   - `recovered <key> <ticket> closed|held, left open`.
+  - `unreadable <source> <reason>`: the probe could not read that source; its open tickets were left as they are.
   - `broken probe <reason>`.
 - `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one. If adding it to `project` fails, the ticket stays open and the error names it, to add by hand.
 - `noise <id> <key> "<reason>"`: records a `new` finding of the last `check` as noise. If the key was also noise on the check's previous completed run, it refuses (exit 1) and says to file it. A broken run in between does not count as a run.

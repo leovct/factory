@@ -203,27 +203,41 @@ class CheckFileTests(unittest.TestCase):
 class ProbeTests(unittest.TestCase):
     def test_contract(self):
         F = scheduler.Finding
-        self.assertEqual(scheduler.parse_probe(0, "anything\n"), ([], None))
+        self.assertEqual(scheduler.parse_probe(0, "anything\n"), ([], {}, None))
         self.assertEqual(scheduler.parse_probe(1, "deploy\tdeploy failed\thttps://x/1\nweb/ci\tred\t\n"),
-                         ([F("deploy", "deploy failed", "https://x/1"), F("web/ci", "red", "")], None))
+                         ([F("deploy", "deploy failed", "https://x/1"), F("web/ci", "red", "")], {}, None))
         for out, reason in (("", "without findings"), ("deploy failed\n", "not <key>"),
                             ("a b\ts\tu\n", "not <key>"), ("a\ts\tu\na\tt\tv\n", "twice")):
             with self.subTest(out=out):
-                findings, broken = scheduler.parse_probe(1, out)
+                findings, _, broken = scheduler.parse_probe(1, out)
                 self.assertEqual(findings, [])
                 self.assertIn(reason, broken)
-        self.assertEqual(scheduler.parse_probe(2, "", "one\nauth required\n"), ([], "exit 2: auth required"))
-        self.assertEqual(scheduler.parse_probe(127, "", ""), ([], "exit 127"))
+        self.assertEqual(scheduler.parse_probe(2, "", "one\nauth required\n"), ([], {}, "exit 2: auth required"))
+        self.assertEqual(scheduler.parse_probe(127, "", ""), ([], {}, "exit 127"))
+
+    def test_unreadable_sources(self):
+        F = scheduler.Finding
+        line = "!unreadable\tweb\tno token\n"
+        self.assertEqual(scheduler.parse_probe(0, line), ([], {"web": "no token"}, None))
+        self.assertEqual(scheduler.parse_probe(1, line + "api/ci\tred\t\n"),
+                         ([F("api/ci", "red", "")], {"web": "no token"}, None))
+        self.assertEqual(scheduler.parse_probe(1, line), ([], {"web": "no token"}, None))
+        for out in ("!unreadable\tweb\n", "!unreadable\ta b\tr\n"):
+            with self.subTest(out=out):
+                self.assertIn("not !unreadable", scheduler.parse_probe(0, out)[2])
+        self.assertTrue(scheduler.is_unreadable("web", {"web": ""}))
+        self.assertTrue(scheduler.is_unreadable("web/ci", {"web": ""}))
+        self.assertFalse(scheduler.is_unreadable("website/ci", {"web": ""}))
 
     def test_runs_from_the_project_root(self):
         with tempfile.TemporaryDirectory() as root:
             pathlib.Path(root, "out").write_text("k\tsummary\thttps://x\n")
             self.assertEqual(scheduler.run_probe("cat out; exit 1", root),
-                             ([scheduler.Finding("k", "summary", "https://x")], None))
+                             ([scheduler.Finding("k", "summary", "https://x")], {}, None))
 
     def test_timeout_kills_the_probe_and_its_children(self):
         start = time.monotonic()
-        findings, broken = scheduler.run_probe("sleep 30 & sleep 30", "/", timeout=0.5)
+        findings, _, broken = scheduler.run_probe("sleep 30 & sleep 30", "/", timeout=0.5)
         self.assertEqual((findings, broken), ([], "timed out after 0.5 s"))
         self.assertLess(time.monotonic() - start, 10)
 
@@ -467,6 +481,29 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.tracker.writes, [])
         self.assertEqual(self.tracker.issues[1]["state"], "open")
         self.assertEqual(self.state.last_run("deploy"), self.now, "the slot is recorded")
+
+    def test_unreadable_source_keeps_its_open_findings(self):
+        self.run_check(("web/ci", "red", "https://ci/1"), ("api/ci", "red", "https://ci/2"))
+        e = self.engine()
+        e.file("deploy", "web/ci", "real")
+        e.file("deploy", "api/ci", "real")
+        self.tracker.writes.clear()
+        # web cannot be read: its ticket stays open, no comment, no new draft; api recovers as usual.
+        out = self.run_check(("!unreadable", "web", "no token"), code=0)
+        self.assertEqual(out, ["unreadable\tweb\tno token",
+                               "recovered\tapi/ci\thttps://github.com/o/r/issues/2\tclosed"])
+        self.assertEqual(self.tracker.writes, [("comment", 2), ("close", 2)])
+        self.assertEqual(self.tracker.issues[1]["state"], "open")
+        self.assertIn("web/ci", self.state.check("deploy")["findings"], "state keeps the unread source")
+        # Readable again and still failing: the same ticket, nothing new.
+        self.tracker.writes.clear()
+        out = self.run_check(("web/ci", "red", "https://ci/1"))
+        self.assertEqual(out, [])
+        self.assertEqual(self.tracker.writes, [])
+        self.assertEqual(len(self.tracker.issues), 2)
+        # Readable again and green: the recovery is reported then.
+        out = self.run_check()
+        self.assertEqual(out, ["recovered\tweb/ci\thttps://github.com/o/r/issues/1\tclosed"])
 
     def test_file_is_idempotent(self):
         self.run_check(("deploy", "deploy failed", "https://ci/1"))
@@ -1506,7 +1543,7 @@ class CostTests(unittest.TestCase):
         self.assertEqual(self.engine().cost(probe=True), 1)
         finding = scheduler.parse_probe(1, self.out.getvalue())
         self.assertEqual(finding, ([scheduler.Finding("cost/2026-12-09", "$220 on 2026-12-09, over the $200 warning:"
-                                                     " dev $160, pm $60", "")], None))
+                                                     " dev $160, pm $60", "")], {}, None))
 
     def test_config(self):
         self.assertEqual(scheduler.load_config(self.folder).cost,
