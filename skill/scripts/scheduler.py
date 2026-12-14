@@ -992,7 +992,9 @@ def scan_transcript(path, day, tz, seen):
                         continue
                     if entry.get("type") == "agent-name" and entry.get("agentName"):
                         name = entry["agentName"]
-                    factory = factory or FACTORY_COMMAND in line
+                    # Only the typed command: a tool result or a message can quote the tag too.
+                    content = (entry.get("message") or {}).get("content") if entry.get("type") == "user" else None
+                    factory = factory or (isinstance(content, str) and FACTORY_COMMAND in content)
                 if '"type":"assistant"' not in line:
                     continue
                 try:

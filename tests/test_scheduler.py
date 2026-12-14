@@ -1471,7 +1471,10 @@ class CostTests(unittest.TestCase):
         self.transcript("s1/subagents/agent-a.jsonl", call("2026-12-09T09:00:00Z", "m2", "r2", "claude-haiku-5-5"))
         self.transcript("s2.jsonl", '{"type":"user","message":{"content":"<command-name>/factory</command-name>"}}',
                         call("2026-12-09T10:00:00Z", "m3", "r3"))
-        self.transcript("s3.jsonl", call("2026-12-09T10:00:00Z", "m4", "r4", "claude-sonnet-5-5"))
+        # An unnamed session that only quotes the command, in a tool result, is not the operator.
+        quoted = json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "content": 'FACTORY_COMMAND = "<command-name>/factory</command-name>"'}]}})
+        self.transcript("s3.jsonl", quoted, call("2026-12-09T10:00:00Z", "m4", "r4", "claude-sonnet-5-5"))
         # A resumed session that moved to the other account: it still counts, its old calls once.
         self.transcript("s4.jsonl", '{"type":"agent-name","agentName":"pm"}', call("2026-12-09T11:00:00Z", "m1", "r1"),
                         call("2026-12-09T11:00:00Z", "m5", "r5", "claude-sonnet-5-5"), config=1)
