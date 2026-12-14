@@ -505,6 +505,15 @@ class EngineTests(unittest.TestCase):
         out = self.run_check()
         self.assertEqual(out, ["recovered\tweb/ci\thttps://github.com/o/r/issues/1\tclosed"])
 
+    def test_an_unreadable_run_keeps_the_noise_streak(self):
+        self.run_check(("web/ci", "red", "https://ci/1"))
+        self.engine().noise("deploy", "web/ci", "flake")
+        self.run_check(("!unreadable", "web", "no token"), code=0)
+        out = self.run_check(("web/ci", "red", "https://ci/1"))
+        self.assertIn("noise on the previous run too: file it", out[0])
+        with self.assertRaisesRegex(scheduler.Error, "noise twice in a row"):
+            self.engine().noise("deploy", "web/ci", "flake")
+
     def test_file_is_idempotent(self):
         self.run_check(("deploy", "deploy failed", "https://ci/1"))
         self.engine().file("deploy", "deploy", "real")

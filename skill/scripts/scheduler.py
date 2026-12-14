@@ -1369,6 +1369,13 @@ class Engine:
         # An unreadable source is neither failing nor recovered: carry its findings over untouched.
         st["findings"].update({k: v for k, v in previous.items()
                                if is_unreadable(k, unreadable) and k not in st["findings"]})
+        for key in st["findings"]:
+            if key in previous and is_unreadable(key, unreadable):
+                # The noise repeat rule compares with the previous run that read the key: an unread
+                # run in between must not break the streak.
+                for entry in self.state.data["noise"].get(f"{check_id}/{key}", []):
+                    if entry["run"] == st["runs"] - 1:
+                        entry["run"] = st["runs"]
         for source, reason in sorted(unreadable.items()):
             self.emit("unreadable", source, reason)
         st["pending"] = {}
