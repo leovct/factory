@@ -199,6 +199,21 @@ class CheckFileTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, message):
                 scheduler.load_config(self.dir)
 
+    def test_writer_is_pm_or_absent_and_needs_drafts(self):
+        (self.dir / "config.toml").write_text('drafts = "o/10"\nwriter = "pm"\n')
+        self.assertEqual(scheduler.load_config(self.dir).writer, "pm")
+        (self.dir / "config.toml").write_text('drafts = "o/8"\n')
+        self.assertIsNone(scheduler.load_config(self.dir).writer)
+        for text in ('drafts = "o/10"\nwriter = "me"\n', 'tracker = "o/r"\nwriter = "pm"\n'):
+            (self.dir / "config.toml").write_text(text)
+            with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, "writer must be"):
+                scheduler.load_config(self.dir)
+
+    def test_operator_name_comes_from_factory_toml(self):
+        self.assertEqual(scheduler.operator_name(self.dir), "operator")
+        (self.dir / "factory.toml").write_text('[operator]\nname = "lead"\n')
+        self.assertEqual(scheduler.operator_name(self.dir), "lead")
+
 
 class ProbeTests(unittest.TestCase):
     def test_contract(self):
@@ -428,11 +443,11 @@ class EngineTests(unittest.TestCase):
     def drafts(self, *items, statuses=("Idea", "Pile", "In Progress", "Monitoring", "Team review", "Waiting", "Done",
                                        "Reference")):
         """A draft-backed engine: the tracker reads this project and its requests go to a mock instead of `say`."""
-        (self.folder / "config.toml").write_text('drafts = "o/10"\n')
+        (self.folder / "config.toml").write_text('drafts = "o/10"\nwriter = "pm"\n')
         self.project = FakeProject(statuses=statuses)
         for body, status in items:
             self.project.add(body, status)
-        self.tracker = scheduler.DraftTracker(scheduler.Config(None, None, None, "o/10"), self.now, PARIS, False,
+        self.tracker = scheduler.DraftTracker(scheduler.Config(None, None, None, "o/10", writer="pm"), self.now, PARIS, False,
                                               io.StringIO())
         self.tracker.say = Mock()
         return patch.object(scheduler.subprocess, "run", side_effect=self.project.run)
@@ -457,6 +472,15 @@ class EngineTests(unittest.TestCase):
         self.assertIn("Left open: someone is working on it.", text)
         ledger = scheduler.State(self.root / "state.json").data["requests"]
         self.assertIn("Left open: someone is working on it.", ledger["update/deploy/deploy"]["needle"])
+
+    def test_a_request_is_in_the_saved_ledger_when_a_later_send_fails(self):
+        first = "<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1"
+        with self.drafts((first, "Pile"), (first.replace("/a", "/b"), "Pile")):
+            self.run_draft_check(("a", "a failed", "https://ci/1"), ("b", "b failed", "https://ci/1"))
+            self.tracker.say = Mock(side_effect=[None, scheduler.Error("factory.py say failed")])
+            with self.assertRaisesRegex(scheduler.Error, "say failed"):
+                self.run_draft_check(("a", "a failed", "https://ci/2"), ("b", "b failed", "https://ci/2"))
+        self.assertEqual(list(scheduler.State(self.root / "state.json").data["requests"]), ["update/deploy/a"])
 
     def test_update_request_is_done_when_its_text_is_in_the_body(self):
         # The held recovery note carries no link, so its own text is the test.
@@ -522,7 +546,7 @@ class EngineTests(unittest.TestCase):
         (self.folder / "deploy.md").write_text(
             CHECK.replace("sh probe.sh", "cat out; exit $(cat code)").replace("---\n", "---\ndispatch: pm\n", 1))
         self.run_check(("deploy", "card drifted", "https://board/1"))
-        with self.assertRaisesRegex(scheduler.Error, "dispatch: pm but .*has no drafts project"):
+        with self.assertRaisesRegex(scheduler.Error, "dispatch: pm but .*no `writer = \"pm\"`"):
             self.engine().file("deploy", "deploy", "real")
 
     def test_held_ticket_failing_again_then_recovering_gets_a_new_note(self):
@@ -797,6 +821,23 @@ class FakeProject:
                 "id": "P", "url": "https://github.com/users/o/projects/8", "fields": {"nodes": self.fields},
                 "items": {"pageInfo": {"hasNextPage": more, "endCursor": str(start + self.page) if more else None},
                           "nodes": nodes}}}}
+        if query == scheduler.USER_ID_QUERY:
+            return {"user": {"id": f"U-{v['login']}"}}
+        if query == scheduler.ADD_DRAFT:
+            item = self.add(v["body"], assignees=len(v.get("assignees", [])), created="2026-12-09T08:00:00Z")
+            item["content"]["title"] = v["title"]
+            return {"addProjectV2DraftIssue": {"projectItem": {"id": item["id"], "databaseId": item["databaseId"],
+                                                                "content": {"id": item["content"]["id"]}}}}
+        if query == scheduler.SET_OPTION:
+            item = next(i for i in self.items if i["id"] == v["item"])
+            item["status" if v["field"] == "S" else "target"] = self.option(v["field"], v["option"])
+            return {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": item["id"]}}}
+        if query == scheduler.DRAFT_BODY_QUERY:
+            return {"node": {"body": next(i["content"]["body"] for i in self.items if i["content"]["id"] == v["draft"])}}
+        if query == scheduler.SET_BODY:
+            draft = next(i["content"] for i in self.items if i["content"]["id"] == v["draft"])
+            draft["body"] = v["body"]
+            return {"updateProjectV2DraftIssue": {"draftIssue": {"id": draft["id"]}}}
         raise AssertionError(query)
 
     def writes(self):
@@ -804,10 +845,12 @@ class FakeProject:
 
 
 class DraftTrackerTests(unittest.TestCase):
-    def tracker(self, project, dry_run=False, drafts="o/8"):
+    def tracker(self, project, dry_run=False, drafts="o/8", writer="pm"):
         out = io.StringIO()
-        t = scheduler.DraftTracker(scheduler.Config(None, None, None, drafts), paris(2026, 12, 9, 17, 5), PARIS,
+        t = scheduler.DraftTracker(scheduler.Config(None, None, None, drafts, writer=writer), paris(2026, 12, 9, 17, 5), PARIS,
                                    dry_run, out)
+        t.sent = []
+        t.on_sent = t.sent.append
         return t, out, patch.object(scheduler.subprocess, "run", side_effect=project.run)
 
     def test_finds_drafts_by_marker_across_pages(self):
@@ -881,7 +924,7 @@ class DraftTrackerTests(unittest.TestCase):
         self.assertTrue(close.startswith("board-request: close deploy/a\n"), close)
         self.assertIn("Then set the draft's Status to Done.", close)
         self.assertEqual([(r["kind"], r["needle"]) for r in t.sent],
-                         [("update", "Still failing: red\n\nhttps://ci/2"), ("close", "Recovered.")])
+                         [("update", "https://ci/2"), ("close", "Recovered.")])
         self.assertEqual(project.writes(), [])
         self.assertEqual(project.items[0]["status"], "Todo", "only pm moves the card")
 
@@ -898,6 +941,66 @@ class DraftTrackerTests(unittest.TestCase):
         self.assertIn("would send to pm:\nboard-request: file deploy/b", printed)
         self.assertIn("Target repo: app", printed)
         self.assertIn("would send to pm:\nboard-request: close deploy/a", printed)
+
+    def test_create_writes_the_board_directly_without_a_writer(self):
+        for statuses, targets, status, target in (
+                (("Idea", "Todo", "In Progress", "In review", "Waiting", "Done"), None, "Todo", None),
+                (("Idea", "Pile", "In Progress", "Monitoring", "Waiting", "Done", "Reference"), ["app", "infra"],
+                 "Pile", "app")):
+            with self.subTest(status=status, target=target):
+                project = FakeProject(statuses, targets)
+                t, _, run = self.tracker(project, writer=None)
+                t.say = Mock()
+                with run:
+                    url = t.create("fix: x", "<!-- watch-key: deploy/a -->", ["watch"], "ada", "owner/App")
+                    ticket = t.open_tickets("deploy")["a"]
+                item = project.items[0]
+                self.assertEqual(url, ticket.url)
+                self.assertEqual((item["status"], item["target"], item["content"]["title"]), (status, target, "fix: x"))
+                self.assertEqual(item["content"]["assignees"]["totalCount"], 1)
+                self.assertTrue(ticket.held)    # assigned to the owner
+                t.say.assert_not_called()
+
+    def test_follow_up_and_resolve_write_the_board_directly_without_a_writer(self):
+        project = FakeProject()
+        project.add("<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1", "Todo")
+        t, _, run = self.tracker(project, writer=None)
+        with run:
+            ticket = t.open_tickets("deploy")["a"]
+            project.items[0]["content"]["body"] += "\n\nEdited by hand."    # after the run's first read
+            t.comment(ticket, "Still failing: red\n\nhttps://ci/2")
+            t.resolve(ticket, "Recovered.")
+        self.assertEqual(project.items[0]["content"]["body"],
+                         "> scheduler, 2026-12-09 17:05\nRecovered.\n\n---\n\n"
+                         "> scheduler, 2026-12-09 17:05\nStill failing: red\n\nhttps://ci/2\n\n---\n\n"
+                         "<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1\n\nEdited by hand.")
+        self.assertEqual(project.items[0]["status"], "Done")
+
+    def test_dry_run_prints_the_direct_writes_without_a_writer(self):
+        project = FakeProject(("Idea", "Pile", "Done"), ["app"])
+        project.add("<!-- watch-key: deploy/a -->", "Pile")
+        t, out, run = self.tracker(project, dry_run=True, writer=None)
+        with run:
+            ticket = t.open_tickets("deploy")["a"]
+            self.assertEqual(t.create("fix: x", "body", [], None, "o/app"), "(new draft)")
+            t.comment(ticket, "Still failing")
+            t.close(ticket)
+        self.assertEqual(project.writes(), [])
+        self.assertEqual(out.getvalue().splitlines(), [
+            "would add a draft to project o/8: fix: x",
+            "would set its Status to Pile and its Target repo to app",
+            f"would add to the top of {ticket.url}: \"Still failing\"",
+            f"would set Status of {ticket.url} to Done"])
+
+    def test_a_recovery_note_without_a_link_is_matched_on_its_first_line(self):
+        project = FakeProject()
+        project.add("<!-- watch-key: deploy/a -->", "Todo")
+        t, _, run = self.tracker(project)
+        t.say = Mock()
+        with run:
+            t.comment(t.open_tickets("deploy")["a"], "Recovered: the check is green.\n\nSomeone is working on it.")
+        self.assertEqual(t.sent[0]["needle"], "Recovered: the check is green.")
+
 
     def test_send_runs_say_from_a_file_and_reports_a_refusal(self):
         project = FakeProject()
@@ -1751,7 +1854,7 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual((code, err), (1, "scheduler: deploy/deploy is not a new finding of the last `check deploy`\n"))
 
     def test_drafts_file_and_resolve_by_request(self):
-        (self.root / "checks/config.toml").write_text('drafts = "o/8"\n')
+        (self.root / "checks/config.toml").write_text('drafts = "o/8"\nwriter = "pm"\n')
         probe = self.root / "probe.sh"
         probe.write_text("printf 'deploy\\tdeploy failed\\thttps://ci/1\\n'; exit 1\n")
         project, sent = FakeProject(), []

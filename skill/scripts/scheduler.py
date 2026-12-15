@@ -28,7 +28,7 @@ PROBE_TIMEOUT = 60
 NOISE_KEEP = 20
 # An open board request is resent once after this long, with a warning to the operator (ADR 0006 of the hub).
 REQUEST_RESEND = datetime.timedelta(minutes=30)
-OPERATOR = "operator"
+DEFAULT_OPERATOR = "operator"    # unless `[operator] name` in factory.toml says otherwise
 # Project Statuses in which someone is on the ticket, so a recovery leaves it open.
 HELD_STATUSES = ("in progress", "in review", "waiting")
 REQUIRED = ("title", "schedule", "repo", "probe")
@@ -222,6 +222,7 @@ class Config:
     drafts: str | None = None    # owner/number: tickets are drafts on that project instead
     status: StatusConfig | None = None
     cost: CostConfig | None = None
+    writer: str | None = None    # "pm": a board's writes are requests to pm (ADR 0006); otherwise written directly
 
     @property
     def state_key(self):
@@ -232,6 +233,15 @@ class Config:
         return self.tracker
 
 
+def operator_name(root):
+    """The operator's @name: `[operator] name` in the factory's factory.toml, if it has one."""
+    try:
+        data = tomllib.loads((root / "factory.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return DEFAULT_OPERATOR
+    return (data.get("operator") or {}).get("name") or DEFAULT_OPERATOR
+
+
 def load_config(folder):
     path = folder / "config.toml"
     try:
@@ -240,18 +250,21 @@ def load_config(folder):
         raise Error(f"no {path}: it names the tracker") from None
     except tomllib.TOMLDecodeError as e:
         raise Error(f"{path}: {e}") from None
-    unknown = sorted(set(data) - {"tracker", "project", "assignee", "drafts", "status", "cost"})
+    unknown = sorted(set(data) - {"tracker", "project", "assignee", "drafts", "status", "cost", "writer"})
     if unknown:
         raise Error(f"{path}: unknown key {', '.join(unknown)}")
     status = load_status_config(data.get("status"), path)
     cost = load_cost_config(data.get("cost"), path)
     tracker, project, drafts = data.get("tracker"), data.get("project"), data.get("drafts")
+    writer = data.get("writer")
+    if writer is not None and (writer != "pm" or drafts is None):
+        raise Error(f"{path}: writer must be \"pm\", and needs drafts")
     if drafts is not None:
         if tracker is not None or project is not None:
             raise Error(f"{path}: drafts replaces tracker and project: name one tracker")
         if not (isinstance(drafts, str) and re.fullmatch(r"[\w.-]+/\d+", drafts)):
             raise Error(f"{path}: drafts must be owner/number")
-        return Config(None, None, data.get("assignee"), drafts, status, cost)
+        return Config(None, None, data.get("assignee"), drafts, status, cost, writer)
     if not isinstance(tracker, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", tracker):
         raise Error(f"{path}: tracker must be owner/repo, or drafts owner/number")
     if project is not None and not (isinstance(project, str) and re.fullmatch(r"[\w.-]+/\d+", project)):
@@ -565,6 +578,16 @@ DRAFT_ITEMS_QUERY = (
     " items(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id databaseId"
     " content { ... on DraftIssue { id body createdAt assignees(first: 1) { totalCount } } }"
     " status: fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } } }")
+USER_ID_QUERY = "query($login: String!) { user(login: $login) { id } }"
+ADD_DRAFT = ("mutation($project: ID!, $title: String!, $body: String!, $assignees: [ID!]) {"
+             " addProjectV2DraftIssue(input: {projectId: $project, title: $title, body: $body, assigneeIds: $assignees})"
+             " { projectItem { id databaseId content { ... on DraftIssue { id } } } } }")
+SET_OPTION = ("mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) { updateProjectV2ItemFieldValue(input:"
+              " {projectId: $project, itemId: $item, fieldId: $field, value: {singleSelectOptionId: $option}})"
+              " { projectV2Item { id } } }")
+DRAFT_BODY_QUERY = "query($draft: ID!) { node(id: $draft) { ... on DraftIssue { body } } }"
+SET_BODY = ("mutation($draft: ID!, $body: String!) { updateProjectV2DraftIssue(input: {draftIssueId: $draft, body: $body})"
+            " { draftIssue { id } } }")
 # Statuses a draft is filed in, first match wins: board 8 has Todo, the Work project Pile.
 FILED_STATUSES = ("Todo", "Pile")
 # Someone holds the draft: working, watching a run, waiting on the owner or on the team's review of its PR, or the
@@ -577,8 +600,9 @@ class DraftTracker:
     """Draft issues on a GitHub project, for findings with no repo to open an issue in.
 
     A draft has no labels and no comments: it is found by its marker, a follow-up is an entry on top of its body, and
-    Status Done closes it. The tracker only reads the board: each write is a request that `pm`, the board's only
-    writer, carries out (ADR 0006). With dry_run, requests are printed instead of sent."""
+    Status Done closes it. Written directly, unless the config says `writer = "pm"`: then the tracker only reads the
+    board and each write is a request that `pm`, the board's only writer, carries out (ADR 0006). With dry_run,
+    writes and requests are printed instead."""
 
     def __init__(self, config, now, tz=None, dry_run=False, out=sys.stdout):
         self.config, self.now, self.tz, self.dry_run, self.out = config, now, tz, dry_run, out
@@ -587,7 +611,9 @@ class DraftTracker:
         self._project = None
         self.request_dir = None     # where the request files are written, set by `main`
         self.say = self.send        # what sends a request; tests replace it
-        self.sent = []              # the requests of this run, which the engine moves to its ledger
+        self.via_pm = config.writer == "pm"
+        self.operator = DEFAULT_OPERATOR    # copied on a resend, set by `main` from factory.toml
+        self.on_sent = lambda request: None    # the engine's ledger: called as soon as a request is delivered
 
     gh = GhTracker.gh
 
@@ -675,13 +701,76 @@ class DraftTracker:
             raise Error(f"factory.py say failed: {(p.stderr or p.stdout).strip()[:300]}")
 
     def request(self, kind, check_id, key, lines, **ledger):
-        """Sends `board-request: <kind> <check>/<key>` to pm and notes it for the engine's ledger. The lines carry
-        everything pm writes, so it copies and does not compose."""
+        """Sends `board-request: <kind> <check>/<key>` to pm and puts it in the engine's ledger right away, so a later
+        failure in the run cannot make the next one send it again. The lines carry everything pm writes, so it copies
+        and does not compose."""
         text = "\n".join([f"board-request: {kind} {check_id}/{key}", "", *lines, ""])
         self.say(text)
-        self.sent.append({"kind": kind, "check": check_id, "key": key, "text": text, **ledger})
+        self.on_sent({"kind": kind, "check": check_id, "key": key, "text": text, **ledger})
+
+    def set_option(self, ticket, field, option):
+        project = self.project()
+        if self.dry_run:
+            print(f"would set {project[field]['name']} of {ticket.url} to {option['name']}", file=self.out)
+            return
+        self.graphql(SET_OPTION, project=project["id"], item=ticket.item_id,
+                     field=project[field]["id"], option=option["id"])
+
+    def _create(self, title, body, labels, assignee, repo=None):
+        project = self.project()
+        status = next(filter(None, (self.option("status", s) for s in FILED_STATUSES)), None)
+        if status is None:
+            raise Error(f"project {self.config.drafts} has no Status field with a {' or '.join(FILED_STATUSES)}"
+                        " option")
+        target = self.option("target", repo.split("/")[-1]) if repo else None
+        if self.dry_run:
+            print(f"would add a draft to project {self.config.drafts}: {title}"
+                  + (f", assigned to {assignee}" if assignee else ""), file=self.out)
+            print(f"would set its Status to {status['name']}"
+                  + (f" and its Target repo to {target['name']}" if target else ""), file=self.out)
+            return "(new draft)"
+        assignees = None
+        if assignee:
+            user = self.graphql(USER_ID_QUERY, login=assignee).get("user")
+            if user is None:
+                raise Error(f"no GitHub user {assignee}")
+            assignees = [user["id"]]
+        item = self.graphql(ADD_DRAFT, project=project["id"], title=title, body=body,
+                            assignees=assignees)["addProjectV2DraftIssue"]["projectItem"]
+        url = f"{project['url']}?pane=issue&itemId={item['databaseId']}"
+        ticket = Ticket(item["databaseId"], url, "", body, False, item["id"], item["content"]["id"])
+        try:
+            self.set_option(ticket, "status", status)
+            if target:
+                self.set_option(ticket, "target", target)
+        except Error as e:
+            raise Error(f"added {url} but did not set its fields: {e}. Set Status {status['name']} by hand") from None
+        finally:
+            self._project = None    # the cached items miss the new draft
+        return url
+
+    def _comment(self, ticket, body):
+        """A new entry on top of the body, in the format of the team's progress entries."""
+        stamp = local(self.now, self.tz).strftime("%Y-%m-%d %H:%M")
+        if self.dry_run:
+            print(f"would add to the top of {ticket.url}: {json.dumps(body)}", file=self.out)
+            ticket.text = f"> {ENTRY_AUTHOR}, {stamp}\n{body}\n\n---\n\n{ticket.text}"
+            return
+        # The body is replaced whole: read it again right before, so an edit since the run's first read is kept.
+        node = self.graphql(DRAFT_BODY_QUERY, draft=ticket.draft_id).get("node") or {}
+        ticket.text = f"> {ENTRY_AUTHOR}, {stamp}\n{body}\n\n---\n\n{node.get('body', ticket.text)}"
+        self.graphql(SET_BODY, draft=ticket.draft_id, body=ticket.text)
+
+    def _close(self, ticket):
+        done = self.option("status", "Done")
+        if done is None:
+            raise Error(f"project {self.config.drafts} has no Status field with a Done option")
+        self.set_option(ticket, "status", done)
+
 
     def create(self, title, body, labels, assignee, repo=None):
+        if not self.via_pm:
+            return self._create(title, body, labels, assignee, repo)
         status = next(filter(None, (self.option("status", s) for s in FILED_STATUSES)), None)
         if status is None:
             raise Error(f"project {self.config.drafts} has no Status field with a {' or '.join(FILED_STATUSES)}"
@@ -701,18 +790,28 @@ class DraftTracker:
     def comment(self, ticket, body, close=False):
         """An entry on top of the draft's body, in the format of the team's progress entries; with close, pm then sets
         the draft's Status Done."""
+        if not self.via_pm:
+            self._comment(ticket, body)
+            if close:
+                self._close(ticket)
+            return
         stamp = local(self.now, self.tz).strftime("%Y-%m-%d %H:%M")
         lines = [f"Add this entry on top of the draft's body, below its TL;DR block, with a `---` under it:", "",
                  f"> {ENTRY_AUTHOR}, {stamp}", body]
         if close:
             lines += ["", "Then set the draft's Status to Done."]
-        # The completion test looks for this text in the body; a held draft's recovery note carries no link.
+        # The completion test looks for the entry's link, or its first line when it has none (a recovery note): a
+        # whole-entry match would break on any whitespace pm changes.
+        last = body.splitlines()[-1].strip()
+        needle = last if last.startswith("http") else body.splitlines()[0].strip()
         self.request("close" if close else "update", ticket.check, ticket.key, [*lines, "", f"Draft: {ticket.url}"],
-                     needle=body)
+                     needle=needle)
         ticket.text = f"> {ENTRY_AUTHOR}, {stamp}\n{body}\n\n---\n\n{ticket.text}"
 
     def close(self, ticket):
-        """Closing is part of the `close` request that `comment` sends."""
+        """With pm as writer, closing is part of the `close` request that `comment` sends."""
+        if not self.via_pm:
+            self._close(ticket)
 
     def resolve(self, ticket, note):
         self.comment(ticket, note, close=True)
@@ -1230,6 +1329,8 @@ class Engine:
                  status_source=None):
         self.folder, self.root, self.config, self.checks = folder, root, config, checks
         self.state, self.tracker, self.now, self.out, self.tz, self.dry_run = state, tracker, now, out, tz, dry_run
+        if hasattr(tracker, "on_sent"):
+            tracker.on_sent = self.ledger
         self.status_source = status_source
         if config.status and STATUS_ID in checks:
             raise Error(f"{folder}/{STATUS_ID}.md: {STATUS_ID} names the status update; rename the check")
@@ -1411,15 +1512,13 @@ class Engine:
             else:
                 self.tracker.resolve(ticket, note)
                 self.emit("recovered", key, ticket.url, "closed")
-        self.record()
         self.save()
 
-    def record(self):
-        """Moves the requests a tracker sent into the ledger of `requests` in the state, one per kind and finding."""
-        for r in getattr(self.tracker, "sent", []):
-            self.state.data.setdefault("requests", {})[f"{r['kind']}/{r['check']}/{r['key']}"] = {
-                **r, "sent_at": iso(self.now), "resent": False}
-        getattr(self.tracker, "sent", []).clear()
+    def ledger(self, r):
+        """Notes a request in the `requests` of the state, one per kind and finding, and saves at once."""
+        self.state.data.setdefault("requests", {})[f"{r['kind']}/{r['check']}/{r['key']}"] = {
+            **r, "sent_at": iso(self.now), "resent": False}
+        self.save()
 
     def settle(self, check_id, tickets, seen, unreadable):
         """Drops the requests of the check that are done, and resends once, with a warning to the operator, one that
@@ -1441,9 +1540,10 @@ class Engine:
                 del requests[name]
             elif not r["resent"] and self.now - parse_time(r["sent_at"]) >= REQUEST_RESEND:
                 self.tracker.say(f"Resend: still not done after {int(REQUEST_RESEND.total_seconds() // 60)} minutes,"
-                                 f" the first one is above in your inbox. {OPERATOR}, nothing more is sent until"
-                                 f" you act.\n\n{r['text']}", to=("pm", OPERATOR))
+                                 f" the first one is above in your inbox. {self.tracker.operator}, nothing more is sent until"
+                                 f" you act.\n\n{r['text']}", to=("pm", self.tracker.operator))
                 r["resent"] = True
+                self.save()    # a later failure must not send this resend again
                 self.emit("resent", name)
             elif r["resent"]:
                 self.emit("stalled", name)    # nothing more is sent: the operator acts
@@ -1468,8 +1568,8 @@ class Engine:
         if check.dispatch == "owner" and not self.config.assignee:
             raise Error(f"{check_id} has dispatch: owner but {self.folder}/config.toml names no assignee")
         if check.dispatch == "pm":
-            if not hasattr(self.tracker, "request"):
-                raise Error(f"{check_id} has dispatch: pm but {self.folder}/config.toml has no drafts project")
+            if not getattr(self.tracker, "via_pm", False):
+                raise Error(f"{check_id} has dispatch: pm but {self.folder}/config.toml has no `writer = \"pm\"`")
             text = guidance(check.body)
             self.tracker.request("fix", check_id, key,
                                  ["Fix the card or the rule this finding names; it opens no draft.", "",
@@ -1478,7 +1578,6 @@ class Engine:
                                   f"- Triage: {'unsure' if unsure else 'real'}: {reason}"]
                                  + (["", text] if text else []))
             del st["pending"][key]
-            self.record()
             self.save()
             self.emit("(request sent to pm)")
             return
@@ -1498,7 +1597,6 @@ class Engine:
         url = self.tracker.create(f"fix: {check.title}: {finding['summary']}", body, labels,
                                   self.config.assignee if check.dispatch == "owner" else None, check.repo)
         del st["pending"][key]
-        self.record()
         self.save()
         if self.config.project:
             try:
@@ -1616,8 +1714,9 @@ def main(argv=None, now=None, tz=None, out=sys.stdout):
         state = dry_state(path, args.command) if dry_run else State(path)
         now = now or datetime.datetime.now(UTC)
         tracker = DraftTracker(config, now, tz, dry_run, out) if config.drafts else GhTracker(config, dry_run, out)
-        if config.drafts:
+        if config.writer:
             tracker.request_dir = path.parent / "requests"
+            tracker.operator = operator_name(root)
         source = GhStatus(config.status, root, dry_run, out) if config.status else None
         engine = Engine(folder, root, config, load_checks(folder), state, tracker, now, out, tz, dry_run, source)
         if args.command == "crons":
