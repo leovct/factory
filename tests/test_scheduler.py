@@ -778,12 +778,12 @@ class FakeProject:
     """A GitHub project behind `gh api graphql`, holding draft items: answers the draft tracker's queries."""
 
     def __init__(self, statuses=("Idea", "Todo", "In Progress", "In review", "Waiting", "Done"), targets=None,
-                 page=100):
+                 page=100, field="Target repository"):
         self.page, self.items, self.calls = page, [], []
         self.fields = [{"id": "S", "name": "Status", "options": [{"id": f"s-{n}", "name": n} for n in statuses]},
                        {}]    # a field of another type: the query's fragment leaves it empty
         if targets:
-            self.fields.append({"id": "R", "name": "Target repo",
+            self.fields.append({"id": "R", "name": field,
                                 "options": [{"id": f"r-{n}", "name": n} for n in targets]})
 
     def add(self, body, status=None, assignees=0, created="2026-12-01T00:00:00Z"):
@@ -895,7 +895,7 @@ class DraftTrackerTests(unittest.TestCase):
                 text = t.say.call_args.args[0]
                 self.assertTrue(text.startswith("board-request: file deploy/a\n"), text)
                 self.assertIn(f"Title: fix: x\nStatus: {status}\n", text)
-                self.assertEqual("Target repo: app" in text, target is not None)
+                self.assertEqual("Target repository: app" in text, target is not None)
                 self.assertIn("Assignee: ada", text)
                 self.assertIn("Body:\n<<<\n<!-- watch-key: deploy/a -->\n- Link: l\n>>>", text)
                 self.assertEqual(project.writes(), [], "the tracker never writes the board")
@@ -928,6 +928,16 @@ class DraftTrackerTests(unittest.TestCase):
         self.assertEqual(project.writes(), [])
         self.assertEqual(project.items[0]["status"], "Todo", "only pm moves the card")
 
+    def test_the_board_field_is_found_under_either_name(self):
+        for field in ("Target repository", "Target repo"):
+            with self.subTest(field=field):
+                project = FakeProject(("Idea", "Pile", "Done"), ["app"], field=field)
+                t, _, run = self.tracker(project, writer=None)
+                t.say = Mock()
+                with run:
+                    t.create("fix: x", "<!-- watch-key: deploy/a -->", [], None, "o/app")
+                self.assertEqual(project.items[0]["target"], "app")
+
     def test_dry_run_prints_the_requests(self):
         project = FakeProject(("Idea", "Pile", "Done"), ["app"])
         project.add("<!-- watch-key: deploy/a -->", "Pile")
@@ -939,7 +949,7 @@ class DraftTrackerTests(unittest.TestCase):
         self.assertEqual(project.writes(), [])
         printed = out.getvalue()
         self.assertIn("would send to pm:\nboard-request: file deploy/b", printed)
-        self.assertIn("Target repo: app", printed)
+        self.assertIn("Target repository: app", printed)
         self.assertIn("would send to pm:\nboard-request: close deploy/a", printed)
 
     def test_create_writes_the_board_directly_without_a_writer(self):
@@ -988,7 +998,7 @@ class DraftTrackerTests(unittest.TestCase):
         self.assertEqual(project.writes(), [])
         self.assertEqual(out.getvalue().splitlines(), [
             "would add a draft to project o/8: fix: x",
-            "would set its Status to Pile and its Target repo to app",
+            "would set its Status to Pile and its Target repository to app",
             f"would add to the top of {ticket.url}: \"Still failing\"",
             f"would set Status of {ticket.url} to Done"])
 
@@ -1255,7 +1265,7 @@ class StatusTests(unittest.TestCase):
         self.assertIn("### Hors dépôt\n\nAméliorations :\n- 🟠 note\n", body, "a draft has no link")
 
     def test_english_body_by_target_repo(self):
-        """A project with a Target repo field, as the Work project: its items are drafts and PRs of other owners."""
+        """A project with a Target repository field, as the Work project: its items are drafts and PRs of other owners."""
         at = "2026-12-09T08:00:00Z"
         draft = lambda title, status, target=None, **kw: scheduler.Item(
             title, None, title, None, status, kw.get("agent"), None, kw.get("closed_at") is not None,
@@ -1634,7 +1644,8 @@ class GhStatusTests(unittest.TestCase):
     def test_board_pages_and_items(self):
         node = lambda n, **c: {"updatedAt": "2026-12-09T08:00:00Z", "content": c,
                                "status": {"name": "In Progress"}, "agent": {"name": "dev"}, "review": None,
-                               "target": {"name": "shop"} if n == 3 else None}
+                               "target": {"name": "shop"} if n == 3 else None,
+                               "targetOld": {"name": "old"} if n == 4 else None}
         issue = dict(number=3, url="https://github.com/o/app/issues/3", title="t", closed=False, closedAt=None,
                      repository={"nameWithOwner": "o/app"}, labels={"nodes": [{"name": "watch"}]},
                      assignees={"nodes": [{"login": "ada", "name": "Ada"}, {"login": "bob", "name": None}]})
@@ -1657,7 +1668,7 @@ class GhStatusTests(unittest.TestCase):
         self.assertEqual((board.items[2].url, board.items[2].status), (None, "In Progress"))
         # A draft the scheduler filed counts as a red check through its marker, since drafts have no labels.
         self.assertEqual([i.labels for i in board.items[2:]], [[], ["watch"]])
-        self.assertEqual([i.target for i in board.items], [None, None, "shop", None], "the Target repo field")
+        self.assertEqual([i.target for i in board.items], [None, None, "shop", "old"], "the Target repository field, else the old name")
 
 
 def call(at, msg, request, model="claude-opus-5-5", usage=None):

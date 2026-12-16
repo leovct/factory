@@ -630,7 +630,7 @@ class DraftTracker:
         return json.loads(self.gh(*args) or "{}").get("data") or {}
 
     def project(self):
-        """The project's ids, Status and Target repo options, and every item; read once per run, paged by 100."""
+        """The project's ids, Status and Target repository options, and every item; read once per run, paged by 100."""
         if self._project is None:
             project, items, after = None, [], None
             while True:
@@ -644,10 +644,10 @@ class DraftTracker:
                     break
                 after = page["items"]["pageInfo"]["endCursor"]
             project["items"] = items
-            # `field(name:)` fails the whole query when a board lacks the field (Target repo is optional), so the
+            # `field(name:)` fails the whole query when a board lacks the field (Target repository is optional), so the
             # fields are read in full and picked by name.
             fields = {f["name"]: f for f in project.pop("fields")["nodes"] if f}
-            project["status"], project["target"] = fields.get("Status"), fields.get("Target repo")
+            project["status"], project["target"] = fields.get("Status"), fields.get("Target repository") or fields.get("Target repo")
             self._project = project
         return self._project
 
@@ -727,7 +727,7 @@ class DraftTracker:
             print(f"would add a draft to project {self.config.drafts}: {title}"
                   + (f", assigned to {assignee}" if assignee else ""), file=self.out)
             print(f"would set its Status to {status['name']}"
-                  + (f" and its Target repo to {target['name']}" if target else ""), file=self.out)
+                  + (f" and its Target repository to {target['name']}" if target else ""), file=self.out)
             return "(new draft)"
         assignees = None
         if assignee:
@@ -781,7 +781,7 @@ class DraftTracker:
                  "Otherwise add a draft with this title and body, then set its fields:", "",
                  f"Title: {title}", f"Status: {status['name']}"]
         if target:
-            lines.append(f"Target repo: {target['name']}")
+            lines.append(f"Target repository: {target['name']}")
         if assignee:
             lines.append(f"Assignee: {assignee}")
         self.request("file", check_id, key, [*lines, "", "Body:", "<<<", body.rstrip("\n"), ">>>"])
@@ -838,8 +838,10 @@ BOARD_QUERY = (
     " status: fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " agent: fieldValueByName(name: \"Agent\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " review: fieldValueByName(name: \"Review by\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
-    # A project without that field reads null, so its items group by repo.
-    " target: fieldValueByName(name: \"Target repo\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
+    # A project without that field reads null, so its items group by repo. GitHub renamed the field "Target repo" to
+    # "Target repository" in the UI: both names are asked, whichever the board has.
+    " target: fieldValueByName(name: \"Target repository\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
+    " targetOld: fieldValueByName(name: \"Target repo\") { ... on ProjectV2ItemFieldSingleSelectValue { name } }"
     " } } } } } }")
 POST_STATUS = ("mutation($project: ID!, $status: ProjectV2StatusUpdateStatus!, $body: String!) {"
                " createProjectV2StatusUpdate(input: {projectId: $project, status: $status, body: $body})"
@@ -914,7 +916,7 @@ class Item:
     updated_at: datetime.datetime
     labels: list
     assignees: list
-    target: str | None = None    # the item's Target repo field, which groups it before its repo does
+    target: str | None = None    # the item's Target repository field, which groups it before its repo does
 
     def link(self):
         title = self.title if len(self.title) <= TITLE_WIDTH else self.title[:TITLE_WIDTH - 1] + "…"
@@ -987,7 +989,7 @@ class GhStatus:
                     [n["name"] for n in (content.get("labels") or {}).get("nodes") or []]
                     # A draft has no labels: one the scheduler filed carries its marker in the body instead.
                     or (["watch"] if not repo and WATCH_MARKER.search(content.get("body") or "") else []),
-                    [n["login"] for n in (content.get("assignees") or {}).get("nodes") or []], value("target"))
+                    [n["login"] for n in (content.get("assignees") or {}).get("nodes") or []], value("target") or value("targetOld"))
 
     def members(self):
         script = pathlib.Path(__file__).with_name("factory.py")
@@ -1195,7 +1197,7 @@ def worked_items(board, since, until, assignee=None, names=None, lang="fr"):
     """What the team worked on in the window, one dict per item, or [] when none of them changed in it: the items
     closed in it, and the open ones held by an agent or updated in it, outside Idea and Todo. `key` names the item in
     a sentences file; `title` is the ticket's title without its label, which only a dry run shows in place of a
-    missing sentence. `project` is the item's Target repo, else its repo, else the language's fallback."""
+    missing sentence. `project` is the item's Target repository, else its repo, else the language's fallback."""
     t = TEXTS[lang]
     owner = board.url.split("/")[-3] if board.url else ""
     shown = lambda login: (names or {}).get(login) or board.people.get(login) or login
