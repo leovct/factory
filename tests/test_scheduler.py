@@ -849,6 +849,29 @@ class DraftTrackerTests(unittest.TestCase):
                 argv = t.board.call_args.args[0]
                 self.assertEqual(argv[argv.index("--target") + 1], "app")
 
+    def test_the_board_writer_is_found_at_the_hub_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = pathlib.Path(tmp)
+            root = hub / "factories" / "x"
+            (root / "watch").mkdir(parents=True)
+            (hub / "scripts").mkdir()
+            (hub / "scripts" / "board.py").write_text("import sys\nprint(' '.join(sys.argv[1:]))\n")
+            (root / "board.toml").write_text('drafts = "o/8"\n')
+            t = scheduler.DraftTracker(scheduler.Config(None, None, None, "o/8"), paris(2026, 12, 9, 17, 5), PARIS,
+                                       False, io.StringIO(), root)
+            out = t.board(["draft", "--title", "t"], text="body")
+        self.assertIn(f"--board {root / 'board.toml'}", out)
+        self.assertIn("draft --title t", out)
+
+    def test_a_missing_board_writer_is_a_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "factories" / "x"
+            root.mkdir(parents=True)
+            t = scheduler.DraftTracker(scheduler.Config(None, None, None, "o/8"), paris(2026, 12, 9, 17, 5), PARIS,
+                                       False, io.StringIO(), root)
+            with self.assertRaisesRegex(scheduler.Error, "board.py.*is not there"):
+                t.board(["done", "u"])
+
     def test_dry_run_prints_the_board_calls(self):
         project = FakeProject(("Idea", "Pile", "Done"), ["app"])
         project.add("<!-- watch-key: deploy/a -->", "Pile")

@@ -577,9 +577,9 @@ class DraftTracker:
     Status Done closes it. Every write goes through `scripts/board.py` (ADR 0008), the board's only writer, so the
     board is journalled and no agent edits a card by hand. With dry_run, the writes are printed instead."""
 
-    def __init__(self, config, now, tz=None, dry_run=False, out=sys.stdout, folder=None):
+    def __init__(self, config, now, tz=None, dry_run=False, out=sys.stdout, root=None):
         self.config, self.now, self.tz, self.dry_run, self.out = config, now, tz, dry_run, out
-        self.folder = folder
+        self.root = root    # the factory folder: board.py is at the hub root, its config beside factory.toml
         self.owner, number = config.drafts.split("/")
         self.number = int(number)
         self._project = None
@@ -591,15 +591,18 @@ class DraftTracker:
         if self.dry_run:
             print(f"would run board.py: {' '.join(argv)}" + (f"\n{text}" if text else ""), file=self.out)
             return ""
+        script, board_toml = self.root.parent.parent / "scripts" / "board.py", self.root / "board.toml"
+        for path in (script, board_toml):
+            if not path.exists():
+                raise Error(f"no {path}: the board's writer (ADR 0008 of the hub) is not there")
         if text is not None:
             fd, path = tempfile.mkstemp(suffix=".md", text=True)
             with os.fdopen(fd, "w") as f:
                 f.write(text)
             argv = [*argv, "--file", path]
         try:
-            p = subprocess.run([sys.executable, str(self.folder.parent.parent / "scripts" / "board.py"), *argv,
-                                "--board", str(self.folder / "board.toml")], cwd=self.folder, capture_output=True,
-                               text=True, timeout=120)
+            p = subprocess.run([sys.executable, str(script), *argv, "--board", str(board_toml)], cwd=self.root,
+                               capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired:
             raise Error("board.py timed out") from None
         finally:
@@ -1549,7 +1552,7 @@ def main(argv=None, now=None, tz=None, out=sys.stdout):
         path = state_path(config.state_key)
         state = dry_state(path, args.command) if dry_run else State(path)
         now = now or datetime.datetime.now(UTC)
-        tracker = DraftTracker(config, now, tz, dry_run, out, folder) if config.drafts else GhTracker(config, dry_run, out)
+        tracker = DraftTracker(config, now, tz, dry_run, out, root) if config.drafts else GhTracker(config, dry_run, out)
         source = GhStatus(config.status, root, dry_run, out) if config.status else None
         engine = Engine(folder, root, config, load_checks(folder), state, tracker, now, out, tz, dry_run, source)
         if args.command == "crons":
