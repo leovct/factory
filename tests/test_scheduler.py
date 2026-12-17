@@ -979,7 +979,7 @@ class DraftTrackerTests(unittest.TestCase):
                 self.assertEqual(url, ticket.url)
                 self.assertEqual((item["status"], item["target"], item["content"]["title"]), (status, target, "fix: x"))
                 self.assertEqual(item["content"]["assignees"]["totalCount"], 1)
-                self.assertFalse(ticket.held)    # assigned to the owner, but still in Todo
+                self.assertFalse(ticket.held)    # assigned to the owner, but not started
                 t.say.assert_not_called()
 
     def test_follow_up_and_resolve_write_the_board_directly_without_a_writer(self):
