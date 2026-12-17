@@ -452,6 +452,17 @@ class EngineTests(unittest.TestCase):
         self.tracker.say = Mock()
         return patch.object(scheduler.subprocess, "run", side_effect=self.project.run)
 
+    def test_an_assignee_holds_a_waiting_draft_but_not_a_todo_one(self):
+        with patch.object(scheduler.subprocess, "run") as run:
+            project = FakeProject(statuses=("Todo", "Waiting"))
+            project.add("<!-- watch-key: deploy/a -->", "Todo", assignees=1)
+            project.add("<!-- watch-key: deploy/b -->", "Waiting", assignees=1)
+            run.side_effect = project.run
+            tracker = scheduler.DraftTracker(scheduler.Config(None, None, None, "o/10"), self.now, PARIS, False,
+                                             io.StringIO())
+            held = {key: ticket.held for key, ticket in tracker.open_tickets("deploy").items()}
+        self.assertEqual(held, {"a": False, "b": True})
+
     def run_draft_check(self, *findings, advance=True):
         """run_check, five minutes later and with the board read again, as a new run does."""
         if advance:
@@ -968,7 +979,7 @@ class DraftTrackerTests(unittest.TestCase):
                 self.assertEqual(url, ticket.url)
                 self.assertEqual((item["status"], item["target"], item["content"]["title"]), (status, target, "fix: x"))
                 self.assertEqual(item["content"]["assignees"]["totalCount"], 1)
-                self.assertTrue(ticket.held)    # assigned to the owner
+                self.assertFalse(ticket.held)    # assigned to the owner, but not started
                 t.say.assert_not_called()
 
     def test_follow_up_and_resolve_write_the_board_directly_without_a_writer(self):

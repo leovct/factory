@@ -665,7 +665,10 @@ class DraftTracker:
             if key is None:
                 continue
             status = ((item.get("status") or {}).get("name") or "").lower()
-            held = status in DRAFT_HELD_STATUSES or bool((draft.get("assignees") or {}).get("totalCount"))
+            # An assignee alone does not hold a `Todo` (or `Pile`) draft: a `dispatch: owner` draft is born assigned, and would
+            # otherwise never close once its finding is gone.
+            held = status in DRAFT_HELD_STATUSES or (
+                status not in ("todo", "pile") and bool((draft.get("assignees") or {}).get("totalCount")))
             url = f"{project['url']}?pane=issue&itemId={item['databaseId']}"
             found.append((draft.get("createdAt") or "", Ticket(item["databaseId"], url, key, draft["body"], held,
                                                                  item["id"], draft["id"], check_id), status))
