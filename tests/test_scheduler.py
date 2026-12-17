@@ -199,21 +199,6 @@ class CheckFileTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, message):
                 scheduler.load_config(self.dir)
 
-    def test_writer_is_pm_or_absent_and_needs_drafts(self):
-        (self.dir / "config.toml").write_text('drafts = "o/10"\nwriter = "pm"\n')
-        self.assertEqual(scheduler.load_config(self.dir).writer, "pm")
-        (self.dir / "config.toml").write_text('drafts = "o/8"\n')
-        self.assertIsNone(scheduler.load_config(self.dir).writer)
-        for text in ('drafts = "o/10"\nwriter = "me"\n', 'tracker = "o/r"\nwriter = "pm"\n'):
-            (self.dir / "config.toml").write_text(text)
-            with self.subTest(text=text), self.assertRaisesRegex(scheduler.Error, "writer must be"):
-                scheduler.load_config(self.dir)
-
-    def test_operator_name_comes_from_factory_toml(self):
-        self.assertEqual(scheduler.operator_name(self.dir), "operator")
-        (self.dir / "factory.toml").write_text('[operator]\nname = "lead"\n')
-        self.assertEqual(scheduler.operator_name(self.dir), "lead")
-
 
 class ProbeTests(unittest.TestCase):
     def test_contract(self):
@@ -442,14 +427,14 @@ class EngineTests(unittest.TestCase):
 
     def drafts(self, *items, statuses=("Idea", "Pile", "In Progress", "Monitoring", "Team review", "Waiting", "Done",
                                        "Reference")):
-        """A draft-backed engine: the tracker reads this project and its requests go to a mock instead of `say`."""
-        (self.folder / "config.toml").write_text('drafts = "o/10"\nwriter = "pm"\n')
+        """A draft-backed engine: the tracker reads this project and its writes go to a mock board.py."""
+        (self.folder / "config.toml").write_text('drafts = "o/10"\n')
         self.project = FakeProject(statuses=statuses)
         for body, status in items:
             self.project.add(body, status)
-        self.tracker = scheduler.DraftTracker(scheduler.Config(None, None, None, "o/10", writer="pm"), self.now, PARIS, False,
+        self.tracker = scheduler.DraftTracker(scheduler.Config(None, None, None, "o/10"), self.now, PARIS, False,
                                               io.StringIO())
-        self.tracker.say = Mock()
+        self.tracker.board = Mock(return_value="https://github.com/users/o/projects/8?pane=issue&itemId=101")
         return patch.object(scheduler.subprocess, "run", side_effect=self.project.run)
 
     def test_an_assignee_holds_a_waiting_draft_but_not_a_todo_one(self):
@@ -478,87 +463,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(out, ["recovered\tdeploy\thttps://github.com/users/o/projects/8?pane=issue&itemId=101"
                                "\theld, left open"])
         self.assertEqual(self.project.items[0]["status"], "Team review", "the scheduler never moves the card")
-        text = self.tracker.say.call_args.args[0]
-        self.assertTrue(text.startswith("board-request: update deploy/deploy\n"), text)
-        self.assertIn("Left open: someone is working on it.", text)
-        ledger = scheduler.State(self.root / "state.json").data["requests"]
-        self.assertIn("Left open: someone is working on it.", ledger["update/deploy/deploy"]["needle"])
-
-    def test_a_request_is_in_the_saved_ledger_when_a_later_send_fails(self):
-        first = "<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1"
-        with self.drafts((first, "Pile"), (first.replace("/a", "/b"), "Pile")):
-            self.run_draft_check(("a", "a failed", "https://ci/1"), ("b", "b failed", "https://ci/1"))
-            self.tracker.say = Mock(side_effect=[None, scheduler.Error("factory.py say failed")])
-            with self.assertRaisesRegex(scheduler.Error, "say failed"):
-                self.run_draft_check(("a", "a failed", "https://ci/2"), ("b", "b failed", "https://ci/2"))
-        self.assertEqual(list(scheduler.State(self.root / "state.json").data["requests"]), ["update/deploy/a"])
-
-    def test_update_request_is_done_when_its_text_is_in_the_body(self):
-        # The held recovery note carries no link, so its own text is the test.
-        body = "<!-- watch-key: deploy/deploy -->\n\n- Link: https://ci/1"
-        with self.drafts((body, "Team review")):
-            self.run_draft_check(("deploy", "deploy failed", "https://ci/1"))
-            self.run_draft_check()
-            self.assertIn("update/deploy/deploy", scheduler.State(self.root / "state.json").data["requests"])
-            note = scheduler.State(self.root / "state.json").data["requests"]["update/deploy/deploy"]["needle"]
-            self.project.items[0]["content"]["body"] = f"> pm, now\n{note}\n\n---\n\n{body}"
-            self.run_draft_check()
-        self.assertEqual(scheduler.State(self.root / "state.json").data["requests"], {})
-
-    def test_an_open_file_request_covers_the_finding_and_is_resent_once_after_30_minutes(self):
-        with self.drafts():
-            out = self.run_draft_check(("deploy", "deploy failed", "https://ci/1"))
-            self.assertEqual(out[0].split("\t")[0], "new")
-            self.engine().file("deploy", "deploy", "real")
-            self.assertEqual(self.tracker.say.call_count, 1)
-            self.assertEqual(self.run_draft_check(("deploy", "deploy failed", "https://ci/1")), [],
-                             "not new again, not resent yet")
-            self.now += datetime.timedelta(minutes=25)
-            out = self.run_draft_check(("deploy", "deploy failed", "https://ci/1"), advance=False)
-            self.assertEqual(out, ["resent\tfile/deploy/deploy"])
-            resend = self.tracker.say.call_args
-            self.assertEqual(resend.kwargs["to"], ("pm", "operator"))
-            self.assertIn("board-request: file deploy/deploy", resend.args[0])
-            self.now += datetime.timedelta(hours=2)
-            out = self.run_draft_check(("deploy", "deploy failed", "https://ci/1"), advance=False)
-            self.assertEqual(out, ["stalled\tfile/deploy/deploy"])
-            self.assertEqual(self.tracker.say.call_count, 2, "resent once, then the operator acts")
-
-    def test_a_file_request_is_done_by_the_draft_and_dropped_by_a_recovery(self):
-        with self.drafts():
-            self.run_draft_check(("deploy", "deploy failed", "https://ci/1"))
-            self.engine().file("deploy", "deploy", "real")
-            self.run_draft_check()    # recovered before pm filed it
-            self.assertEqual(scheduler.State(self.root / "state.json").data["requests"], {})
-            self.run_draft_check(("deploy", "deploy failed", "https://ci/2"))
-            self.engine().file("deploy", "deploy", "real")
-            self.project.add("<!-- watch-key: deploy/deploy -->\n", "Pile")
-            self.run_draft_check(("deploy", "deploy failed", "https://ci/2"))
-        self.assertNotIn("file/deploy/deploy", scheduler.State(self.root / "state.json").data["requests"])
-
-    def test_dispatch_pm_sends_a_fix_request_without_a_draft_and_is_done_when_the_finding_goes(self):
-        (self.folder / "deploy.md").write_text(
-            CHECK.replace("sh probe.sh", "cat out; exit $(cat code)").replace("dispatch: auto\n", "")
-            .replace("---\n", "---\ndispatch: pm\n", 1))
-        with self.drafts():
-            self.run_draft_check(("deploy", "card drifted", "https://board/1"))
-            self.engine().file("deploy", "deploy", "real")
-            text = self.tracker.say.call_args.args[0]
-            self.assertTrue(text.startswith("board-request: fix deploy/deploy\n"), text)
-            self.assertIn("Finding: card drifted", text)
-            self.assertEqual(self.project.items, [], "a fix request opens no draft")
-            out = self.run_draft_check(("deploy", "card drifted", "https://board/1"))
-            self.assertEqual(out, [], "the finding is covered, not new again")
-            self.assertIn("fix/deploy/deploy", scheduler.State(self.root / "state.json").data["requests"])
-            self.run_draft_check()    # the finding no longer appears
-        self.assertEqual(scheduler.State(self.root / "state.json").data["requests"], {})
-
-    def test_dispatch_pm_needs_a_drafts_project(self):
-        (self.folder / "deploy.md").write_text(
-            CHECK.replace("sh probe.sh", "cat out; exit $(cat code)").replace("---\n", "---\ndispatch: pm\n", 1))
-        self.run_check(("deploy", "card drifted", "https://board/1"))
-        with self.assertRaisesRegex(scheduler.Error, "dispatch: pm but .*no `writer = \"pm\"`"):
-            self.engine().file("deploy", "deploy", "real")
+        self.assertEqual(self.tracker.board.call_args.args[0][0], "body")
+        self.assertIn("Left open: someone is working on it.", self.tracker.board.call_args.kwargs["text"])
 
     def test_held_ticket_failing_again_then_recovering_gets_a_new_note(self):
         self.file_one()
@@ -856,12 +762,12 @@ class FakeProject:
 
 
 class DraftTrackerTests(unittest.TestCase):
-    def tracker(self, project, dry_run=False, drafts="o/8", writer="pm"):
+    def tracker(self, project, dry_run=False, drafts="o/8", mock_board=True):
         out = io.StringIO()
-        t = scheduler.DraftTracker(scheduler.Config(None, None, None, drafts, writer=writer), paris(2026, 12, 9, 17, 5), PARIS,
+        t = scheduler.DraftTracker(scheduler.Config(None, None, None, drafts), paris(2026, 12, 9, 17, 5), PARIS,
                                    dry_run, out)
-        t.sent = []
-        t.on_sent = t.sent.append
+        if mock_board:
+            t.board = Mock(return_value="https://github.com/users/o/projects/8?pane=issue&itemId=101")
         return t, out, patch.object(scheduler.subprocess, "run", side_effect=project.run)
 
     def test_finds_drafts_by_marker_across_pages(self):
@@ -890,154 +796,71 @@ class DraftTrackerTests(unittest.TestCase):
             ["-f", "owner=o", "-F", "number=8", "-f", "after=4"], ["-f", "owner=o", "-F", "number=8", "-f", "after=6"],
             ["-f", "owner=o", "-F", "number=8", "-f", "after=8"]])
 
-    def test_create_sends_a_request_with_the_fields_of_each_board(self):
-        for statuses, targets, status, target in (
-                (("Idea", "Todo", "In Progress", "In review", "Waiting", "Done"), None, "Todo", None),
+    def test_create_goes_through_board_py(self):
+        for statuses, targets, target in (
+                (("Idea", "Todo", "In Progress", "In review", "Waiting", "Done"), None, None),
                 (("Idea", "Pile", "In Progress", "Monitoring", "Waiting", "Done", "Reference"), ["app", "infra"],
-                 "Pile", "app"),
-                (("Todo", "Done"), ["infra"], "Todo", None)):
-            with self.subTest(status=status, target=target):
+                 "app"),
+                (("Todo", "Done"), ["infra"], None)):
+            with self.subTest(target=target):
                 project = FakeProject(statuses, targets)
                 t, _, run = self.tracker(project)
-                t.say = Mock()
                 with run:
                     url = t.create("fix: x", "<!-- watch-key: deploy/a -->\n- Link: l\n", ["watch"], "ada", "owner/App")
-                self.assertEqual(url, "(request sent to pm)")
-                text = t.say.call_args.args[0]
-                self.assertTrue(text.startswith("board-request: file deploy/a\n"), text)
-                self.assertIn(f"Title: fix: x\nStatus: {status}\n", text)
-                self.assertEqual("Target repository: app" in text, target is not None)
-                self.assertIn("Assignee: ada", text)
-                self.assertIn("Body:\n<<<\n<!-- watch-key: deploy/a -->\n- Link: l\n>>>", text)
-                self.assertEqual(project.writes(), [], "the tracker never writes the board")
-                self.assertEqual([(r["kind"], r["check"], r["key"]) for r in t.sent], [("file", "deploy", "a")])
+                self.assertEqual(url, "https://github.com/users/o/projects/8?pane=issue&itemId=101")
+                argv, text = t.board.call_args.args[0], t.board.call_args.kwargs["text"]
+                self.assertEqual(argv[:5], ["draft", "--title", "fix: x", "--status", "todo"])
+                self.assertEqual("--target" in argv, target is not None)
+                if target:
+                    self.assertEqual(argv[argv.index("--target") + 1], target)
+                self.assertEqual(argv[-2:], ["--assignee", "ada"])
+                self.assertEqual(text, "<!-- watch-key: deploy/a -->\n- Link: l\n")
+                self.assertEqual(project.writes(), [], "the tracker never writes the board itself")
 
     def test_board_without_a_filing_status_is_an_error(self):
         project = FakeProject(("Idea", "Done"))
         t, _, run = self.tracker(project)
-        t.say = Mock()
         with run, self.assertRaisesRegex(scheduler.Error, "no Status field with a Todo or Pile option"):
             t.create("fix: x", "<!-- watch-key: deploy/a -->", [], None)
-        t.say.assert_not_called()
+        t.board.assert_not_called()
 
-    def test_follow_up_and_resolve_are_requests(self):
+    def test_follow_up_and_resolve_go_through_board_py(self):
         project = FakeProject()
         project.add("<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1", "Todo")
         t, _, run = self.tracker(project)
-        t.say = Mock()
         with run:
             ticket = t.open_tickets("deploy")["a"]
             t.comment(ticket, "Still failing: red\n\nhttps://ci/2")
             t.resolve(ticket, "Recovered.")
-        update, close = (c.args[0] for c in t.say.call_args_list)
-        self.assertTrue(update.startswith("board-request: update deploy/a\n"), update)
-        self.assertIn("> scheduler, 2026-12-09 17:05\nStill failing: red\n\nhttps://ci/2", update)
-        self.assertTrue(close.startswith("board-request: close deploy/a\n"), close)
-        self.assertIn("Then set the draft's Status to Done.", close)
-        self.assertEqual([(r["kind"], r["needle"]) for r in t.sent],
-                         [("update", "https://ci/2"), ("close", "Recovered.")])
+        self.assertEqual(t.board.call_args_list[0].args[0], ["body", ticket.url])
+        self.assertIn("> scheduler, 2026-12-09 17:05\nStill failing: red\n\nhttps://ci/2",
+                      t.board.call_args_list[0].kwargs["text"])
+        self.assertEqual(t.board.call_args_list[-1].args[0], ["done", ticket.url])
         self.assertEqual(project.writes(), [])
-        self.assertEqual(project.items[0]["status"], "Todo", "only pm moves the card")
+        self.assertEqual(project.items[0]["status"], "Todo", "the tracker never moves the card itself")
 
     def test_the_board_field_is_found_under_either_name(self):
         for field in ("Target repository", "Target repo"):
             with self.subTest(field=field):
                 project = FakeProject(("Idea", "Pile", "Done"), ["app"], field=field)
-                t, _, run = self.tracker(project, writer=None)
-                t.say = Mock()
+                t, _, run = self.tracker(project)
                 with run:
                     t.create("fix: x", "<!-- watch-key: deploy/a -->", [], None, "o/app")
-                self.assertEqual(project.items[0]["target"], "app")
+                argv = t.board.call_args.args[0]
+                self.assertEqual(argv[argv.index("--target") + 1], "app")
 
-    def test_dry_run_prints_the_requests(self):
+    def test_dry_run_prints_the_board_calls(self):
         project = FakeProject(("Idea", "Pile", "Done"), ["app"])
         project.add("<!-- watch-key: deploy/a -->", "Pile")
-        t, out, run = self.tracker(project, dry_run=True)
+        t, out, run = self.tracker(project, dry_run=True, mock_board=False)
         with run:
             ticket = t.open_tickets("deploy")["a"]
             t.create("fix: x", "<!-- watch-key: deploy/b -->", [], None, "o/app")
             t.resolve(ticket, "Recovered.")
         self.assertEqual(project.writes(), [])
         printed = out.getvalue()
-        self.assertIn("would send to pm:\nboard-request: file deploy/b", printed)
-        self.assertIn("Target repository: app", printed)
-        self.assertIn("would send to pm:\nboard-request: close deploy/a", printed)
-
-    def test_create_writes_the_board_directly_without_a_writer(self):
-        for statuses, targets, status, target in (
-                (("Idea", "Todo", "In Progress", "In review", "Waiting", "Done"), None, "Todo", None),
-                (("Idea", "Pile", "In Progress", "Monitoring", "Waiting", "Done", "Reference"), ["app", "infra"],
-                 "Pile", "app")):
-            with self.subTest(status=status, target=target):
-                project = FakeProject(statuses, targets)
-                t, _, run = self.tracker(project, writer=None)
-                t.say = Mock()
-                with run:
-                    url = t.create("fix: x", "<!-- watch-key: deploy/a -->", ["watch"], "ada", "owner/App")
-                    ticket = t.open_tickets("deploy")["a"]
-                item = project.items[0]
-                self.assertEqual(url, ticket.url)
-                self.assertEqual((item["status"], item["target"], item["content"]["title"]), (status, target, "fix: x"))
-                self.assertEqual(item["content"]["assignees"]["totalCount"], 1)
-                self.assertFalse(ticket.held)    # assigned to the owner, but not started
-                t.say.assert_not_called()
-
-    def test_follow_up_and_resolve_write_the_board_directly_without_a_writer(self):
-        project = FakeProject()
-        project.add("<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1", "Todo")
-        t, _, run = self.tracker(project, writer=None)
-        with run:
-            ticket = t.open_tickets("deploy")["a"]
-            project.items[0]["content"]["body"] += "\n\nEdited by hand."    # after the run's first read
-            t.comment(ticket, "Still failing: red\n\nhttps://ci/2")
-            t.resolve(ticket, "Recovered.")
-        self.assertEqual(project.items[0]["content"]["body"],
-                         "> scheduler, 2026-12-09 17:05\nRecovered.\n\n---\n\n"
-                         "> scheduler, 2026-12-09 17:05\nStill failing: red\n\nhttps://ci/2\n\n---\n\n"
-                         "<!-- watch-key: deploy/a -->\n\n- Link: https://ci/1\n\nEdited by hand.")
-        self.assertEqual(project.items[0]["status"], "Done")
-
-    def test_dry_run_prints_the_direct_writes_without_a_writer(self):
-        project = FakeProject(("Idea", "Pile", "Done"), ["app"])
-        project.add("<!-- watch-key: deploy/a -->", "Pile")
-        t, out, run = self.tracker(project, dry_run=True, writer=None)
-        with run:
-            ticket = t.open_tickets("deploy")["a"]
-            self.assertEqual(t.create("fix: x", "body", [], None, "o/app"), "(new draft)")
-            t.comment(ticket, "Still failing")
-            t.close(ticket)
-        self.assertEqual(project.writes(), [])
-        self.assertEqual(out.getvalue().splitlines(), [
-            "would add a draft to project o/8: fix: x",
-            "would set its Status to Pile and its Target repository to app",
-            f"would add to the top of {ticket.url}: \"Still failing\"",
-            f"would set Status of {ticket.url} to Done"])
-
-    def test_a_recovery_note_without_a_link_is_matched_on_its_first_line(self):
-        project = FakeProject()
-        project.add("<!-- watch-key: deploy/a -->", "Todo")
-        t, _, run = self.tracker(project)
-        t.say = Mock()
-        with run:
-            t.comment(t.open_tickets("deploy")["a"], "Recovered: the check is green.\n\nSomeone is working on it.")
-        self.assertEqual(t.sent[0]["needle"], "Recovered: the check is green.")
-
-
-    def test_send_runs_say_from_a_file_and_reports_a_refusal(self):
-        project = FakeProject()
-        t, _, _ = self.tracker(project)
-        t.request_dir = pathlib.Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, t.request_dir)
-        done = subprocess.CompletedProcess([], 0, "message 7\n@pm: delivered\n", "")
-        with patch.object(scheduler.subprocess, "run", return_value=done) as run:
-            t.send("board-request: close deploy/a\n", to=("pm", "operator"))
-        argv = run.call_args.args[0]
-        self.assertEqual(argv[2:5], ["say", "pm", "operator"])
-        self.assertEqual(pathlib.Path(argv[-1]).read_text(), "board-request: close deploy/a\n")
-        refused = subprocess.CompletedProcess([], 2, "", "nothing sent: @pm is not running")
-        with patch.object(scheduler.subprocess, "run", return_value=refused), \
-                self.assertRaisesRegex(scheduler.Error, "nothing sent: @pm is not running"):
-            t.send("x")
+        self.assertIn("would run board.py: draft --title fix: x --status todo --target app", printed)
+        self.assertIn("would run board.py: done " + ticket.url, printed)
 
 
 STATUS_CONFIG = ('tracker = "o/r"\nassignee = "ada"\n[status]\nproject = "o/8"\nschedule = "17,47 * * * *"\n'
@@ -1875,42 +1698,33 @@ class CommandLineTests(unittest.TestCase):
             code, _, err = self.main("file", "deploy", "deploy", "real failure", "--dry-run")
         self.assertEqual((code, err), (1, "scheduler: deploy/deploy is not a new finding of the last `check deploy`\n"))
 
-    def test_drafts_file_and_resolve_by_request(self):
-        (self.root / "checks/config.toml").write_text('drafts = "o/8"\nwriter = "pm"\n')
+    def test_drafts_file_and_resolve_go_through_board_py(self):
+        (self.root / "checks/config.toml").write_text('drafts = "o/8"\n')
         probe = self.root / "probe.sh"
         probe.write_text("printf 'deploy\\tdeploy failed\\thttps://ci/1\\n'; exit 1\n")
-        project, sent = FakeProject(), []
+        project, calls = FakeProject(), []
+        url = "https://github.com/users/o/projects/8?pane=issue&itemId=101"
 
-        def run(argv, **kwargs):
-            if argv[2] == "say":    # `factory.py say pm --file <request>`
-                sent.append((argv[3:argv.index("--file")], pathlib.Path(argv[-1]).read_text()))
-                return subprocess.CompletedProcess(argv, 0, "message 1\n", "")
-            return project.run(argv, **kwargs)
+        def board(self, argv, text=None):
+            calls.append((argv, text))
+            return url
 
-        with patch.object(scheduler.subprocess, "run", side_effect=run):
+        with patch.object(scheduler.subprocess, "run", side_effect=project.run), \
+                patch.object(scheduler.DraftTracker, "board", board):
             code, out, err = self.main("check", "deploy")
             self.assertEqual((code, err), (0, ""))
             self.assertIn("new\tdeploy\tdeploy failed\thttps://ci/1", out)
-            self.assertEqual(self.main("file", "deploy", "deploy", "real failure"), (0, "(request sent to pm)\n", ""))
-            (names, text), = sent
-            self.assertEqual(names, ["pm"])
-            self.assertTrue(text.startswith("board-request: file deploy/deploy\n"), text)
-            self.assertEqual(project.items, [], "the scheduler does not write the board")
-            # Until pm acts, the finding is covered by its open request: it is not new again.
-            self.assertNotIn("new\t", self.main("check", "deploy")[1])
-            # pm files the draft with the request's body.
-            body = text.split("<<<\n", 1)[1].split("\n>>>", 1)[0]
-            project.add(body + "\n", "Todo")
+            self.assertEqual(self.main("file", "deploy", "deploy", "real failure"), (0, url + "\n", ""))
+            (argv, text), = [c for c in calls if c[0][0] == "draft"]
+            self.assertEqual(argv[:2], ["draft", "--title"])
+            self.assertIn("<!-- watch-key: deploy/deploy -->", text)
+            project.add("<!-- watch-key: deploy/deploy -->\n", "Todo")
             probe.write_text("printf 'deploy\\tdeploy failed\\thttps://ci/2\\n'; exit 1\n")
             self.assertEqual(self.main("check", "deploy")[0::2], (0, ""))
-            self.assertTrue(sent[-1][1].startswith("board-request: update deploy/deploy\n"))
+            self.assertTrue(any(c[0][0] == "body" for c in calls))
             probe.write_text("exit 0\n")
             self.assertEqual(self.main("check", "deploy")[0::2], (0, ""))
-            self.assertTrue(sent[-1][1].startswith("board-request: close deploy/deploy\n"))
-            self.assertIn("Recovered: the `deploy` check", sent[-1][1])
-            self.assertEqual(len(sent), 3)
-            self.main("check", "deploy")
-            self.assertEqual(len(sent), 3, "an open close request is not sent again on the next run")
+            self.assertTrue(any(c[0][0] == "done" for c in calls))
         self.assertEqual(project.writes(), [])
         self.assertTrue(scheduler.state_path("o/projects/8").exists())
         self.assertEqual(scheduler.state_path("o/projects/8"), self.root / "cache/factory-scheduler/o/projects/8.json")

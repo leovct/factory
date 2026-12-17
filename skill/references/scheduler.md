@@ -39,7 +39,6 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
 
   ```toml
   drafts = "owner/10"      # GitHub project that holds the tickets as drafts; replaces tracker and project
-  writer = "pm"            # optional, with drafts: the board's writes are requests to pm, not written here
   assignee = "login"       # optional
   ```
 
@@ -76,7 +75,7 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
 | `schedule` | yes | 5-field cron in the machine's local time, e.g. `47 8 * * 1-5`: numbers, `*`, ranges, lists and `/step`, no names; `0` and `7` are Sunday. The same expression feeds the scheduling tool. |
 | `repo` | yes | The repo a fix lands in. The ticket still opens in the tracker. |
 | `probe` | yes | A command, run from the project root. See the contract below. |
-| `dispatch` | no | `auto` (default): the operator may dispatch the ticket at once. `owner`: assigned to `assignee`, it waits for that person. `pm`: no ticket, `file` sends a fix request to `pm` (needs `writer = "pm"`). |
+| `dispatch` | no | `auto` (default): the operator may dispatch the ticket at once. `owner`: assigned to `assignee`, it waits for that person. |
 | `labels` | no | Extra ticket labels. |
 
 The body has two parts. `## Triage` says how to tell a real problem from noise for this check: `Standard CI triage` (below), its own rules, or `None: every finding is real`. Everything else is copied into the ticket as guidance for the developer who takes it.
@@ -115,7 +114,6 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
   - `new <key> <summary> <url> <noise history>`: a finding with no open ticket, to triage. The history counts the noise verdicts of the last seven days and ends with `noise on the previous run too: file it` when the repeat rule applies.
   - `updated <key> <ticket>`: a new link was commented on the open ticket.
   - `recovered <key> <ticket> closed|held, left open`.
-  - `resent <kind>/<check>/<key>` and `stalled <kind>/<check>/<key>`: a board request still open after 30 minutes was resent once; a resent one is still open (see [Drafts](#drafts)).
   - `unreadable <source> <reason>`: the probe could not read that source; its open tickets were left as they are.
   - `broken probe <reason>`.
 - `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one. If adding it to `project` fails, the ticket stays open and the error names it, to add by hand.
@@ -140,15 +138,12 @@ One open ticket per (check, key), found by label `watch:<id>` and a body marker 
 
 ### Drafts
 
-With `drafts`, a ticket is a draft issue on the project. By default the scheduler writes the board itself (the add, the Status and Target repository fields, the body entry and the close, with `gh api graphql`). With `writer = "pm"` it does not: `pm`, the board's only writer, does, and each write is a request typed into the `pm` pane with `factory.py say pm`, which the engine runs from the scheduler's pane, so nothing about the sender changes. The rest of this section describes that mode; the operator named in a resend is the `[operator] name` of the factory's `factory.toml`. The single exception is the project's status feed (see [Status updates](#status-updates)), which writes no card. Drafts have no labels and no comments, so the rules above change in these places:
+With `drafts`, a ticket is a draft issue on the project. Every write goes through `scripts/board.py` (ADR 0008 of the hub), the board's only writer, run from the factory folder with the factory's `board.toml`: the scheduler never edits a card itself, and the board is journalled. The single exception is the project's status feed (see [Status updates](#status-updates)), which writes no card. Drafts have no labels and no comments, so the rules above change in these places:
 
 - Find: every draft of the project whose body holds the marker. Done means closed; any other Status, or none, means open. All reads use one GraphQL query that pages the items by 100 and costs 1 point a page; never `gh project item-list` or `field-list`, which cost about 100.
-- File: `file` sends `board-request: file <check>/<key>` with the exact title and the full body with its marker, the Status (`Todo`, or `Pile` on a project without `Todo`) and the `Target repository` (the check's repo name, when the project has that field and that option). `pm` first looks for an open draft with the marker and does nothing if there is one, so a resend never duplicates. The command prints `(request sent to pm)`, no link.
-- Follow-up: `board-request: update <check>/<key>` with the entry for the top of the body: a quote line `> scheduler, YYYY-MM-DD HH:MM` (the scheduler's local time), the text on the next lines, then a `---` rule. Newest on top; the description stays below the last rule.
-- Resolve: `board-request: close <check>/<key>`, the recovery entry and Status `Done`. A `Todo` (or `Pile`) draft closes even with an assignee, since a `dispatch: owner` draft is born assigned. Held, so left open, also covers `Monitoring`, `Team review` (a PR waiting for the team's review), and `Idea` and `Reference`, which only the owner moves an item out of: then the request is an `update` only, once.
-- Fix: a check with `dispatch: pm` sends `board-request: fix <check>/<key>` and opens no draft; it is for findings `pm` fixes at once, such as board drift.
-
-Requests are kept in the state, one per kind and finding, and each is completed by what the board shows: `file` once a draft with the marker is open, `update` once the entry's link (or for a held recovery note its first line) is in the body, `close` once the draft is Done, `fix` once the finding no longer appears. A finding that recovers before its `file` is done drops that request. While a `file` or `fix` request is open, the finding is not new again, and an open `update` or `close` is not sent twice. A request still open after 30 minutes is resent once, to `pm` with `operator` in copy as a warning (`check` prints `resent <kind>/<check>/<key>`); after that it is not sent again until the operator acts, and each `check` prints `stalled <kind>/<check>/<key>`.
+- File: `file` runs `board.py draft --title <title> --file <body> --status todo`, with `--target <repo>` (the check's repo name, when the project has that field and that option) and `--assignee <login>` (a `dispatch: owner` draft). `board.py` creates the draft, sets its Status (`Todo`, or `Pile` on a project without `Todo`) and its Target repository, and prints its link, which `file` prints too.
+- Follow-up: `board.py body <draft-link> --file <entry>`, the entry for the top of the body: a quote line `> scheduler, YYYY-MM-DD HH:MM` (the scheduler's local time) and the text on the next lines. `board.py` inserts it below the `TL;DR:` block, above the older entries, and rereads the body just before writing.
+- Resolve: `board.py body <draft-link> --file <recovery note>` then `board.py done <draft-link>`, the recovery entry and Status `Done`. A `Todo` (or `Pile`) draft closes even with an assignee, since a `dispatch: owner` draft is born assigned. Held, so left open, also covers `Monitoring`, `Team review` (a PR waiting for the team's review), and `Idea` and `Reference`, which only the owner moves an item out of: then the note is added only, once.
 
 ## Triage
 
