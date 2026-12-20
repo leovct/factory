@@ -4922,8 +4922,12 @@ def model_opencode(checker, model, harness):
 def argv_opencode(m, prompt_file, sess):
     # Read model configuration from the terminal's environment. The shared server ignores a client's config.
     model = m["model"] + (f"#{m['thinking']}" if m["thinking"] != "default" else "")
+    # An agent's own model beats the top-level one, so a user's default_agent with a model would win; the member
+    # runs its own agent instead, which takes the thinking as `variant` (a `#level` suffix there is ignored).
+    agent = {"mode": "primary", "model": m["model"]} | ({"variant": m["thinking"]} if m["thinking"] != "default" else {})
+    config = {"model": model, "default_agent": "factory", "agent": {"factory": agent}}
     argv = ["--standalone"] + (sess["args"] if sess else [])
-    return argv, {"OPENCODE_CONFIG_CONTENT": json.dumps({"model": model})}
+    return argv, {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
 
 
 # ---- agy (Antigravity CLI)

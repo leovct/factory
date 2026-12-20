@@ -1402,7 +1402,9 @@ class UpTests(unittest.TestCase):
         })) as e:
             argv, env = self.launches(e, "reviewer")["reviewer"]
             self.assertEqual(argv, ["--standalone", "--auto"])
-            self.assertEqual(json.loads(env["OPENCODE_CONFIG_CONTENT"]), {"model": "openrouter/z-ai/glm-5.3#high"})
+            self.assertEqual(json.loads(env["OPENCODE_CONFIG_CONTENT"]), {
+                "model": "openrouter/z-ai/glm-5.3#high", "default_agent": "factory",
+                "agent": {"factory": {"mode": "primary", "model": "openrouter/z-ai/glm-5.3", "variant": "high"}}})
             cfg = factory.Config(e.repo)
             m = factory.plan(cfg, "reviewer")
             text = factory.message_for(cfg, m, [m], "operator", "ready")
