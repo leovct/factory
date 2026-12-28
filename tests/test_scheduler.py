@@ -466,6 +466,38 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.tracker.board.call_args.args[0][0], "body")
         self.assertIn("Left open: someone is working on it.", self.tracker.board.call_args.kwargs["text"])
 
+    def test_recovery_of_an_idea_or_reference_draft_is_reported_without_a_write(self):
+        # board.py refuses any write on the owner's statuses, which would break the check on every run.
+        for status in ("Idea", "Reference"):
+            with self.subTest(status=status), \
+                    self.drafts(("<!-- watch-key: deploy/deploy -->\n\n- Link: https://ci/1", status)):
+                self.run_draft_check(("deploy", "deploy failed", "https://ci/1"))
+                out = self.run_draft_check()
+                self.assertEqual(out, ["recovered\tdeploy\thttps://github.com/users/o/projects/8?pane=issue&itemId=101"
+                                       "\towner's status, left as is"])
+                self.assertEqual(self.run_draft_check(), [], "reported once, on the run that recovered")
+                self.assertNotIn("deploy", self.state.check("deploy")["findings"])
+                self.tracker.board.assert_not_called()
+                self.assertEqual(self.project.items[0]["status"], status)
+
+    def test_a_finding_on_an_idea_or_reference_draft_files_a_new_draft(self):
+        for status in ("Idea", "Reference"):
+            with self.subTest(status=status), \
+                    self.drafts(("<!-- watch-key: deploy/deploy -->\n\n- Link: https://ci/1", status)):
+                out = self.run_draft_check(("deploy", "deploy failed", "https://ci/2"))
+                self.assertEqual(out[0].split("\t")[:4], ["new", "deploy", "deploy failed", "https://ci/2"])
+                self.engine().file("deploy", "deploy", "real")
+                self.assertEqual([c.args[0][0] for c in self.tracker.board.call_args_list], ["draft"])
+                # The new draft, not the owner's card, takes the follow-ups.
+                self.project.add("<!-- watch-key: deploy/deploy -->\n\n- Link: https://ci/2", "Pile",
+                                 created="2026-12-20T00:00:00Z")
+                self.tracker.board.reset_mock()
+                self.run_draft_check(("deploy", "deploy failed", "https://ci/3"))
+                self.assertEqual(self.tracker.board.call_args.args[0], ["body", "https://github.com/users/o/projects/8"
+                                                                                "?pane=issue&itemId=102"])
+                self.state.check("deploy")["findings"].clear()
+                self.state.check("deploy")["pending"].clear()
+
     def test_held_ticket_failing_again_then_recovering_gets_a_new_note(self):
         self.file_one()
         self.tracker.issues[1]["assignee"] = "bob"

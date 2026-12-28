@@ -458,6 +458,7 @@ class Ticket:
     item_id: str | None = None     # a draft's project item and draft issue node ids
     draft_id: str | None = None
     check: str | None = None       # the check a draft was found for, which its board requests name
+    frozen: bool = False           # a draft in the owner's Idea or Reference, which board.py refuses to write
 
 
 PROJECT_STATUS_QUERY = ("query($owner: String!, $number: Int!) { repositoryOwner(login: $owner) { ... on ProjectV2Owner {"
@@ -567,6 +568,8 @@ FILED_STATUSES = ("Todo", "Pile")
 # Someone holds the draft: working, watching a run, waiting on the owner or on the team's review of its PR, or the
 # owner's triage (Idea) and archive (Reference), which no agent moves an item out of.
 DRAFT_HELD_STATUSES = (*HELD_STATUSES, "monitoring", "team review", "idea", "reference")
+# The owner's statuses: `board.py` refuses any write on such a card, so the scheduler never writes one.
+DRAFT_FROZEN_STATUSES = ("idea", "reference")
 ENTRY_AUTHOR = "scheduler"
 
 
@@ -666,12 +669,15 @@ class DraftTracker:
                 status not in ("todo", "pile") and bool((draft.get("assignees") or {}).get("totalCount")))
             url = f"{project['url']}?pane=issue&itemId={item['databaseId']}"
             found.append((draft.get("createdAt") or "", Ticket(item["databaseId"], url, key, draft["body"], held,
-                                                                 item["id"], draft["id"], check_id), status))
+                                                                 item["id"], draft["id"], check_id,
+                                                                 status in DRAFT_FROZEN_STATUSES), status))
         found.sort(key=lambda f: f[0], reverse=True)
         return [(t, status) for _, t, status in found]
 
     def open_tickets(self, check_id):
-        return {t.key: t for t, status in reversed(self.tickets(check_id)) if status != "done"}
+        # Oldest first so the newest wins, and a frozen draft first so the draft filed beside it wins.
+        open_ = [t for t, status in reversed(self.tickets(check_id)) if status != "done"]
+        return {t.key: t for t in sorted(open_, key=lambda t: not t.frozen)}
 
     def last_closed(self, check_id, key):
         return next((t for t, status in self.tickets(check_id) if status == "done" and t.key == key), None)
@@ -1382,7 +1388,7 @@ class Engine:
         seen = {f.key for f in findings}
         for f in findings:
             ticket = tickets.get(f.key)
-            if ticket is None:
+            if ticket is None or ticket.frozen:
                 st["pending"][f.key] = st["findings"][f.key]
                 self.emit("new", f.key, f.summary, f.url or "-", self.history(check_id, f.key, st["runs"]))
             elif f.url and f.url not in ticket.text:
@@ -1392,7 +1398,10 @@ class Engine:
             if key in seen or is_unreadable(key, unreadable):
                 continue
             note = f"Recovered: the `{check_id}` check no longer reports `{key}` ({self.now.date().isoformat()})."
-            if ticket.held:
+            if ticket.frozen:
+                if key in previous:
+                    self.emit("recovered", key, ticket.url, "owner's status, left as is")
+            elif ticket.held:
                 if key in previous:    # only on the run that recovered, not on every green run after it
                     self.tracker.comment(ticket, note + " Left open: someone is working on it.")
                     self.emit("recovered", key, ticket.url, "held, left open")
@@ -1413,7 +1422,7 @@ class Engine:
         finding = self.pending(check_id, key)
         st = self.state.check(check_id)
         existing = self.tracker.open_tickets(check_id).get(key)
-        if existing is not None:
+        if existing is not None and not existing.frozen:
             del st["pending"][key]
             self.save()
             self.emit(existing.url)
