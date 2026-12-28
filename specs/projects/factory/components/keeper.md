@@ -6,7 +6,7 @@ status: complete
 
 ## Purpose and scope
 
-`factory.py keeper`: the team's one long-lived process (§8.5, §8a). It delivers every message, sends the operator notes about members, notices a quiet team, runs the ready check, and reports its own liveness. It runs no model, reports no OSC 7501 status, and reads no typed input. It does not launch or stop members and does not edit the layout.
+`factory.py keeper`: the team's one long-lived process (§8.5, §8a). It delivers every message, sends the operator notes about members, pings a scheduler whose harness has no scheduling tool (§11), notices a quiet team, runs the ready check, and reports its own liveness. It runs no model, reports no OSC 7501 status, and reads no typed input. It does not launch or stop members and does not edit the layout.
 
 ## Public interface
 
@@ -74,8 +74,8 @@ Only the main thread writes the log, `team.json` and labels, and prints. Worker 
 3. `view = team_view(hc, team)`. On `HcDown`: emit `hc unreachable: <detail>` at most once a minute and return.
 4. `log.refresh(box)` checks the log's lineage, so a repaired prefix is reread. The same refresh runs after every record the keeper itself appends in steps 6 and 7, so the quiet rule sees a member note just added and step 8 sees every note of this tick.
 5. Track `op_null_since`: set to `now` when `view.operator` exists with a null status and it was None; cleared when the status is not null.
-6. Member notes (§5).
-7. Quiet rule and ready check (§6): may append a note.
+6. Member notes (§5), then scheduler pings (§11).
+7. Quiet rule and ready check (§6): may append a note. A ping appended in step 6 is a head to send here, so the team is not counted quiet in that tick.
 8. Deliver (§3): includes a note appended in step 7, in this same tick.
 9. Title (§7).
 
@@ -306,6 +306,15 @@ Limits. An operator that never leaves `working` receives nothing from Factory; `
 
 Decided by the owner: the keeper polls, and notes are sent only for states it observes. A state that begins and ends between two ticks is not seen. For the quiet rule that is harmless: `turn` still shows that work happened. For §8.4 it means a block or error shorter than about a second produces no note, which is right: a block the owner cleared within a second needs none. No event stream is built.
 
+## 11. Scheduler pings (ADR 0011 of the agents hub)
+
+A `scheduler` member (role `scheduler`) whose `harness` is not `claude` has no scheduling tool, so the keeper starts its turns. A Claude Code scheduler keeps its session crons and gets nothing here, and a disabled one is no member the keeper serves.
+
+- Once per wall-clock minute (`clock.time()`), with the team up and the log readable: the schedules are the lines `scheduler.py --dir watch crons` prints, run from the factory root and parsed with the engine's own `parse_cron`. They are read again only when the set of files in `watch/`, or one of their mtimes, changes. A failed read is reported (at most once a minute) and retried at the next minute; no ping goes out meanwhile. A changed `scheduler.py` is picked up at the next keeper restart, since §8's version check hashes `factory.py` only.
+- When the minute's local wall time matches a schedule, append `log.add("factory", [scheduler], "[scheduler] ping", kind="note", meta={"what": "ping", "about": scheduler, "minute": <minute>})`, unless a ping note to the scheduler is still pending, or this minute's ping is already in the log (a keeper restarted in the same minute).
+- Delivery is §3's: on a harness that takes messages mid-turn (OpenCode) a ping can be typed into a turn in progress, which is harmless since `due` is idempotent. A held scheduler keeps its one pending ping until released. A scheduler that is down gets its ping dropped like any message, and its catch-up at `up` runs `due` once.
+- Each ping turn re-arms §6's quiet rule, the same as a session cron's turn.
+
 ## Dependencies
 
 Depends on: hc client, message log, `Config`. Used by: `up`, `say`, `brief`, `status`, `cmd_keeper`.
@@ -366,6 +375,10 @@ Quiet and ready check
 - `test_quiet_text_lists_members_and_last_messages`.
 - `test_ready_check_waits_one_period_after_note`; `test_second_quiet_period_waits_a_full_period_again`; `test_ready_check_runs_after_unconfirmed_quiet_note`; `test_ready_work_noted_once_per_output`; `test_ready_a_none_a_notes_twice`; `test_ready_empty_output_is_none`; `test_ready_other_exit_and_timeout_change_nothing`; `test_dropped_ready_note_does_not_suppress_the_next`; `test_ready_check_not_run_without_config_or_while_the_quiet_note_is_still_pending` (not sent yet, or `sending`; it runs once the note is `delivered` or `unconfirmed`, §8a.2).
 - One test per keeper-handled row of §8a.3, named `test_stall_<row>`.
+
+Scheduler pings (§11)
+- `SchedulerPingTests`: one ping on a matching minute and none twice in it; a held scheduler keeps one pending ping; a restarted keeper does not repeat the minute; no ping outside the schedules or without a `watch/` folder; the schedules reread on a `watch/` change; a broken check file reported, with no ping.
+- `ClaudeSchedulerPingTests`, `DisabledSchedulerPingTests`: no ping.
 
 Liveness
 - `test_second_keeper_exits`; `test_beat_touched_each_tick_even_with_held_send`.

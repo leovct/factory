@@ -16975,6 +16975,137 @@ OPENCODE_BIN = "/home/u/.opencode/bin/opencode"
 SNAPSHOT_ARGV = ["/usr/bin/zsh", "-c", "source /home/u/.claude/shell-snapshots/snapshot-zsh-1-x.sh && eval 'make test'"]
 
 
+class SchedulerPingTests(TeamCase):
+    """ADR 0011 of the agents hub: the keeper pings a scheduler whose harness has no scheduling tool, on every minute
+    that matches one of its schedules, never twice a minute and never while an earlier ping is undelivered."""
+
+    SCHEDULER = {"harness": "opencode", "model": "openrouter/anthropic/claude-haiku-5.5", "thinking": "low"}
+    brief_toml = formation({"lead-dev": CATALOG_MEMBERS["lead-dev"], "scheduler": SCHEDULER})
+
+    def watch(self, *schedules):
+        folder = self.root / "watch"
+        folder.mkdir(exist_ok=True)
+        for old in folder.glob("*.md"):
+            old.unlink()
+        (folder / "config.toml").write_text('tracker = "o/r"\n')
+        for i, schedule in enumerate(schedules):
+            (folder / f"c{i}.md").write_text(
+                f"---\ntitle: c{i}\nschedule: {schedule}\nrepo: o/r\nprobe: true\n---\n## Triage\nNone: every finding is real\n")
+
+    def pings(self):
+        records = self.log.read()[0]
+        return [r for r in records if r["t"] == "msg" and r["kind"] == "note" and r["meta"].get("what") == "ping"]
+
+    def deliver_all(self):
+        _, box = self.log.read_box()
+        for msg, name in box.pending("scheduler"):
+            self.log.out(box, msg["id"], name, "sending", term="t-x")
+            self.log.out(box, msg["id"], name, "delivered", term="t-x", started=True, turn=0)
+
+    def minute_off(self):
+        """A schedule that matches no minute of the next hour of the clock."""
+        wall = datetime.datetime.fromtimestamp(self.clock.time())
+        return f"{(wall.minute + 30) % 60} {(wall.hour + 2) % 24} * * *"
+
+    def scheduler_up(self, status="idle"):
+        term = self.terminal("scheduler", status=status)[0]
+        self.briefed("scheduler", term)
+        return term
+
+    def test_a_held_scheduler_gets_one_ping_until_it_is_delivered(self):
+        self.watch("* * * * *")
+        self.terminal("operator", kind="operator")
+        self.scheduler_up()
+        factory.set_held(self.state_dir, ["scheduler"], True)
+        self.keeper.tick()
+        self.keeper.tick()
+        pings = self.pings()
+        self.assertEqual([(p["to"], p["text"], p["from"]) for p in pings], [(["scheduler"], "[scheduler] ping", "factory")])
+        self.clock.now += 60
+        self.keeper.tick()
+        self.assertEqual(len(self.pings()), 1)            # the first still waits behind the hold
+        self.deliver_all()
+        self.clock.now += 60
+        self.keeper.tick()
+        self.assertEqual(len(self.pings()), 2)
+
+    def test_an_idle_scheduler_is_pinged_once_a_minute(self):
+        self.watch("* * * * *")
+        self.terminal("operator", kind="operator")
+        term = self.scheduler_up()
+        self.keeper.tick()
+        self.run_jobs()
+        self.keeper.tick()
+        self.assertEqual(len(self.pings()), 1)
+        self.assertIn("[factory note]", "".join(self.fake.sent(term)))
+        self.assertIn("[scheduler] ping", "".join(self.fake.sent(term)))
+
+    def test_a_restarted_keeper_does_not_ping_the_same_minute_twice(self):
+        self.watch("* * * * *")
+        self.terminal("operator", kind="operator")
+        self.keeper.tick()
+        self.deliver_all()
+        again = factory.Keeper(self.state_dir, self.hc, self.clock, self.pane.append, self.jobs.append)
+        again.title_out = io.StringIO()
+        again.tick()
+        self.assertEqual(len(self.pings()), 1)
+
+    def test_no_ping_outside_the_schedules(self):
+        self.watch(self.minute_off())
+        self.terminal("operator", kind="operator")
+        for _ in range(3):
+            self.keeper.tick()
+            self.clock.now += 60
+        self.assertEqual(self.pings(), [])
+
+    def test_the_schedules_are_read_again_when_the_watch_folder_changes(self):
+        self.watch("* * * * *")
+        self.terminal("operator", kind="operator")
+        self.keeper.tick()
+        self.deliver_all()
+        self.watch(self.minute_off())
+        self.clock.now += 60
+        self.keeper.tick()
+        self.assertEqual(len(self.pings()), 1)
+
+    def test_no_watch_folder_is_no_ping_and_no_error(self):
+        self.terminal("operator", kind="operator")
+        self.keeper.tick()
+        self.assertEqual(self.pings(), [])
+        self.assertFalse([line for line in self.pane if "scheduler pings" in line])
+
+    def test_a_broken_check_file_is_reported_and_pings_nothing(self):
+        self.watch("* * * * *")
+        (self.root / "watch" / "c0.md").write_text("no front matter\n")
+        self.terminal("operator", kind="operator")
+        self.keeper.tick()
+        self.assertEqual(self.pings(), [])
+        self.assertTrue([line for line in self.pane if "scheduler pings: could not read the schedules" in line])
+
+
+class ClaudeSchedulerPingTests(TeamCase):
+    """A Claude Code scheduler keeps its session crons: the keeper never pings it."""
+
+    brief_toml = formation({"lead-dev": CATALOG_MEMBERS["lead-dev"], "scheduler": CATALOG_MEMBERS["scheduler"]})
+
+    def test_this_scheduler_gets_no_ping(self):
+        folder = self.root / "watch"
+        folder.mkdir()
+        (folder / "config.toml").write_text('tracker = "o/r"\n')
+        (folder / "c.md").write_text("---\ntitle: c\nschedule: * * * * *\nrepo: o/r\nprobe: true\n---\n")
+        self.terminal("operator", kind="operator")
+        self.keeper.tick()
+        records = self.log.read()[0]
+        self.assertFalse([r for r in records if r["t"] == "msg" and (r.get("meta") or {}).get("what") == "ping"])
+
+
+class DisabledSchedulerPingTests(ClaudeSchedulerPingTests):
+    """A disabled scheduler is not a member the keeper serves: no ping either."""
+
+    brief_toml = formation({"lead-dev": CATALOG_MEMBERS["lead-dev"],
+                            "scheduler": {**SchedulerPingTests.SCHEDULER, "disabled": True}})
+
+
 class BackgroundShellTests(TeamCase):
     """#50: a Claude Code or OpenCode member whose turn ended with a shell still going is busy, in status and in the
     hc UI."""

@@ -673,6 +673,13 @@ by = "unit"
 test = "OnStartUpTests.test_first_up_and_resumed_up_lead_with_the_setup"
 
 [[check]]
+id = "QA-902"
+rule = "The keeper pings a scheduler whose harness is not Claude Code on each minute matching its schedules, once a minute and not while an earlier ping is undelivered; a Claude Code or disabled scheduler gets none."
+source = "agents ADR 0011"
+by = "unit"
+test = "SchedulerPingTests.test_a_held_scheduler_gets_one_ping_until_it_is_delivered"
+
+[[check]]
 id = "QA-088"
 rule = "An omp member starts with its large-paste menu off, so a message of 100 lines or more is submitted."
 source = "#316"

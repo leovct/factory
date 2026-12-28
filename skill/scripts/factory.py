@@ -19,6 +19,7 @@ import fcntl
 import functools
 import getpass
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -2705,6 +2706,20 @@ def quiet_text(view, box, cfg, wall_now, quiet_for, held=(), *, waived=None):
     return "\n".join(lines)
 
 
+SCHEDULER_PING = "[scheduler] ping"
+SCHEDULER_DIR = "watch"   # the engine's default checks folder, relative to the factory root
+
+
+@functools.cache
+def scheduler_engine():
+    """skill/scripts/scheduler.py as a module, for its cron parser: the keeper and the engine share one parser."""
+    spec = importlib.util.spec_from_file_location("factory_scheduler_engine", SKILL / "scripts" / "scheduler.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module          # dataclasses resolve the module's annotations through sys.modules
+    spec.loader.exec_module(module)
+    return module
+
+
 class Keeper:
     """One delivery loop. Only the main thread changes the log and per-recipient claims."""
 
@@ -2748,6 +2763,9 @@ class Keeper:
         self._beat_fd = None
         self._usage_idle_since = None        # monotonic start of the members' idle spell after a usage stop
         self._usage_done = None              # the usage stop this keeper already tried to finish
+        self._ping_minute = None             # the wall-clock minute the scheduler pings last looked at
+        self._ping_stamp = None              # the watch folder's files and mtimes the schedules were read from
+        self._ping_crons = []                # the scheduler's schedules, parsed by its engine
         self.stop = None
 
     @staticmethod
@@ -2965,6 +2983,7 @@ class Keeper:
                 self._member_notes(view)
                 self._held_notes(view)
                 self._unstarted_notes(view)
+                self._scheduler_pings()
                 self._quiet(view, now)
             if self.damaged is None and not self.draining:   # draining: no new claims, only settlements
                 self._deliver(view, now)
@@ -3416,6 +3435,60 @@ class Keeper:
             current = self.box.outcome(msg["id"], name)
             if current["o"] == "queued" and current.get("why") != "held" and not passes_hold(msg):
                 self._record(msg, name, "queued", why="held")
+
+    def _scheduler_pings(self):
+        """ADR 0011 of the agents hub: a scheduler whose harness has no scheduling tool (anything but Claude Code,
+        which keeps its session crons) gets a `[scheduler] ping` note on every minute that matches one of its
+        schedules, from `scheduler.py crons`. One per minute, none while an earlier ping is undelivered, so a long
+        or held turn gets one; `due` decides what runs, and the catch-up at `up` covers a missed minute."""
+        names = [name for name, m in self.cfg.members.items()
+                 if m.get("role", name) == "scheduler" and m.get("harness") != "claude"]
+        minute = int(self.clock.time() // 60)
+        if not names or minute == self._ping_minute:
+            return
+        self._ping_minute = minute
+        wall = datetime.datetime.fromtimestamp(minute * 60)
+        fired = [cron.text for cron in self._scheduler_crons() if cron.matches(wall)]
+        if not fired:
+            return
+        for name in names:
+            if any(m.get("kind") == "note" and (m.get("meta") or {}).get("what") == "ping"
+                   for m, _ in self.box.pending(name)):
+                continue
+            meta = {"what": "ping", "about": name, "minute": minute}
+            if any(m.get("kind") == "note" and m.get("meta") == meta for m in self.box.msgs.values()):
+                continue                     # this minute's ping, sent before a keeper restart
+            try:
+                ident = self.log.add("factory", [name], SCHEDULER_PING, kind="note", meta=meta)[0]
+                self.log.refresh(self.box)
+            except (ValueError, NotStored, LogDamage, OSError) as error:
+                self._log_failed(error)
+                return
+            self.emit(f"{self._stamp()} #{ident} ping: @{name} ({', '.join(fired)})")
+
+    def _scheduler_crons(self):
+        """The scheduler's schedules, read again when a file of the root's watch/ folder changes (a resync after a
+        checks change needs no keeper restart). A failed read is retried at the next minute."""
+        folder = pathlib.Path(self.team["root"]) / SCHEDULER_DIR
+        try:
+            stamp = tuple(sorted((p.name, p.stat().st_mtime_ns) for p in folder.iterdir() if p.is_file()))
+        except OSError:
+            stamp = ()
+        if stamp == self._ping_stamp:
+            return self._ping_crons
+        crons = []
+        if stamp:
+            try:
+                done = subprocess.run([sys.executable, str(SKILL / "scripts" / "scheduler.py"), "--dir", SCHEDULER_DIR,
+                                       "crons"], cwd=self.team["root"], capture_output=True, text=True, timeout=10)
+                if done.returncode != 0:
+                    raise ValueError((done.stderr or done.stdout).strip().splitlines()[-1:] or "failed")
+                crons = [scheduler_engine().parse_cron(line) for line in done.stdout.splitlines() if line.strip()]
+            except Exception as error:      # the engine's own Error included: a bad check file stops no delivery
+                self._report("scheduler-crons", f"scheduler pings: could not read the schedules: {error}")
+                return self._ping_crons
+        self._ping_stamp, self._ping_crons = stamp, crons
+        return crons
 
     def _held_notes(self, view):
         """One note to the operator per hold whose member has sat idle with ordinary messages waiting for the quiet

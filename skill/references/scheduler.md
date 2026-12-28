@@ -10,7 +10,7 @@ The role is in [`roles/scheduler.md`](../roles/scheduler.md). This file is the m
 factory.py up scheduler (fresh or resumed)
   └─ brief → scheduler creates one recurring prompt per line of `crons`, then catches up
 
-a recurring prompt fires (only while scheduler is idle)
+a recurring prompt fires (only while scheduler is idle), or the keeper pings it (any harness but Claude Code)
   └─ "[scheduler] ping"
        └─ scheduler.py due                     → nothing due: end the turn
             ├─ scheduler.py status --items      → `status` was due: the items worked on, as JSON, or `unchanged`
@@ -61,7 +61,7 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
   config_dirs = ["~/.claude", "~/.claude-perso"]   # optional: the Claude Code config dirs to read; default $CLAUDE_CONFIG_DIR or ~/.claude
   ```
 
-- A `[members.scheduler]` table in `factory.toml`, harness with a scheduling tool (Claude Code: session crons).
+- A `[members.scheduler]` table in `factory.toml`. On Claude Code its timers are session crons; on any other harness Factory's keeper pings it (see [Timers](#timers)).
 - A "Scheduler" section in the brief: the path of this file, the folder, the command, the tracker, the GitHub login the probes run with, and any project rule (labels, what never goes in a ticket).
 - The operator sends `resync` to `scheduler` after merging a change to the checks folder.
 
@@ -72,7 +72,7 @@ The mechanical part (schedule, probe, dedup, tickets, noise history) is a stdlib
 | Field | Required | Meaning |
 |---|---|---|
 | `title` | yes | Short name, used in ticket titles. |
-| `schedule` | yes | 5-field cron in the machine's local time, e.g. `47 8 * * 1-5`: numbers, `*`, ranges, lists and `/step`, no names; `0` and `7` are Sunday. The same expression feeds the scheduling tool. |
+| `schedule` | yes | 5-field cron in the machine's local time, e.g. `47 8 * * 1-5`: numbers, `*`, ranges, lists and `/step`, no names; `0` and `7` are Sunday. The same expression feeds the scheduling tool, or the keeper's pings. |
 | `repo` | yes | The repo a fix lands in. The ticket still opens in the tracker. |
 | `probe` | yes | A command, run from the project root. See the contract below. |
 | `dispatch` | no | `auto` (default): the operator may dispatch the ticket at once. `owner`: assigned to `assignee`, it waits for that person. |
@@ -224,11 +224,19 @@ A check runs it as its probe, e.g. `probe: python3 ../../skills/factory/scripts/
 
 ## Timers
 
-The member's timers are its harness's scheduling tool, created by the member itself. On Claude Code, session crons (`CronCreate`):
+On Claude Code, the member's timers are session crons (`CronCreate`), created by the member itself; on any other harness, the keeper's pings (below):
 
 1. At every `up scheduler`, fresh or resumed, the brief's first action is the setup, before `ready` or the pickup report: delete every job it holds (`CronList`, `CronDelete`), then one recurring job per line of `crons`, prompt `[scheduler] ping`, then runs the ping procedure once. The status update's schedule is one of those lines. The report lists the jobs `CronList` shows after it, ID and schedule. The role's `on_start` front matter puts this step in the brief's last line, ahead of the ready or pickup line, which would otherwise win. A job still listed from before is deleted and created again: whether session crons survive depends on whether the harness process did.
 2. The same setup, and the same report, runs on `resync` from the operator, and on the note of a recurring job's 30-day expiry.
 3. A recurring job can fire up to half its period late (at most 30 minutes) and only while the session is idle, so `due` decides what runs, never the timer's exact minute. Schedules avoid minutes :00 and :30.
+
+### Keeper pings (any harness but Claude Code)
+
+A harness without a scheduling tool (OpenCode, Codex, pi, omp, agy) gets its pings from Factory's keeper instead (agents hub ADR 0011, `specs/projects/factory/components/keeper.md` §11):
+
+1. Once a minute the keeper matches the lines of `scheduler.py crons`, run from the factory root on the default `watch/` folder, against the local wall time, with the engine's own cron parser. It reads them again when a file in `watch/` changes, so a `resync` after a checks change needs no restart.
+2. On a match it appends a note to the scheduler, `[scheduler] ping`, unless an earlier ping is still undelivered: a long or held turn gets one ping, not several. On a harness that takes messages mid-turn, a ping can arrive during a turn; `due` is idempotent.
+3. The member holds no timer. Its setup at `up` and on `resync` is the catch-up run, and the report lists the schedules `crons` prints. Nothing is installed: the keeper lives with `up` and leaves with `down`.
 
 ### Keeping idle pings cheap
 
