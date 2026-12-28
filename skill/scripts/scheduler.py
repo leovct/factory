@@ -1388,7 +1388,10 @@ class Engine:
         seen = {f.key for f in findings}
         for f in findings:
             ticket = tickets.get(f.key)
-            if ticket is None or ticket.frozen:
+            if ticket is not None and ticket.frozen and f.key in previous:
+                # Still failing on a card the owner set aside: filing it again would undo the owner's triage.
+                self.emit("held", f.key, ticket.url, "owner's status, left as is")
+            elif ticket is None or ticket.frozen:
                 st["pending"][f.key] = st["findings"][f.key]
                 self.emit("new", f.key, f.summary, f.url or "-", self.history(check_id, f.key, st["runs"]))
             elif f.url and f.url not in ticket.text:

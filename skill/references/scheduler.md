@@ -114,6 +114,7 @@ The nightly deploys a fresh environment; a failure usually means a broken image 
   - `new <key> <summary> <url> <noise history>`: a finding with no open ticket, to triage. The history counts the noise verdicts of the last seven days and ends with `noise on the previous run too: file it` when the repeat rule applies.
   - `updated <key> <ticket>`: a new link was commented on the open ticket.
   - `recovered <key> <ticket> closed|held, left open|owner's status, left as is`.
+  - `held <key> <ticket> owner's status, left as is`: still failing on a draft the owner set aside in `Idea` or `Reference`; printed on every run, nothing to triage.
   - `unreadable <source> <reason>`: the probe could not read that source; its open tickets were left as they are.
   - `broken probe <reason>`.
 - `file <id> <key> "<reason>" [--unsure]`: opens the ticket for a `new` finding of the last `check`, with the triage reason, and `to-triage` when unsure. Prints its link; if a ticket is already open for the key, prints that one. If adding it to `project` fails, the ticket stays open and the error names it, to add by hand.
@@ -144,7 +145,7 @@ With `drafts`, a ticket is a draft issue on the project. Every write goes throug
 - File: `file` runs `board.py draft --title <title> --file <body> --status todo`, with `--target <repo>` (the check's repo name, when the project has that field and that option) and `--assignee <login>` (a `dispatch: owner` draft). `board.py` creates the draft, sets its Status (`Todo`, or `Pile` on a project without `Todo`) and its Target repository, and prints its link, which `file` prints too.
 - Follow-up: `board.py body <draft-link> --file <entry>`, the entry for the top of the body: a quote line `> scheduler, YYYY-MM-DD HH:MM` (the scheduler's local time) and the text on the next lines. `board.py` inserts it below the `TL;DR:` block, above the older entries, and rereads the body just before writing.
 - Resolve: `board.py body <draft-link> --file <recovery note>` then `board.py done <draft-link>`, the recovery entry and Status `Done`. A `Todo` (or `Pile`) draft closes even with an assignee, since a `dispatch: owner` draft is born assigned. Held, so left open, also covers `Monitoring` and `Team review` (a PR waiting for the team's review): then the note is added only, once.
-- Owner's drafts: a draft in `Idea` or `Reference`, which only the owner moves an item out of, is never written, since `board.py` refuses it. Its recovery is only reported (`recovered <key> <link> owner's status, left as is`), once, on the run that recovered. A finding on it counts as new: once filed, the new draft takes the follow-ups.
+- Owner's drafts: a draft in `Idea` or `Reference`, which only the owner moves an item out of, is never written, since `board.py` refuses it. Its recovery is only reported (`recovered <key> <link> owner's status, left as is`), once, on the run that recovered. A finding still failing on it is only reported (`held`), since filing it again would undo the owner's triage. A finding back after a recovery counts as new: once filed, the new draft takes the follow-ups. A card the owner moves out of `Idea` or `Reference` is an ordinary draft again.
 
 ## Triage
 

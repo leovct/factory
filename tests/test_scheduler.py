@@ -480,7 +480,22 @@ class EngineTests(unittest.TestCase):
                 self.tracker.board.assert_not_called()
                 self.assertEqual(self.project.items[0]["status"], status)
 
-    def test_a_finding_on_an_idea_or_reference_draft_files_a_new_draft(self):
+    def test_a_finding_still_failing_on_an_idea_or_reference_draft_files_nothing(self):
+        for status in ("Idea", "Reference"):
+            with self.subTest(status=status), \
+                    self.drafts(("<!-- watch-key: deploy/deploy -->\n\n- Link: https://ci/1", status)):
+                self.state.check("deploy")["findings"] = {"deploy": {"summary": "deploy failed", "url": "https://ci/1",
+                                                                     "first_seen": "2026-12-01T00:00:00Z"}}
+                out = self.run_draft_check(("deploy", "deploy failed", "https://ci/2"))
+                self.assertEqual(out, ["held\tdeploy\thttps://github.com/users/o/projects/8?pane=issue&itemId=101"
+                                       "\towner's status, left as is"])
+                self.assertEqual(self.state.check("deploy")["pending"], {})
+                self.assertIn("deploy", self.state.check("deploy")["findings"])
+                self.tracker.board.assert_not_called()
+                self.state.check("deploy")["findings"].clear()
+
+    def test_a_finding_back_on_an_idea_or_reference_draft_files_a_new_draft(self):
+        # Back after a recovery: a new finding, which the owner's old card does not cover.
         for status in ("Idea", "Reference"):
             with self.subTest(status=status), \
                     self.drafts(("<!-- watch-key: deploy/deploy -->\n\n- Link: https://ci/1", status)):
